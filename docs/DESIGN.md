@@ -881,6 +881,8 @@ Steps 2 to 5 run without a daemon on purpose: the edit logic is where correctnes
 
 Stated plainly, so that nobody builds on them as facts. Each has the step of §9 that settles it.
 
+**Settled at step 1 (2026-12-14, Windows; `bench/results/2026-12-14-windows/step1.md`):** under Claude Code, Codex and Vibe the server's working directory is the project; Codex and Vibe filter the environment (no `HOME`) and `std::env::home_dir` still answers; a daemon started through WMI is alive after each of the three sessions ends. **Found there, and not yet designed for:** Vibe starts a new front process for a tool call, so a session cannot be identified by the front's process (§1.3, §3.3). OpenCode and macOS remain unverified.
+
 **Not run at all**
 1. **Python.** No Python language server was probed. All of §4.4, the Python rows of §1.5, §3.5 and §3.6, and the claim that pyright waits for the `workspace/configuration` answer are from reading source. (Step 3.)
 2. **macOS.** Every measurement and probe was on Windows 11. The daemon start through `setsid`, the socket path and peer check, the environment of a Dock-started agent, quarantine and signing of the binary are from documentation and general knowledge. (Steps 0, 6, 7.)

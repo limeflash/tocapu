@@ -1,9 +1,4 @@
-use crate::{
-    Options, clean, git,
-    mcp::Client,
-    proc, restore,
-    serena::{self, Tool},
-};
+use crate::{Options, clean, git, mcp::Client, proc, restore, serena};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -16,7 +11,7 @@ pub(crate) fn call(
     body: &str,
     depth: usize,
 ) -> Result<String, String> {
-    serena::call(c, Tool::Serena, op, file, name, body, depth)
+    serena::call(c, c.tool, op, file, name, body, depth)
 }
 pub(crate) fn server(o: &Options, n: usize) -> Result<(Client, f64), String> {
     let start = Instant::now();
@@ -25,6 +20,7 @@ pub(crate) fn server(o: &Options, n: usize) -> Result<(Client, f64), String> {
         &o.home,
         &o.logs
             .join(format!("{}-{}-{n}.stderr.log", o.command, o.repo.name)),
+        o.tool,
     )?;
     c.initialize()?;
     Ok((c, start.elapsed().as_secs_f64()))

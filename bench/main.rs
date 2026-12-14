@@ -54,6 +54,7 @@ const REPOS: [Repo; 3] = [
 ];
 struct Options {
     command: String,
+    tool: serena::Tool,
     repo: &'static Repo,
     dir: PathBuf,
     home: PathBuf,
@@ -116,7 +117,15 @@ fn date() -> String {
     )
 }
 fn parse() -> Result<Options, String> {
-    let mut args = std::env::args().skip(1);
+    let mut raw: Vec<_> = std::env::args().skip(1).collect();
+    if raw.first().is_some_and(|s| s == "--tool") {
+        if raw.len() < 3 {
+            return Err("missing command or --tool value".into());
+        }
+        let command = raw.remove(2);
+        raw.insert(0, command);
+    }
+    let mut args = raw.into_iter();
     let command = args.next().ok_or("missing command")?;
     if !["start", "sessions", "ops", "c1", "c5"].contains(&command.as_str()) {
         return Err(format!("unknown command {command}"));
@@ -134,6 +143,7 @@ fn parse() -> Result<Options, String> {
         }
     }
     let allowed = [
+        "--tool",
         "--repo",
         "--file",
         "--symbol",
@@ -150,6 +160,11 @@ fn parse() -> Result<Options, String> {
             return Err(format!("unknown option {k}"));
         }
     }
+    let tool = match opts.get("--tool").map(String::as_str).unwrap_or("serena") {
+        "serena" => serena::Tool::Serena,
+        "tocapu" => serena::Tool::Tocapu,
+        _ => return Err("invalid --tool".into()),
+    };
     let name = opts.get("--repo").ok_or("missing --repo")?;
     let repo = REPOS
         .iter()
@@ -176,11 +191,17 @@ fn parse() -> Result<Options, String> {
         .canonicalize()
         .map(plain)
         .map_err(|e| format!("repository: {e}"))?;
-    let home = base
-        .join("serena-home")
+    let home_path = base.join(match tool {
+        serena::Tool::Serena => "serena-home",
+        serena::Tool::Tocapu => "tocapu-home",
+    });
+    if matches!(tool, serena::Tool::Tocapu) {
+        std::fs::create_dir_all(&home_path).map_err(|e| e.to_string())?;
+    }
+    let home = home_path
         .canonicalize()
         .map(plain)
-        .map_err(|e| format!("SERENA_HOME: {e}"))?;
+        .map_err(|e| format!("tool home: {e}"))?;
     let logs = base.join("logs");
     std::fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
     let head = git(&dir, &["rev-parse", "HEAD"])?;
@@ -192,6 +213,7 @@ fn parse() -> Result<Options, String> {
     }
     Ok(Options {
         command: command.clone(),
+        tool,
         repo,
         dir,
         home,
@@ -229,10 +251,14 @@ fn main() {
 fn run() -> Result<(), String> {
     let o = parse()?;
     println!(
-        "# {} — {}\n\nCommit: `{}` · Tool: Serena · Date: {} · OS: {} · Language: {} · Source: {}\n",
+        "# {} — {}\n\nCommit: `{}` · Tool: {} · Date: {} · OS: {} · Language: {} · Source: {}\n",
         o.command,
         o.repo.name,
         o.repo.commit,
+        match o.tool {
+            serena::Tool::Serena => "Serena",
+            serena::Tool::Tocapu => "tocapu",
+        },
         date(),
         std::env::consts::OS,
         o.repo.lang,

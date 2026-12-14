@@ -12,3 +12,11 @@ publish = false
 [[bin]]
 name = "tocapu-bench"
 path = "bench/main.rs"
+[[bin]]
+name = "tocapu"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

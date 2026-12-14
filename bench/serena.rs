@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy)]
 pub enum Tool {
     Serena,
+    Tocapu,
 }
 #[derive(Clone, Debug)]
 pub struct Symbol {
@@ -24,6 +25,51 @@ pub fn call(
     depth: usize,
 ) -> Result<String, String> {
     let (method, args) = match tool {
+        Tool::Tocapu => match operation {
+            "symbols" => (
+                "symbols",
+                vec![("path", mcp::s(file)), ("depth", Value::Num(depth as f64))],
+            ),
+            "find" => (
+                "find_symbol",
+                vec![
+                    ("name", mcp::s(name)),
+                    ("path", mcp::s(file)),
+                    ("body", Value::Bool(true)),
+                ],
+            ),
+            "references" => (
+                "references",
+                vec![("name", mcp::s(name)), ("path", mcp::s(file))],
+            ),
+            "replace" => (
+                "replace_symbol",
+                vec![
+                    ("name", mcp::s(name)),
+                    ("path", mcp::s(file)),
+                    ("text", mcp::s(body)),
+                ],
+            ),
+            "insert" => (
+                "insert",
+                vec![
+                    ("name", mcp::s(name)),
+                    ("path", mcp::s(file)),
+                    ("where", mcp::s("after")),
+                    ("text", mcp::s(body)),
+                ],
+            ),
+            "rename" => (
+                "rename",
+                vec![
+                    ("name", mcp::s(name)),
+                    ("path", mcp::s(file)),
+                    ("new_name", mcp::s(body)),
+                ],
+            ),
+            "diagnostics" => ("diagnostics", vec![("path", mcp::s(file))]),
+            _ => return Err(format!("unknown operation {operation}")),
+        },
         Tool::Serena => match operation {
             "symbols" => (
                 "get_symbols_overview",

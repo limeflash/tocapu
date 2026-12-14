@@ -14,30 +14,57 @@ pub struct Client {
     lines: Receiver<String>,
     next: u64,
     stopped: bool,
+    pub tool: crate::serena::Tool,
 }
 
 impl Client {
-    pub fn spawn(repo: &Path, home: &Path, log: &Path) -> Result<Self, String> {
-        let exe = std::env::var_os("TOCAPU_BENCH_SERENA")
-            .unwrap_or_else(|| r"C:\Users\user\.local\bin\serena.exe".into());
+    pub fn spawn(
+        repo: &Path,
+        home: &Path,
+        log: &Path,
+        tool: crate::serena::Tool,
+    ) -> Result<Self, String> {
         let stderr =
             std::fs::File::create(log).map_err(|e| format!("log {}: {e}", log.display()))?;
-        let mut child = Command::new(exe)
-            .args([
-                "start-mcp-server",
-                "--context",
-                "claude-code",
-                "--project-from-cwd",
-                "--enable-web-dashboard",
-                "False",
-            ])
+        let mut command = match tool {
+            crate::serena::Tool::Serena => {
+                let exe = std::env::var_os("TOCAPU_BENCH_SERENA")
+                    .unwrap_or_else(|| r"C:\Users\user\.local\bin\serena.exe".into());
+                let mut c = Command::new(exe);
+                c.args([
+                    "start-mcp-server",
+                    "--context",
+                    "claude-code",
+                    "--project-from-cwd",
+                    "--enable-web-dashboard",
+                    "False",
+                ])
+                .env("SERENA_HOME", home);
+                c
+            }
+            crate::serena::Tool::Tocapu => {
+                let exe = std::env::current_dir()
+                    .map_err(|e| e.to_string())?
+                    .join("target/release")
+                    .join(if cfg!(windows) {
+                        "tocapu.exe"
+                    } else {
+                        "tocapu"
+                    });
+                let mut c = Command::new(exe);
+                c.arg("mcp")
+                    .env("TOCAPU_HOME", home)
+                    .env_remove("SERENA_HOME");
+                c
+            }
+        };
+        let mut child = command
             .current_dir(repo)
-            .env("SERENA_HOME", home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(stderr)
             .spawn()
-            .map_err(|e| format!("starting Serena: {e}"))?;
+            .map_err(|e| format!("starting tool: {e}"))?;
         let Some(stdout) = child.stdout.take() else {
             let _ = child.kill();
             return Err("missing stdout".into());
@@ -62,6 +89,7 @@ impl Client {
             lines,
             next: 1,
             stopped: false,
+            tool,
         })
     }
     pub fn pid(&self) -> u32 {
