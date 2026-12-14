@@ -883,7 +883,9 @@ Stated plainly, so that nobody builds on them as facts. Each has the step of §9
 
 **Settled at step 1 (2026-12-14, Windows; `bench/results/2026-12-14-windows/step1.md`):** under Claude Code, Codex and Vibe the server's working directory is the project; Codex and Vibe filter the environment (no `HOME`) and `std::env::home_dir` still answers; a daemon started through WMI is alive after each of the three sessions ends. **Found there, and not yet designed for:** Vibe starts a new front process for a tool call, so a session cannot be identified by the front's process (§1.3, §3.3). OpenCode and macOS remain unverified.
 
-**Settled at step 2 (`…/step2.md`):** the probe of Appendix B repeated by the real client agrees for rust-analyzer; the first outline on a clean checkout takes 0.12 s (Serena 2.64 s). Open from step 2: `symbols` has been called by Codex but not yet by Claude Code (its command-line login had expired).
+**Settled at step 2 (`…/step2.md`):** the probe of Appendix B repeated by the real client agrees for rust-analyzer; the first outline on a clean checkout takes 0.12 s (Serena 2.64 s). `symbols` was called by the model under Claude Code and under Codex.
+
+**Step 3 is partly done (`…/step3-partial.md`):** `find_symbol` in one file and `references` exist for Rust; `find_symbol` over a directory, `diagnostics`, Go, TypeScript and Python do not. The owner's open decisions before it goes on: session identity under Vibe (above) and the Python server (row 7).
 
 **Not run at all**
 1. **Python.** No Python language server was probed. All of §4.4, the Python rows of §1.5, §3.5 and §3.6, and the claim that pyright waits for the `workspace/configuration` answer are from reading source. (Step 3.)

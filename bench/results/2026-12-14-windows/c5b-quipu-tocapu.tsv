@@ -1,0 +1,1 @@
+failed	src/agents.rs	/claude_spaces	missing: 	extra: src/ui/settings.rs:273:                 let spaces = crate::agents::claude_spaces(&roots); ; src/ui/settings.rs:327:                 if let Some(other) = crate::agents::claude_spaces(roots)

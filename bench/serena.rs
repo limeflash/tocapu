@@ -34,6 +34,18 @@ pub fn call(
                     ("depth", Value::Num((depth + 1) as f64)),
                 ],
             ),
+            "find_c5" => (
+                "find_symbol",
+                vec![("name", mcp::s(name)), ("path", mcp::s(file))],
+            ),
+            "references_c5" => (
+                "references",
+                vec![
+                    ("name", mcp::s(name)),
+                    ("path", mcp::s(file)),
+                    ("max", Value::Num(100000.0)),
+                ],
+            ),
             "find" => (
                 "find_symbol",
                 vec![
@@ -75,6 +87,18 @@ pub fn call(
             _ => return Err(format!("unknown operation {operation}")),
         },
         Tool::Serena => match operation {
+            "find_c5" => (
+                "find_symbol",
+                vec![
+                    ("relative_path", mcp::s(file)),
+                    ("name_path_pattern", mcp::s(name)),
+                    ("include_body", Value::Bool(true)),
+                ],
+            ),
+            "references_c5" => (
+                "find_referencing_symbols",
+                vec![("relative_path", mcp::s(file)), ("name_path", mcp::s(name))],
+            ),
             "symbols" => (
                 "get_symbols_overview",
                 vec![
@@ -235,9 +259,129 @@ pub fn references(text: &str) -> Result<BTreeSet<(String, usize)>, String> {
     Ok(out)
 }
 
+// Tocapu outlines are indented by two spaces per ancestor.
+pub fn tocapu_overview(text: &str) -> Result<Vec<Symbol>, String> {
+    let mut out = Vec::new();
+    let mut parents: Vec<String> = Vec::new();
+    for line in text.lines().skip(1) {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent % 2 != 0 || indent / 2 > parents.len() {
+            return Err("invalid outline indentation".into());
+        }
+        let line = line.trim();
+        let line = line.split_once(" (+").map_or(line, |(head, _)| head);
+        let (head, numbers) = line.rsplit_once(' ').ok_or("invalid outline line")?;
+        if !numbers
+            .split('-')
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err("invalid outline range".into());
+        }
+        let (kind, name) = head.split_once(' ').ok_or("invalid outline symbol")?;
+        let name = if kind == "impl" {
+            format!("impl {name}")
+        } else {
+            name.to_owned()
+        };
+        parents.truncate(indent / 2);
+        let path = parents
+            .iter()
+            .chain(std::iter::once(&name))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("/");
+        let kind = match kind {
+            "function" => "Function",
+            "method" => "Method",
+            "struct" => "Struct",
+            "enum" => "Enum",
+            "class" => "Class",
+            "interface" => "Interface",
+            "constant" => "Constant",
+            "variable" => "Variable",
+            _ => kind,
+        }
+        .to_owned();
+        out.push(Symbol {
+            path,
+            name: name.clone(),
+            kind,
+        });
+        parents.push(name);
+    }
+    Ok(out)
+}
+pub fn tocapu_find(text: &str) -> Result<usize, String> {
+    let mut lines = text.lines();
+    let header = lines.next().ok_or("missing find header")?;
+    if header != "1 match" {
+        return Err(format!("ambiguous/not found: {header}"));
+    }
+    let line = lines.next().ok_or("missing match")?;
+    let (_, rest) = line.rsplit_once(':').ok_or("invalid match")?;
+    rest.split_whitespace()
+        .next()
+        .ok_or("missing name line")?
+        .parse()
+        .map_err(|_| "invalid name line".into())
+}
+pub fn tocapu_references(text: &str) -> Result<BTreeSet<(String, usize)>, String> {
+    let mut lines = text.lines();
+    let header = lines.next().ok_or("missing references header")?;
+    if !header.contains(" references to ") && !header.contains(" reference to ") {
+        return Err("invalid references header".into());
+    }
+    let mut file: Option<String> = None;
+    let mut out = BTreeSet::new();
+    for line in lines {
+        if line.starts_with('(') || line.starts_with('?') || line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("  ") {
+            if let Some(number) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                out.insert((file.clone().ok_or("reference without file")?, number));
+            }
+        } else if !line.starts_with(' ') {
+            file = Some(line.replace('\\', "/"));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tocapu_outline_nested_impl() {
+        let v = tocapu_overview("src/x.rs ? rust ? 20 lines\nimpl fmt::Display for Error 1-20 (+1 inside)\n  method format_error 3-8\n    variable nested_name 4\n").unwrap();
+        assert_eq!(v[0].name, "impl fmt::Display for Error");
+        assert_eq!(
+            v[2].path,
+            "impl fmt::Display for Error/format_error/nested_name"
+        );
+        assert_eq!(v[1].kind, "Method");
+    }
+    #[test]
+    fn tocapu_find_name_line() {
+        assert_eq!(
+            tocapu_find("1 match\nsrc/time.rs:82 function system_offset 81-104").unwrap(),
+            82
+        );
+        assert!(tocapu_find("0 matches").is_err());
+    }
+    #[test]
+    fn tocapu_reference_text() {
+        let text = "2 references to x in 1 files\nsrc/a.rs\n  88  serve  x\n  132  f  x\n(2 more in files outside the project: C:/x/lib.rs)\n? 3 more references in 2 files not shown; raise max";
+        assert_eq!(
+            tocapu_references(text).unwrap(),
+            BTreeSet::from([("src/a.rs".into(), 88), ("src/a.rs".into(), 132)])
+        );
+        assert!(tocapu_references("0 references to x").unwrap().is_empty());
+    }
     #[test]
     fn duplicates_across_kinds() {
         let v = overview(

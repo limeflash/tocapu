@@ -2,7 +2,7 @@ use crate::{
     Options, clean, restore, serena,
     tasks::{self, Lines, Restore, call, finish, median, server, short, stabilize, timed, warm},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -185,7 +185,15 @@ pub fn c1(o: &Options) -> Result<(), String> {
 }
 
 // Comments are replaced by spaces so line and byte positions stay unchanged.
-fn scan(text: &str) -> Vec<(String, usize, bool)> {
+#[derive(Debug)]
+struct Word {
+    name: String,
+    line: usize,
+    quoted: bool,
+    previous: String,
+    next: [u8; 2],
+}
+fn scan(text: &str) -> Vec<Word> {
     let bytes = text.as_bytes();
     let mut clean = bytes.to_vec();
     let (mut i, mut block, mut line_comment) = (0, false, false);
@@ -239,7 +247,17 @@ fn scan(text: &str) -> Vec<(String, usize, bool)> {
             continue;
         }
         if let Some(q) = b"\"'`".iter().position(|x| *x == c) {
-            quotes[q] += 1;
+            let mut end = i + 1;
+            while clean
+                .get(end)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                end += 1;
+            }
+            let lifetime = c == b'\'' && end > i + 1 && clean.get(end) != Some(&b'\'');
+            if !lifetime && (i == 0 || clean[i - 1] != b'\\') {
+                quotes[q] += 1;
+            }
             i += 1;
             continue;
         }
@@ -249,16 +267,85 @@ fn scan(text: &str) -> Vec<(String, usize, bool)> {
             while i < clean.len() && (clean[i].is_ascii_alphanumeric() || clean[i] == b'_') {
                 i += 1;
             }
-            result.push((
-                String::from_utf8_lossy(&clean[start..i]).into_owned(),
+            let mut before = start;
+            while before > 0 && clean[before - 1].is_ascii_whitespace() {
+                before -= 1;
+            }
+            let end = before;
+            if before > 0 && clean[before - 1] == b'|' {
+                before -= 1;
+            } else {
+                while before > 0
+                    && (clean[before - 1].is_ascii_alphanumeric() || clean[before - 1] == b'_')
+                {
+                    before -= 1;
+                }
+            }
+            let mut after = i;
+            while after < clean.len() && clean[after].is_ascii_whitespace() {
+                after += 1;
+            }
+            result.push(Word {
+                name: String::from_utf8_lossy(&clean[start..i]).into_owned(),
                 line,
-                quotes.iter().any(|q| q % 2 == 1),
-            ));
+                quoted: quotes.iter().any(|q| q % 2 == 1),
+                previous: String::from_utf8_lossy(&clean[before..end]).into_owned(),
+                next: [
+                    *clean.get(after).unwrap_or(&0),
+                    *clean.get(after + 1).unwrap_or(&0),
+                ],
+            });
         } else {
             i += 1;
         }
     }
     result
+}
+
+fn binding(w: &Word) -> bool {
+    [
+        "let",
+        "mut",
+        "const",
+        "static",
+        "var",
+        "fn",
+        "function",
+        "struct",
+        "enum",
+        "class",
+        "interface",
+        "type",
+        "trait",
+        "mod",
+        "|",
+    ]
+    .contains(&w.previous.as_str())
+        || (w.next[0] == b':' && w.next[1] != b':')
+        || (w.next[0] == b'=' && w.next[1] != b'=' && w.next[1] != b'>')
+}
+fn valid_name(s: &serena::Symbol) -> bool {
+    let name = s.name.as_bytes();
+    let min = if ["Function", "Method"].contains(&s.kind.as_str()) {
+        8
+    } else {
+        5
+    };
+    name.len() >= min
+        && (name[0].is_ascii_alphabetic() || name[0] == b'_')
+        && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+fn parse_overview(tool: serena::Tool, s: &str) -> Result<Vec<serena::Symbol>, String> {
+    match tool {
+        serena::Tool::Serena => serena::overview(s),
+        serena::Tool::Tocapu => serena::tocapu_overview(s),
+    }
+}
+fn parse_references(tool: serena::Tool, s: &str) -> Result<Lines, String> {
+    match tool {
+        serena::Tool::Serena => serena::references(s),
+        serena::Tool::Tocapu => serena::tocapu_references(s),
+    }
 }
 
 fn describe(lines: &Lines, sources: &BTreeMap<String, String>) -> Vec<String> {
@@ -284,53 +371,114 @@ pub fn c5(o: &Options) -> Result<(), String> {
     let mut candidates = Vec::new();
     let mut sources = BTreeMap::new();
     let mut oracle = BTreeMap::<String, Lines>::new();
-    let mut quoted = BTreeSet::new();
+    let mut occurrences = BTreeMap::<String, Vec<(String, Word)>>::new();
+    let mut removed = [0usize; 5];
     let mut refusals = Vec::new();
     for file in &files {
         eprintln!("C5 indexing {file}");
         let text = std::fs::read_to_string(o.dir.join(file)).map_err(|e| format!("{file}: {e}"))?;
-        for (word, line, in_quote) in scan(&text) {
+        for word in scan(&text) {
             oracle
-                .entry(word.clone())
+                .entry(word.name.clone())
                 .or_default()
-                .insert((file.clone(), line));
-            if in_quote {
-                quoted.insert(word);
-            }
+                .insert((file.clone(), word.line));
+            occurrences
+                .entry(word.name.clone())
+                .or_default()
+                .push((file.clone(), word));
         }
         sources.insert(file.clone(), text);
-        match call(&mut c, "symbols", file, "", "", 1).and_then(|s| serena::overview(&s)) {
+        match call(&mut c, "symbols", file, "", "", 9).and_then(|s| parse_overview(o.tool, &s)) {
             Ok(list) => {
                 for s in list {
                     *all_symbols.entry(s.name.clone()).or_default() += 1;
-                    let name = s.name.as_bytes();
-                    if [
-                        "Function",
-                        "Method",
-                        "Struct",
-                        "Enum",
-                        "Class",
-                        "Interface",
-                        "Constant",
-                        "Variable",
-                    ]
-                    .contains(&s.kind.as_str())
-                        && name.len() >= 5
-                        && (name[0].is_ascii_alphabetic() || name[0] == b'_')
-                        && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    if s.path.matches('/').count() <= 1
+                        && [
+                            "Function",
+                            "Method",
+                            "Struct",
+                            "Enum",
+                            "Class",
+                            "Interface",
+                            "Constant",
+                            "Variable",
+                        ]
+                        .contains(&s.kind.as_str())
                     {
-                        candidates.push((file.clone(), s));
+                        if valid_name(&s) {
+                            candidates.push((file.clone(), s));
+                        } else {
+                            removed[1] += 1;
+                        }
                     }
                 }
             }
-            Err(e) => refusals.push(format!("{file}\t\toverview\t{}", tsv(&e))),
+            Err(e) => refusals.push(format!(
+                "{file}\t\toverview\t{}",
+                tsv(e.lines().next().unwrap_or("error"))
+            )),
         }
     }
     candidates.retain(|(_, s)| {
-        all_symbols.get(&s.name) == Some(&1)
-            && oracle.get(&s.name).is_some_and(|x| x.len() >= 2)
-            && !quoted.contains(&s.name)
+        if all_symbols.get(&s.name) != Some(&1) {
+            removed[0] += 1;
+            return false;
+        }
+        if !oracle.get(&s.name).is_some_and(|x| x.len() >= 2) {
+            removed[4] += 1;
+            return false;
+        }
+        if occurrences
+            .get(&s.name)
+            .is_some_and(|v| v.iter().any(|(_, w)| w.quoted))
+        {
+            removed[3] += 1;
+            return false;
+        }
+        true
     });
+    let mut eligible = Vec::new();
+    for (file, sym) in candidates {
+        let path = format!("/{}", sym.path);
+        let found = match call(&mut c, "find_c5", &file, &path, "", 0) {
+            Ok(v) => v,
+            Err(e) => {
+                refusals.push(format!(
+                    "{file}\t{path}\tfind\t{}",
+                    tsv(e.lines().next().unwrap_or("error"))
+                ));
+                continue;
+            }
+        };
+        let Some(expected) = oracle.get(&sym.name) else {
+            continue;
+        };
+        let declaration = match o.tool {
+            serena::Tool::Tocapu => serena::tocapu_find(&found).ok(),
+            serena::Tool::Serena => one(&found)
+                .ok()
+                .and_then(|v| v.get("body_location").and_then(|v| v.num_at("start_line")))
+                .and_then(|start| {
+                    expected
+                        .iter()
+                        .find(|(f, n)| f == &file && *n > start as usize)
+                        .map(|(_, n)| *n)
+                }),
+        };
+        let Some(declaration) = declaration else {
+            refusals.push(format!("{file}\t{path}\tdeclaration line not found"));
+            continue;
+        };
+        if occurrences.get(&sym.name).is_some_and(|v| {
+            v.iter()
+                .any(|(f, w)| (f != &file || w.line != declaration) && binding(w))
+        }) {
+            removed[2] += 1;
+            continue;
+        }
+        eligible.push((file, sym, declaration));
+    }
+    let mut candidates = eligible;
     candidates.sort_by(|a, b| (&a.0, &a.1.name).cmp(&(&b.0, &b.1.name)));
     let n = o.count.min(candidates.len());
     let selected: Vec<_> = (0..n)
@@ -347,45 +495,23 @@ pub fn c5(o: &Options) -> Result<(), String> {
     let mut failures = Vec::new();
     let mut times = Vec::new();
     let mut cold_candidates = Vec::new();
-    for (file, sym) in selected {
+    for (file, sym, declaration) in selected {
         eprintln!("C5 {file} {}", sym.path);
         let path = format!("/{}", sym.path);
-        let found = match call(&mut c, "find", &file, &path, "", 0).and_then(|s| one(&s)) {
-            Ok(v) => v,
-            Err(e) => {
-                refusals.push(format!("{file}\t{path}\tfind\t{}", tsv(&e)));
-                continue;
-            }
-        };
-        let Some(start) = found
-            .get("body_location")
-            .and_then(|v| v.num_at("start_line"))
-        else {
-            refusals.push(format!("{file}\t{path}\tmissing location"));
-            continue;
-        };
-        let Some(mut expected) = oracle.get(&sym.name).cloned() else {
-            refusals.push(format!("{file}\t{path}\tmissing oracle"));
-            continue;
-        };
-        let declaration = expected
-            .iter()
-            .filter(|(f, n)| f == &file && *n > start as usize)
-            .map(|(_, n)| *n)
-            .next();
-        let Some(declaration) = declaration else {
-            refusals.push(format!("{file}\t{path}\tdeclaration line not found"));
-            continue;
-        };
+        let mut expected = oracle.get(&sym.name).cloned().unwrap_or_default();
         expected.remove(&(file.clone(), declaration));
         let (result, t) = timed(|| {
-            call(&mut c, "references", &file, &path, "", 0).and_then(|s| serena::references(&s))
+            call(&mut c, "references_c5", &file, &path, "", 0)
+                .and_then(|s| parse_references(o.tool, &s))
         });
         times.push(t);
         let got = match result {
             Ok(x) => x,
             Err(e) => {
-                refusals.push(format!("{file}\t{path}\treferences\t{}", tsv(&e)));
+                refusals.push(format!(
+                    "{file}\t{path}\treferences\t{}",
+                    tsv(e.lines().next().unwrap_or("error"))
+                ));
                 continue;
             }
         };
@@ -412,7 +538,8 @@ pub fn c5(o: &Options) -> Result<(), String> {
         clean(o)?;
         let (mut client, _) = server(o, i + 2)?;
         let (answer, t) = timed(|| {
-            call(&mut client, "references", file, path, "", 0).and_then(|s| serena::references(&s))
+            call(&mut client, "references_c5", file, path, "", 0)
+                .and_then(|s| parse_references(o.tool, &s))
         });
         match answer {
             Ok(got) => println!(
@@ -422,7 +549,10 @@ pub fn c5(o: &Options) -> Result<(), String> {
             ),
             Err(e) => {
                 println!("| {file} {path} | {t:.3} | error | error |");
-                refusals.push(format!("{file}\t{path}\tcold\t{}", tsv(&e)));
+                refusals.push(format!(
+                    "{file}\t{path}\tcold\t{}",
+                    tsv(e.lines().next().unwrap_or("error"))
+                ));
             }
         }
         finish(&mut client);
@@ -435,6 +565,10 @@ pub fn c5(o: &Options) -> Result<(), String> {
         median(&times)
             .map(|x| format!("{x:.3}"))
             .unwrap_or_else(|| "not measured".into())
+    );
+    println!(
+        "Removed: uniqueness {}; name length/shape {}; bindings {}; quotes {}; fewer than two lines {}",
+        removed[0], removed[1], removed[2], removed[3], removed[4]
     );
     println!("\n## Failures\n");
     for row in &failures {
@@ -459,12 +593,77 @@ mod tests {
     #[test]
     fn comments_words_and_quotes() {
         let s = scan("alpha // ignored\n beta /* hidden\n stuff */ alpha 'quoted' https://host\n");
-        assert!(s.contains(&("alpha".into(), 1, false)));
-        assert!(s.contains(&("beta".into(), 2, false)));
-        assert!(s.contains(&("alpha".into(), 3, false)));
-        assert!(s.contains(&("quoted".into(), 3, true)));
-        assert!(s.contains(&("host".into(), 3, false)));
-        assert!(!s.iter().any(|x| x.0 == "ignored" || x.0 == "hidden"));
+        assert!(
+            s.iter()
+                .any(|w| w.name == "alpha" && w.line == 1 && !w.quoted)
+        );
+        assert!(
+            s.iter()
+                .any(|w| w.name == "beta" && w.line == 2 && !w.quoted)
+        );
+        assert!(
+            s.iter()
+                .any(|w| w.name == "alpha" && w.line == 3 && !w.quoted)
+        );
+        assert!(
+            s.iter()
+                .any(|w| w.name == "quoted" && w.line == 3 && w.quoted)
+        );
+        assert!(
+            s.iter()
+                .any(|w| w.name == "host" && w.line == 3 && !w.quoted)
+        );
+        assert!(!s.iter().any(|x| x.name == "ignored" || x.name == "hidden"));
+    }
+    #[test]
+    fn full_depth_uniqueness() {
+        let symbols = serena::tocapu_overview("x\nstruct Outer 1-5\n  field other 2\n    variable repeated_name 3\nfunction repeated_name 6-8").unwrap();
+        assert_eq!(
+            symbols.iter().filter(|s| s.name == "repeated_name").count(),
+            2
+        );
+    }
+    #[test]
+    fn candidate_name_lengths() {
+        let mut s = serena::Symbol {
+            path: "abcdefg".into(),
+            name: "abcdefg".into(),
+            kind: "Function".into(),
+        };
+        assert!(!valid_name(&s));
+        s.kind = "Struct".into();
+        assert!(valid_name(&s));
+    }
+    #[test]
+    fn declaration_and_binding_context() {
+        for text in [
+            "let target_name",
+            "| target_name",
+            "target_name : Type",
+            "target_name = value",
+        ] {
+            let words = scan(text);
+            assert!(
+                binding(words.iter().find(|w| w.name == "target_name").unwrap()),
+                "{text}"
+            );
+        }
+        for text in [
+            "target_name::item",
+            "target_name == value",
+            "target_name => value",
+        ] {
+            assert!(!binding(&scan(text)[0]), "{text}");
+        }
+    }
+    #[test]
+    fn quotes_and_rust_lifetimes() {
+        let words = scan(
+            "fn f<'a>(x: &'a Thing) { target_name(); let s = \"target_name\"; let c = 'x'; } ",
+        );
+        let occurrences: Vec<_> = words.iter().filter(|w| w.name == "target_name").collect();
+        assert!(!occurrences[0].quoted);
+        assert!(occurrences[1].quoted);
     }
     #[test]
     fn medians() {

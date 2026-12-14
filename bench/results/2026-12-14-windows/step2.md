@@ -36,9 +36,10 @@ diagnostics); it is answered `null` as §4.0 says.
 
 - Codex 0.177.4, in the quipu checkout: the model called `symbols` on `src/time.rs` with depth 1 and
   printed the outline (14 top-level symbols, two functions named `system_offset`).
-- **Claude Code: not shown.** The command-line client started the server and asked `tools/list`, then
-  stopped with "OAuth session expired" before the model's turn, twice. The step's own condition
-  ("works on Quipu from Claude Code") is therefore open until the owner runs it in a logged-in session.
+- Claude Code 2.1.346 (after the owner logged its command-line client in again, the same day): the model
+  called `symbols` on `src/time.rs` with depth 1, printed the same outline, and listed the seven tools as
+  `mcp__tocapu__<name>`. The condition of the step holds. This also closes the open point of step 1 (the
+  model's side under Claude Code).
 
 ## Not verified
 
