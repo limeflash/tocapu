@@ -21,6 +21,7 @@ pub(crate) fn server(o: &Options, n: usize) -> Result<(Client, f64), String> {
         &o.logs
             .join(format!("{}-{}-{n}.stderr.log", o.command, o.repo.name)),
         o.tool,
+        o.daemon,
     )?;
     c.initialize()?;
     Ok((c, start.elapsed().as_secs_f64()))
@@ -52,9 +53,14 @@ fn stats(name: &str, v: &[f64]) {
 pub(crate) fn short(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
-fn snapshot(c: &Client, label: &str) {
+fn snapshot(c: &Client, o: &Options, label: &str) {
     match proc::snapshot() {
-        Ok(all) => proc::report(label, &proc::tree(&all, c.pid())),
+        Ok(all) => {
+            proc::report(label, &proc::tree(&all, c.pid()));
+            if let Some(pid) = crate::daemon_cases::daemon_pid(o) {
+                proc::report("Daemon", &proc::tree(&all, pid));
+            }
+        }
         Err(e) => println!("{label}: snapshot error: {e}"),
     }
 }
@@ -122,6 +128,7 @@ pub fn start(o: &Options) -> Result<(), String> {
     for n in 1..=o.runs {
         eprintln!("start run {n}/{}", o.runs);
         clean(o)?;
+        crate::daemon_cases::stop(o);
         let (mut c, m1) = server(o, n)?;
         a.push(m1);
         let (list, raw) = c.request("tools/list", crate::mcp::obj(vec![]))?;
@@ -154,9 +161,9 @@ pub fn start(o: &Options) -> Result<(), String> {
             "\nM2a {t:.3} s: {}",
             r.as_ref().map(|_| "ok").unwrap_or_else(|e| e)
         );
-        snapshot(&c, "Memory right after the first call");
+        snapshot(&c, o, "Memory right after the first call");
         std::thread::sleep(Duration::from_secs(30));
-        snapshot(&c, "M3 and M4, 30 s after the first call");
+        snapshot(&c, o, "M3 and M4, 30 s after the first call");
         finish(&mut c);
         let (mut c, t) = server(o, n + o.runs)?;
         b.push(t);
@@ -182,6 +189,9 @@ pub fn sessions(o: &Options) -> Result<(), String> {
     for n in 1..=o.count {
         eprintln!("session {n}/{}", o.count);
         let (mut c, _) = server(o, n)?;
+        if n == 1 {
+            snapshot(&c, o, "M3: idle session");
+        }
         if let Err(e) = call(&mut c, "symbols", &o.file, "", "", 0) {
             println!("session {n} symbols error: {}", short(&e, 300));
         }
@@ -202,7 +212,25 @@ pub fn sessions(o: &Options) -> Result<(), String> {
         }
         proc::report(&format!("Session {}", i + 1), &tree);
     }
-    println!("\nTotal private bytes: {total}; process counts: {names:?}");
+    let front_total = total;
+    let mut daemon_total = 0;
+    let mut servers_total = 0;
+    if let Some(pid) = crate::daemon_cases::daemon_pid(o) {
+        let tree = proc::tree(&all, pid);
+        proc::report("Daemon tree", &tree);
+        for p in &tree {
+            if p.pid == pid {
+                daemon_total += p.private;
+            } else {
+                servers_total += p.private;
+            }
+            *names.entry(p.name.clone()).or_insert(0usize) += 1;
+        }
+    }
+    total += daemon_total + servers_total;
+    println!(
+        "\nPrivate bytes: fronts {front_total}; daemon {daemon_total}; language servers {servers_total}; all {total}; process counts: {names:?}"
+    );
     for c in &mut clients {
         finish(c);
     }

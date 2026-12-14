@@ -23,6 +23,7 @@ impl Client {
         home: &Path,
         log: &Path,
         tool: crate::serena::Tool,
+        daemon: bool,
     ) -> Result<Self, String> {
         let stderr =
             std::fs::File::create(log).map_err(|e| format!("log {}: {e}", log.display()))?;
@@ -52,9 +53,13 @@ impl Client {
                         "tocapu"
                     });
                 let mut c = Command::new(exe);
-                c.args(["mcp", "--no-daemon"])
-                    .env("TOCAPU_HOME", home)
-                    .env_remove("SERENA_HOME");
+                c.arg("mcp");
+                if daemon {
+                    c.arg("--home").arg(home);
+                } else {
+                    c.arg("--no-daemon");
+                }
+                c.env("TOCAPU_HOME", home).env_remove("SERENA_HOME");
                 c
             }
         };

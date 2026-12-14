@@ -7,14 +7,14 @@ use crate::{
 use std::{process::Command, time::Instant};
 
 #[derive(Debug)]
-struct Found {
-    name_line: usize,
-    start: usize,
+pub(crate) struct Found {
+    pub(crate) name_line: usize,
+    pub(crate) start: usize,
     end: usize,
-    text: String,
+    pub(crate) text: String,
 }
 
-fn found(s: &str) -> Result<Found, String> {
+pub(crate) fn found(s: &str) -> Result<Found, String> {
     let name_line = serena::tocapu_find(s)?;
     let header = s.lines().nth(1).ok_or("missing match")?;
     let range = header.split_whitespace().last().ok_or("missing range")?;
@@ -42,6 +42,7 @@ fn statement(lang: &str, second: bool) -> &'static str {
         ("go", true) => "_ = 1",
         ("typescript", false) => "void 0;",
         ("typescript", true) => "void 1;",
+        ("python", true) => "pass # tocapu second",
         _ => "pass",
     }
 }
@@ -74,7 +75,11 @@ fn opener(lang: &str, text: &str) -> Option<usize> {
     }
     None
 }
-fn add_statement(lang: &str, text: &str, second: bool) -> Option<(String, usize, String)> {
+pub(crate) fn add_statement(
+    lang: &str,
+    text: &str,
+    second: bool,
+) -> Option<(String, usize, String)> {
     let i = opener(lang, text)?;
     let mut lines: Vec<_> = text.split('\n').collect();
     let next = lines
@@ -99,7 +104,7 @@ fn add_statement(lang: &str, text: &str, second: bool) -> Option<(String, usize,
 fn lines(bytes: &[u8]) -> Vec<&[u8]> {
     bytes.split_inclusive(|b| *b == b'\n').collect()
 }
-fn exact_insertion(before: &[u8], after: &[u8]) -> Result<(usize, Vec<u8>), String> {
+pub(crate) fn exact_insertion(before: &[u8], after: &[u8]) -> Result<(usize, Vec<u8>), String> {
     let a = lines(before);
     let b = lines(after);
     let i = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
@@ -121,7 +126,7 @@ fn ending(line: &[u8]) -> &[u8] {
         b""
     }
 }
-fn check_replace(
+pub(crate) fn check_replace(
     before: &[u8],
     after: &[u8],
     f: &Found,
@@ -162,7 +167,7 @@ fn check_replace(
     }
     Ok(())
 }
-fn call(
+pub(crate) fn call(
     c: &mut Client,
     op: &str,
     file: &str,
@@ -269,7 +274,7 @@ impl Report {
         correctness::write_out(o, &rows)
     }
 }
-fn candidates(
+pub(crate) fn candidates(
     c: &mut Client,
     o: &Options,
     only_file: bool,

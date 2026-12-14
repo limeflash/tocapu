@@ -1,4 +1,5 @@
 mod correctness;
+mod daemon_cases;
 mod edits;
 #[allow(dead_code)]
 #[path = "../src/json.rs"]
@@ -76,6 +77,7 @@ const REPOS: [Repo; 5] = [
 struct Options {
     command: String,
     tool: serena::Tool,
+    daemon: bool,
     repo: &'static Repo,
     dir: PathBuf,
     home: PathBuf,
@@ -150,7 +152,8 @@ fn parse() -> Result<Options, String> {
     let mut args = raw.into_iter();
     let command = args.next().ok_or("missing command")?;
     if ![
-        "start", "sessions", "ops", "c1", "c2", "c4", "c4b", "c3", "c5", "c6", "c10",
+        "start", "sessions", "ops", "c1", "c2", "c4", "c4b", "c3", "c5", "c6", "c7", "c8", "c9",
+        "c10",
     ]
     .contains(&command.as_str())
     {
@@ -170,6 +173,7 @@ fn parse() -> Result<Options, String> {
     }
     let allowed = [
         "--tool",
+        "--mode",
         "--repo",
         "--file",
         "--symbol",
@@ -192,6 +196,17 @@ fn parse() -> Result<Options, String> {
         "tocapu" => serena::Tool::Tocapu,
         _ => return Err("invalid --tool".into()),
     };
+    let daemon = match opts.get("--mode").map(String::as_str).unwrap_or("front") {
+        "front" => false,
+        "daemon" => true,
+        _ => return Err("invalid --mode".into()),
+    };
+    if daemon && matches!(tool, serena::Tool::Serena) {
+        return Err("daemon mode requires tocapu".into());
+    }
+    if ["c7", "c8"].contains(&command.as_str()) && !daemon {
+        return Err("c7 and c8 require daemon mode".into());
+    }
     if matches!(tool, serena::Tool::Serena)
         && ["c2", "c4", "c4b", "c3", "c6", "c10"].contains(&command.as_str())
     {
@@ -223,12 +238,23 @@ fn parse() -> Result<Options, String> {
         .canonicalize()
         .map(plain)
         .map_err(|e| format!("repository: {e}"))?;
-    let home_path = base.join(match tool {
-        serena::Tool::Serena => "serena-home",
-        serena::Tool::Tocapu => "tocapu-home",
+    let home_path = base.join(if daemon {
+        "daemon-home"
+    } else {
+        match tool {
+            serena::Tool::Serena => "serena-home",
+            serena::Tool::Tocapu => "tocapu-home",
+        }
     });
     if matches!(tool, serena::Tool::Tocapu) {
         std::fs::create_dir_all(&home_path).map_err(|e| e.to_string())?;
+    }
+    if daemon {
+        let config = home_path.join("config");
+        let source = base.join("tocapu-home/config");
+        if !config.exists() && source.is_file() {
+            std::fs::copy(source, config).map_err(|e| e.to_string())?;
+        }
     }
     let home = home_path
         .canonicalize()
@@ -246,6 +272,7 @@ fn parse() -> Result<Options, String> {
     Ok(Options {
         command: command.clone(),
         tool,
+        daemon,
         repo,
         dir,
         home,
@@ -263,7 +290,9 @@ fn parse() -> Result<Options, String> {
             "--runs",
             if command == "start" {
                 3
-            } else if command == "c6" {
+            } else if command == "c7" {
+                10
+            } else if command == "c6" || command == "c8" {
                 5
             } else {
                 20
@@ -315,12 +344,14 @@ fn run() -> Result<(), String> {
         o.repo.lang,
         o.repo.url
     );
+    let _daemon = daemon_cases::DaemonGuard::new(&o);
     match o.command.as_str() {
         "start" => tasks::start(&o),
         "sessions" => tasks::sessions(&o),
         "ops" => tasks::ops(&o),
         "c1" => correctness::c1(&o),
         "c5" => correctness::c5(&o),
+        "c7" | "c8" | "c9" => daemon_cases::run(&o),
         "c2" | "c4" | "c4b" | "c3" | "c6" | "c10" => edits::run(&o),
         _ => unreachable!(),
     }

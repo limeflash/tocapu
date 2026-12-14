@@ -893,6 +893,8 @@ Stated plainly, so that nobody builds on them as facts. Each has the step of §9
 
 **Settled at step 5 (`bench/results/2026-12-14-windows/step5.md`):** `rename` exists; C4 passes for 145 of 150 symbols on five repositories, with 3 refusals by the servers and 2 failures where tsserver renamed an override of a built-in member (`toString`, `message`) and the tool reported the new errors; the rename half of C6 passes. The dependency-directory check applies to the path below the session root only.
 
+**Settled at step 6 on Windows (`bench/results/2026-12-14-windows/step6.md`):** the daemon exists as §1 describes; seven sessions on Quipu hold 102 MB in all (Serena 1,681 MB), a session's front 1.0 MB; C7, C8 (without the suspended server) and C9 (without the second account) pass on four languages. The pipe name carries a hash of the home directory, so a test home has its own daemon. A tool installed with `uv` from inside the Claude desktop app is invisible to a daemon started through WMI. **Open:** macOS; survival of the real daemon under each agent; the second-account test of §6.2.
+
 **Not run at all**
 1. **Python.** No Python language server was probed. All of §4.4, the Python rows of §1.5, §3.5 and §3.6, and the claim that pyright waits for the `workspace/configuration` answer are from reading source. (Step 3.)
 2. **macOS.** Every measurement and probe was on Windows 11. The daemon start through `setsid`, the socket path and peer check, the environment of a Dock-started agent, quarantine and signing of the binary are from documentation and general knowledge. (Steps 0, 6, 7.)
