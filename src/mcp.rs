@@ -260,34 +260,8 @@ fn handle_with(line: &str, tools: Option<&crate::tools::Tools>) -> Option<String
         "tools/list" => list(),
         "tools/call" => {
             let name = params.and_then(|p| p.str_at("name")).unwrap_or("");
-            let result = if name == "diagnostics" && tools.is_some() {
-                tools
-                    .map(|t| t.diagnostics(params.and_then(|p| p.get("arguments"))))
-                    .unwrap_or_else(|| Err(String::new()))
-            } else if name == "references" && tools.is_some() {
-                tools
-                    .map(|t| t.references(params.and_then(|p| p.get("arguments"))))
-                    .unwrap_or_else(|| Err(String::new()))
-            } else if name == "find_symbol" && tools.is_some() {
-                tools
-                    .map(|t| t.find_symbol(params.and_then(|p| p.get("arguments"))))
-                    .unwrap_or_else(|| Err(String::new()))
-            } else if name == "symbols" && tools.is_some() {
-                tools
-                    .map(|t| t.symbols(params.and_then(|p| p.get("arguments"))))
-                    .unwrap_or_else(|| Err(String::new()))
-            } else if name == "replace_symbol" && tools.is_some() {
-                tools
-                    .map(|t| t.replace_symbol(params.and_then(|p| p.get("arguments"))))
-                    .unwrap_or_else(|| Err(String::new()))
-            } else if name == "rename" && tools.is_some() {
-                tools
-                    .map(|t| t.rename(params.and_then(|p| p.get("arguments"))))
-                    .unwrap_or_else(|| Err(String::new()))
-            } else if name == "insert" && tools.is_some() {
-                tools
-                    .map(|t| t.insert(params.and_then(|p| p.get("arguments"))))
-                    .unwrap_or_else(|| Err(String::new()))
+            let result = if let Some(tools) = tools {
+                tools.call(name, params.and_then(|p| p.get("arguments")))
             } else if TOOLS.iter().any(|t| t.name == name) {
                 Err(format!(
                     "tocapu {name}: not implemented in this build (step 1 of the plan: the front only)."

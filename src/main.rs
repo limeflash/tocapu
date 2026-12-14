@@ -5,6 +5,8 @@ mod json;
 mod lang;
 mod lsp;
 mod mcp;
+#[allow(dead_code)]
+mod pipe;
 mod tools;
 
 use std::path::PathBuf;

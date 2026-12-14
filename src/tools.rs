@@ -187,25 +187,43 @@ pub fn server_root(file: &Path, session: &Path, language: Lang) -> (PathBuf, boo
     (found.unwrap_or_else(|| dir.to_path_buf()), missing)
 }
 
-pub struct Tools {
-    root: Result<PathBuf, String>,
+pub struct Shared {
     home: PathBuf,
     servers: Mutex<HashMap<(PathBuf, Lang), Arc<Client>>>,
-    seen: Mutex<SeenSet>,
     writes: Mutex<()>,
 }
-impl Tools {
-    pub fn new(project: Option<PathBuf>, home: PathBuf) -> Self {
+impl Shared {
+    pub fn new(home: PathBuf) -> Self {
         Self {
-            root: session_root(project),
             home,
             servers: Mutex::new(HashMap::new()),
-            seen: Mutex::new(SeenSet::default()),
             writes: Mutex::new(()),
         }
     }
+    pub fn stop(&self) {
+        for client in lock(&self.servers).values() {
+            client.stop();
+        }
+    }
+}
+pub struct Tools {
+    root: Result<PathBuf, String>,
+    seen: Mutex<SeenSet>,
+    shared: Arc<Shared>,
+}
+impl Tools {
+    pub fn new(project: Option<PathBuf>, home: PathBuf) -> Self {
+        Self::for_session(session_root(project), Arc::new(Shared::new(home)))
+    }
+    pub fn for_session(root: Result<PathBuf, String>, shared: Arc<Shared>) -> Self {
+        Self {
+            root,
+            seen: Mutex::new(SeenSet::default()),
+            shared,
+        }
+    }
     fn client(&self, root: &Path, language: Lang, deadline: Instant) -> Result<Arc<Client>, Error> {
-        let mut map = lock(&self.servers);
+        let mut map = lock(&self.shared.servers);
         let key = (root.to_path_buf(), language);
         if let Some(c) = map.get(&key)
             && c.alive()
@@ -213,9 +231,21 @@ impl Tools {
             return Ok(c.clone());
         }
         map.remove(&key);
-        let c = Client::start(root, &self.home, language, deadline)?;
+        let c = Client::start(root, &self.shared.home, language, deadline)?;
         map.insert(key, c.clone());
         Ok(c)
+    }
+    pub fn call(&self, name: &str, args: Option<&Value>) -> Result<String, String> {
+        match name {
+            "symbols" => self.symbols(args),
+            "find_symbol" => self.find_symbol(args),
+            "references" => self.references(args),
+            "diagnostics" => self.diagnostics(args),
+            "replace_symbol" => self.replace_symbol(args),
+            "insert" => self.insert(args),
+            "rename" => self.rename(args),
+            _ => Err(format!("unknown tool {name}")),
+        }
     }
     pub fn symbols(&self, args: Option<&Value>) -> Result<String, String> {
         let started = Instant::now();
@@ -603,7 +633,7 @@ impl Tools {
             None
         };
         let deadline = Instant::now() + Duration::from_secs(60);
-        let _guard = lock(&self.writes);
+        let _guard = lock(&self.shared.writes);
         let root = self.root.as_ref().map_err(Clone::clone)?;
         let file = checked_path(root, raw)?;
         let language = file_language(&file)?;
@@ -794,7 +824,7 @@ impl Tools {
         let input = parse_write(args, inserting)?;
         let deadline = Instant::now() + Duration::from_secs(45);
         let pending = {
-            let _guard = lock(&self.writes);
+            let _guard = lock(&self.shared.writes);
             self.write_under_lock(&input, deadline)?
         };
         let (first, last, symbol, after) = self.refine(&pending);
@@ -1042,9 +1072,7 @@ impl Tools {
         }
     }
     pub fn stop(&self) {
-        for client in lock(&self.servers).values() {
-            client.stop();
-        }
+        self.shared.stop();
     }
 }
 
