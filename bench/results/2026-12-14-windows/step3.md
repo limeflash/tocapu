@@ -23,8 +23,8 @@ the binary, 16 in the harness; clippy and fmt clean.
 - The samples differ per tool (each tool's outline feeds the selection), so the rows compare rates, not
   the same symbols.
 - Every tocapu failure was read. None was found to be a wrong answer of the tool; all are the oracle's:
-  the word in a docstring or comment (flask 6, ripgrep 1), a call through `super()` or an untyped value
-  that is another symbol (flask 4, ripgrep 1), a second symbol of the same name the uniqueness rule did
+  the word in a docstring or comment (flask 7, ripgrep 1), a call through `super()` or an untyped value
+  that is another symbol (flask 3, ripgrep 1), a second symbol of the same name the uniqueness rule did
   not see (cobra 2, zod 2), lines the scanner skips (quipu 1, ripgrep 1, zod 1), a use inside a
   `macro_rules!` body (ripgrep 1), not classified (ripgrep 1: `tests/matchedf`).
   Consequence: C5 at this oracle cannot show "passes" for Python; it shows no tool error in 250 symbols.
