@@ -1,7 +1,10 @@
 mod daemon;
 #[allow(dead_code)]
 mod json;
+mod lang;
+mod lsp;
 mod mcp;
+mod tools;
 
 use std::path::PathBuf;
 
@@ -12,8 +15,20 @@ fn main() {
     let mut started = None;
     let mut life = 900;
     let mut detach = false;
+    let mut no_daemon = false;
+    let mut project = None;
+    let mut probe_file = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--no-daemon") if !no_daemon => no_daemon = true,
+            Some("--project") if project.is_none() => {
+                project = Some(PathBuf::from(args.next().unwrap_or_else(|| usage())))
+            }
+            Some(value)
+                if command == "probe" && !value.starts_with('-') && probe_file.is_none() =>
+            {
+                probe_file = Some(value.to_string())
+            }
             Some("--home") if home.is_none() => {
                 home = Some(PathBuf::from(args.next().unwrap_or_else(|| usage())))
             }
@@ -44,7 +59,12 @@ fn main() {
             std::process::exit(1)
         });
     let result = match command.to_str() {
-        Some("mcp") if started.is_none() && life == 900 && !detach => mcp::run(home),
+        Some("mcp") if started.is_none() && life == 900 && !detach => {
+            mcp::run(home, no_daemon, project)
+        }
+        Some("probe") if !no_daemon && started.is_none() && life == 900 && !detach => {
+            tools::probe(&probe_file.unwrap_or_else(|| usage()), project, home)
+        }
         Some("daemon") if detach && started.is_none() && life == 900 => daemon::detach(&home),
         Some("daemon")
             if !detach

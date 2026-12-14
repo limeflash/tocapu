@@ -1,0 +1,556 @@
+use crate::{
+    json::{self, Value},
+    lang,
+};
+use std::collections::{BTreeSet, HashMap};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+pub fn s(v: &str) -> Value {
+    Value::Str(v.into())
+}
+pub fn obj(v: Vec<(&str, Value)>) -> Value {
+    Value::Obj(v.into_iter().map(|(k, v)| (k.into(), v)).collect())
+}
+fn array(v: Vec<Value>) -> Value {
+    Value::Arr(v)
+}
+fn number(v: u64) -> Value {
+    Value::Num(v as f64)
+}
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn uri(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    let mut out = if path.starts_with('/') {
+        "file://".to_string()
+    } else {
+        "file:///".to_string()
+    };
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/ :".contains(&b) && b != b' ' {
+            out.push(char::from(b));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Timeout,
+    Stopped,
+    Rpc(i64, String),
+    Other(String),
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => write!(f, "language server timed out"),
+            Self::Stopped => write!(f, "the language server stopped; call again"),
+            Self::Rpc(c, m) => write!(f, "language server error {c}: {m}"),
+            Self::Other(m) => f.write_str(m),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct State {
+    pub quiescent: bool,
+    pub health: String,
+    pub message: String,
+    pub progress: String,
+    pub requests: BTreeSet<String>,
+}
+type Pending = HashMap<u64, mpsc::Sender<Value>>;
+pub struct Client {
+    child: Mutex<Child>,
+    out: Arc<Mutex<ChildStdin>>,
+    pending: Arc<Mutex<Pending>>,
+    pub state: Arc<Mutex<State>>,
+    dead: Arc<AtomicBool>,
+    next: AtomicU64,
+    docs: Mutex<HashMap<PathBuf, (u64, String)>>,
+    pub encoding: Mutex<String>,
+    pub spawned: Instant,
+    pub initialized: Mutex<Duration>,
+}
+
+fn send(out: &Mutex<ChildStdin>, value: &Value) -> io::Result<()> {
+    let body = json::to_string(value);
+    let mut out = lock(out);
+    write!(out, "Content-Length: {}\r\n\r\n{}", body.len(), body)?;
+    out.flush()
+}
+
+fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':')
+            && key.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse::<usize>().ok();
+        }
+    }
+    let n = length
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length"))?;
+    if n > 64 * 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "message too large",
+        ));
+    }
+    let mut buf = vec![0; n];
+    reader.read_exact(&mut buf)?;
+    let text = std::str::from_utf8(&buf)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8"))?;
+    json::parse(text)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
+fn id_number(v: &Value) -> Option<u64> {
+    if let Value::Num(n) = v
+        && *n >= 0.0
+        && n.fract() == 0.0
+    {
+        return Some(*n as u64);
+    }
+    None
+}
+fn folder(root: &Path) -> Value {
+    obj(vec![
+        ("uri", s(&uri(root))),
+        (
+            "name",
+            s(&root
+                .file_name()
+                .unwrap_or(root.as_os_str())
+                .to_string_lossy()),
+        ),
+    ])
+}
+fn server_reply(method: &str, params: Option<&Value>, root: &Path) -> Result<Value, ()> {
+    match method {
+        "workspace/configuration" => Ok(array(
+            params
+                .and_then(|v| v.get("items"))
+                .and_then(Value::as_array)
+                .unwrap_or(&[])
+                .iter()
+                .map(|_| Value::Null)
+                .collect(),
+        )),
+        "workspace/applyEdit" => Ok(obj(vec![("applied", Value::Bool(false))])),
+        "workspace/workspaceFolders" => Ok(array(vec![folder(root)])),
+        "client/registerCapability"
+        | "client/unregisterCapability"
+        | "window/workDoneProgress/create"
+        | "window/showMessageRequest" => Ok(Value::Null),
+        _ if method.ends_with("/refresh") => Ok(Value::Null),
+        _ => Err(()),
+    }
+}
+fn reader(
+    stdout: impl Read,
+    out: Arc<Mutex<ChildStdin>>,
+    pending: Arc<Mutex<Pending>>,
+    state: Arc<Mutex<State>>,
+    dead: Arc<AtomicBool>,
+    root: PathBuf,
+) {
+    let mut reader = BufReader::new(stdout);
+    while let Ok(Some(msg)) = read_message(&mut reader) {
+        if let Some(method) = msg.str_at("method") {
+            if let Some(id) = msg.get("id") {
+                lock(&state).requests.insert(method.to_string());
+                let answer = match server_reply(method, msg.get("params"), &root) {
+                    Ok(v) => obj(vec![
+                        ("jsonrpc", s("2.0")),
+                        ("id", id.clone()),
+                        ("result", v),
+                    ]),
+                    Err(()) => obj(vec![
+                        ("jsonrpc", s("2.0")),
+                        ("id", id.clone()),
+                        (
+                            "error",
+                            obj(vec![
+                                ("code", Value::Num(-32601.0)),
+                                ("message", s("Method not found")),
+                            ]),
+                        ),
+                    ]),
+                };
+                let _ = send(&out, &answer);
+            } else if let Some(params) = msg.get("params") {
+                let mut st = lock(&state);
+                match method {
+                    "experimental/serverStatus" => {
+                        st.quiescent = matches!(params.get("quiescent"), Some(Value::Bool(true)));
+                        st.health = params.str_at("health").unwrap_or("").into();
+                        st.message = params.str_at("message").unwrap_or("").into();
+                    }
+                    "$/progress" => {
+                        if let Some(v) = params.get("value") {
+                            let title = v.str_at("title").unwrap_or("");
+                            let message = v.str_at("message").unwrap_or("");
+                            if !title.is_empty() || !message.is_empty() {
+                                st.progress = [title, message]
+                                    .into_iter()
+                                    .filter(|x| !x.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join(": ");
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        } else if let Some(id) = msg.get("id").and_then(id_number)
+            && let Some(tx) = lock(&pending).remove(&id)
+        {
+            let _ = tx.send(msg);
+        }
+    }
+    dead.store(true, Ordering::SeqCst);
+    lock(&pending).clear();
+}
+impl Client {
+    pub fn start(root: &Path, home: &Path, deadline: Instant) -> Result<Arc<Self>, Error> {
+        let exe = lang::rust_analyzer(root).map_err(Error::Other)?;
+        let mut hash = 0xcbf29ce484222325u64;
+        for b in root.to_string_lossy().bytes() {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+        }
+        std::fs::create_dir_all(home.join("logs")).map_err(|e| Error::Other(e.to_string()))?;
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(home.join("logs").join(format!("rust-{hash:016x}.log")))
+            .map_err(|e| Error::Other(e.to_string()))?;
+        let mut cmd = Command::new(exe);
+        cmd.current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(log));
+        lang::no_window(&mut cmd);
+        let spawned = Instant::now();
+        let mut child = cmd.spawn().map_err(|e| Error::Other(e.to_string()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Other("server stdin unavailable".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Other("server stdout unavailable".into()))?;
+        let out = Arc::new(Mutex::new(stdin));
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let state = Arc::new(Mutex::new(State::default()));
+        let dead = Arc::new(AtomicBool::new(false));
+        {
+            let (o, p, s, d, r) = (
+                out.clone(),
+                pending.clone(),
+                state.clone(),
+                dead.clone(),
+                root.to_path_buf(),
+            );
+            std::thread::spawn(move || reader(stdout, o, p, s, d, r));
+        }
+        let c = Arc::new(Self {
+            child: Mutex::new(child),
+            out,
+            pending,
+            state,
+            dead,
+            next: AtomicU64::new(1),
+            docs: Mutex::new(HashMap::new()),
+            encoding: Mutex::new("utf-16".into()),
+            spawned,
+            initialized: Mutex::new(Duration::ZERO),
+        });
+        let bool_true = || Value::Bool(true);
+        let params = obj(vec![
+            ("processId", number(u64::from(std::process::id()))),
+            ("rootUri", s(&uri(root))),
+            ("workspaceFolders", array(vec![folder(root)])),
+            (
+                "capabilities",
+                obj(vec![
+                    (
+                        "general",
+                        obj(vec![(
+                            "positionEncodings",
+                            array(vec![s("utf-8"), s("utf-16")]),
+                        )]),
+                    ),
+                    (
+                        "experimental",
+                        obj(vec![("serverStatusNotification", bool_true())]),
+                    ),
+                    ("window", obj(vec![("workDoneProgress", bool_true())])),
+                    (
+                        "workspace",
+                        obj(vec![
+                            ("configuration", bool_true()),
+                            (
+                                "didChangeWatchedFiles",
+                                obj(vec![("dynamicRegistration", bool_true())]),
+                            ),
+                            (
+                                "workspaceEdit",
+                                obj(vec![
+                                    ("documentChanges", bool_true()),
+                                    ("failureHandling", s("abort")),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "textDocument",
+                        obj(vec![
+                            (
+                                "documentSymbol",
+                                obj(vec![("hierarchicalDocumentSymbolSupport", bool_true())]),
+                            ),
+                            ("rename", obj(vec![("prepareSupport", bool_true())])),
+                            (
+                                "publishDiagnostics",
+                                obj(vec![("versionSupport", bool_true())]),
+                            ),
+                            (
+                                "diagnostic",
+                                obj(vec![("dynamicRegistration", bool_true())]),
+                            ),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "initializationOptions",
+                obj(vec![
+                    ("files", obj(vec![("watcher", s("server"))])),
+                    (
+                        "workspace",
+                        obj(vec![(
+                            "symbol",
+                            obj(vec![("search", obj(vec![("kind", s("all_symbols"))]))]),
+                        )]),
+                    ),
+                    ("checkOnSave", bool_true()),
+                    ("cachePriming", obj(vec![("enable", Value::Bool(false))])),
+                ]),
+            ),
+        ]);
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(30));
+        let result = c.request("initialize", params, timeout)?;
+        *lock(&c.initialized) = spawned.elapsed();
+        if let Some(enc) = result
+            .get("capabilities")
+            .and_then(|v| v.str_at("positionEncoding"))
+        {
+            *lock(&c.encoding) = enc.into();
+        }
+        c.notify("initialized", obj(vec![]))?;
+        Ok(c)
+    }
+    pub fn alive(&self) -> bool {
+        !self.dead.load(Ordering::SeqCst)
+    }
+    pub fn notify(&self, method: &str, params: Value) -> Result<(), Error> {
+        send(
+            &self.out,
+            &obj(vec![
+                ("jsonrpc", s("2.0")),
+                ("method", s(method)),
+                ("params", params),
+            ]),
+        )
+        .map_err(|_| Error::Stopped)
+    }
+    pub fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, Error> {
+        if !self.alive() {
+            return Err(Error::Stopped);
+        }
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        lock(&self.pending).insert(id, tx);
+        if send(
+            &self.out,
+            &obj(vec![
+                ("jsonrpc", s("2.0")),
+                ("id", number(id)),
+                ("method", s(method)),
+                ("params", params),
+            ]),
+        )
+        .is_err()
+        {
+            lock(&self.pending).remove(&id);
+            return Err(Error::Stopped);
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(msg) => {
+                if let Some(err) = msg.get("error") {
+                    let code = match err.get("code") {
+                        Some(Value::Num(n)) => *n as i64,
+                        _ => 0,
+                    };
+                    Err(Error::Rpc(
+                        code,
+                        err.str_at("message").unwrap_or("unknown error").into(),
+                    ))
+                } else {
+                    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                lock(&self.pending).remove(&id);
+                let _ = self.notify("$/cancelRequest", obj(vec![("id", number(id))]));
+                Err(Error::Timeout)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Stopped),
+        }
+    }
+    pub fn open(&self, path: &Path, text: &str) -> Result<(), Error> {
+        let mut docs = lock(&self.docs);
+        let uri = s(&uri(path));
+        if let Some((version, old)) = docs.get_mut(path) {
+            if old != text {
+                *version += 1;
+                self.notify(
+                    "textDocument/didChange",
+                    obj(vec![
+                        (
+                            "textDocument",
+                            obj(vec![("uri", uri), ("version", number(*version))]),
+                        ),
+                        ("contentChanges", array(vec![obj(vec![("text", s(text))])])),
+                    ]),
+                )?;
+                *old = text.into();
+            }
+        } else {
+            self.notify(
+                "textDocument/didOpen",
+                obj(vec![(
+                    "textDocument",
+                    obj(vec![
+                        ("uri", uri),
+                        ("languageId", s("rust")),
+                        ("version", number(1)),
+                        ("text", s(text)),
+                    ]),
+                )]),
+            )?;
+            docs.insert(path.to_path_buf(), (1, text.into()));
+        }
+        Ok(())
+    }
+    pub fn symbols(&self, path: &Path, deadline: Instant) -> Result<Value, Error> {
+        for attempt in 0..=3 {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            if timeout.is_zero() {
+                return Err(Error::Timeout);
+            }
+            let res = self.request(
+                "textDocument/documentSymbol",
+                obj(vec![("textDocument", obj(vec![("uri", s(&uri(path)))]))]),
+                timeout,
+            );
+            if matches!(res, Err(Error::Rpc(-32801, _))) && attempt < 3 {
+                let pause = Duration::from_millis(200);
+                if deadline.saturating_duration_since(Instant::now()) < pause {
+                    return Err(Error::Timeout);
+                }
+                std::thread::sleep(pause);
+            } else {
+                return res;
+            }
+        }
+        Err(Error::Timeout)
+    }
+    pub fn status_text(&self) -> String {
+        let st = lock(&self.state);
+        if !st.message.is_empty() {
+            st.message.clone()
+        } else if !st.progress.is_empty() {
+            st.progress.clone()
+        } else if !st.health.is_empty() {
+            st.health.clone()
+        } else {
+            "starting".into()
+        }
+    }
+    pub fn stop(&self) -> Option<i32> {
+        let _ = self.request("shutdown", Value::Null, Duration::from_secs(2));
+        let _ = self.notify("exit", Value::Null);
+        let start = Instant::now();
+        let mut child = lock(&self.child);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.code(),
+                Ok(None) if start.elapsed() < Duration::from_secs(1) => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                _ => break,
+            }
+        }
+        // ponytail: the process tree is not in a Job Object yet; step 6 (the daemon) adds it
+        let _ = child.kill();
+        child.wait().ok().and_then(|s| s.code())
+    }
+}
+impl Drop for Client {
+    fn drop(&mut self) {
+        let child = self.child.get_mut().unwrap_or_else(|e| e.into_inner());
+        if child.try_wait().ok().flatten().is_none() {
+            // ponytail: the process tree is not in a Job Object yet; step 6 (the daemon) adds it
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn uri_encoding() {
+        assert!(uri(Path::new("/tmp/é space.rs")).ends_with("/tmp/%C3%A9%20space.rs"));
+    }
+    #[test]
+    fn framing() {
+        let data = b"Content-Length: 2\r\n\r\n{}Content-Length: 4\r\n\r\nnull";
+        struct Chunks<'a>(&'a [u8]);
+        impl std::io::Read for Chunks<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = buf.len().min(3).min(self.0.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let mut r = BufReader::new(Chunks(data));
+        assert!(matches!(read_message(&mut r), Ok(Some(Value::Obj(_)))));
+        assert!(matches!(read_message(&mut r), Ok(Some(Value::Null))));
+    }
+}

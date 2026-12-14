@@ -226,7 +226,11 @@ fn error(id: Value, code: i32, message: &str) -> String {
         ),
     ]))
 }
+#[cfg(test)]
 fn handle(line: &str) -> Option<String> {
+    handle_with(line, None)
+}
+fn handle_with(line: &str, tools: Option<&crate::tools::Tools>) -> Option<String> {
     let v = match json::parse(line) {
         Ok(v) => v,
         Err(_) => return Some(error(Value::Null, -32700, "Parse error")),
@@ -256,19 +260,25 @@ fn handle(line: &str) -> Option<String> {
         "tools/list" => list(),
         "tools/call" => {
             let name = params.and_then(|p| p.str_at("name")).unwrap_or("");
-            let text = if TOOLS.iter().any(|t| t.name == name) {
-                format!(
+            let result = if name == "symbols" && tools.is_some() {
+                tools
+                    .map(|t| t.symbols(params.and_then(|p| p.get("arguments"))))
+                    .unwrap_or_else(|| Err(String::new()))
+            } else if TOOLS.iter().any(|t| t.name == name) {
+                Err(format!(
                     "tocapu {name}: not implemented in this build (step 1 of the plan: the front only)."
-                )
+                ))
             } else {
-                format!("unknown tool {name}")
+                Err(format!("unknown tool {name}"))
             };
+            let is_error = result.is_err();
+            let text = result.unwrap_or_else(|e| e);
             obj(vec![
                 (
                     "content",
                     Value::Arr(vec![obj(vec![("type", s("text")), ("text", s(&text))])]),
                 ),
-                ("isError", Value::Bool(true)),
+                ("isError", Value::Bool(is_error)),
             ])
         }
         "notifications/initialized" | "notifications/cancelled" => return None,
@@ -321,7 +331,8 @@ fn log_request(home: &std::path::Path, line: &str) -> Option<String> {
     daemon::log(home, "front.log", &info);
     Some(method.into())
 }
-pub fn run(home: PathBuf) -> Result<(), String> {
+pub fn run(home: PathBuf, no_daemon: bool, project: Option<PathBuf>) -> Result<(), String> {
+    let tools = no_daemon.then(|| Arc::new(crate::tools::Tools::new(project, home.clone())));
     let mut names: Vec<_> = std::env::vars_os()
         .map(|(k, _)| k.to_string_lossy().into_owned())
         .collect();
@@ -365,33 +376,39 @@ pub fn run(home: PathBuf) -> Result<(), String> {
         let line = match line {
             Ok(l) => l,
             Err(_) => {
-                let mut out = output.lock().unwrap();
+                let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
                 writeln!(out, "{}", error(Value::Null, -32700, "Parse error")).ok();
                 out.flush().ok();
                 continue;
             }
         };
         let method = log_request(&home, &line);
-        if method.as_deref() == Some("initialize") {
+        if !no_daemon && method.as_deref() == Some("initialize") {
             let h = home.clone();
             thread::spawn(move || daemon::ensure(&h));
         }
-        let write = |line: String, output: Arc<Mutex<io::Stdout>>| {
-            if let Some(reply) = handle(&line) {
-                let mut out = output.lock().unwrap();
+        let write = |line: String,
+                     output: Arc<Mutex<io::Stdout>>,
+                     tools: Option<Arc<crate::tools::Tools>>| {
+            if let Some(reply) = handle_with(&line, tools.as_deref()) {
+                let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = writeln!(out, "{reply}");
                 let _ = out.flush();
             }
         };
         if method.as_deref() == Some("tools/call") {
             let out = output.clone();
-            threads.push(thread::spawn(move || write(line, out)));
+            let t = tools.clone();
+            threads.push(thread::spawn(move || write(line, out, t)));
         } else {
-            write(line, output.clone());
+            write(line, output.clone(), tools.clone());
         }
     }
     for t in threads {
         let _ = t.join();
+    }
+    if let Some(tools) = tools {
+        tools.stop();
     }
     daemon::log(&home, "front.log", "stdin closed");
     Ok(())

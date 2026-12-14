@@ -52,7 +52,7 @@ impl Client {
                         "tocapu"
                     });
                 let mut c = Command::new(exe);
-                c.arg("mcp")
+                c.args(["mcp", "--no-daemon"])
                     .env("TOCAPU_HOME", home)
                     .env_remove("SERENA_HOME");
                 c

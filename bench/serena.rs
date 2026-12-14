@@ -28,7 +28,11 @@ pub fn call(
         Tool::Tocapu => match operation {
             "symbols" => (
                 "symbols",
-                vec![("path", mcp::s(file)), ("depth", Value::Num(depth as f64))],
+                // Serena counts levels below the top (0 = top level only); tocapu counts levels (1).
+                vec![
+                    ("path", mcp::s(file)),
+                    ("depth", Value::Num((depth + 1) as f64)),
+                ],
             ),
             "find" => (
                 "find_symbol",
