@@ -1,4 +1,5 @@
 mod correctness;
+mod edits;
 #[allow(dead_code)]
 #[path = "../src/json.rs"]
 mod json;
@@ -88,6 +89,7 @@ struct Options {
     every: usize,
     cold: usize,
     out: Option<PathBuf>,
+    build: Option<String>,
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -147,7 +149,11 @@ fn parse() -> Result<Options, String> {
     }
     let mut args = raw.into_iter();
     let command = args.next().ok_or("missing command")?;
-    if !["start", "sessions", "ops", "c1", "c5"].contains(&command.as_str()) {
+    if ![
+        "start", "sessions", "ops", "c1", "c2", "c3", "c5", "c6", "c10",
+    ]
+    .contains(&command.as_str())
+    {
         return Err(format!("unknown command {command}"));
     }
     let mut opts = std::collections::BTreeMap::new();
@@ -174,6 +180,7 @@ fn parse() -> Result<Options, String> {
         "--every",
         "--cold",
         "--out",
+        "--build",
     ];
     for k in opts.keys() {
         if !allowed.contains(&k.as_str()) {
@@ -185,6 +192,10 @@ fn parse() -> Result<Options, String> {
         "tocapu" => serena::Tool::Tocapu,
         _ => return Err("invalid --tool".into()),
     };
+    if matches!(tool, serena::Tool::Serena) && ["c2", "c3", "c6", "c10"].contains(&command.as_str())
+    {
+        return Err("not implemented for Serena".into());
+    }
     let name = opts.get("--repo").ok_or("missing --repo")?;
     let repo = REPOS
         .iter()
@@ -247,7 +258,16 @@ fn parse() -> Result<Options, String> {
             .get("--symbol")
             .cloned()
             .unwrap_or_else(|| repo.symbol.into()),
-        runs: number("--runs", if command == "start" { 3 } else { 20 })?,
+        runs: number(
+            "--runs",
+            if command == "start" {
+                3
+            } else if command == "c6" {
+                5
+            } else {
+                20
+            },
+        )?,
         count: number("--count", if command == "sessions" { 7 } else { 50 })?,
         depth: number("--depth", 2)?,
         max_files: opts
@@ -260,6 +280,7 @@ fn parse() -> Result<Options, String> {
         every: number("--every", 1)?,
         cold: number("--cold", 3)?,
         out: opts.get("--out").map(PathBuf::from),
+        build: opts.get("--build").cloned(),
     })
 }
 fn main() {
@@ -290,6 +311,7 @@ fn run() -> Result<(), String> {
         "ops" => tasks::ops(&o),
         "c1" => correctness::c1(&o),
         "c5" => correctness::c5(&o),
+        "c2" | "c3" | "c6" | "c10" => edits::run(&o),
         _ => unreachable!(),
     }
 }

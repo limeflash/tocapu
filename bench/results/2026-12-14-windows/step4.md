@@ -38,8 +38,12 @@ Refusals change nothing. Their classes, from the first 50 of each report (the re
 
 ## Not verified
 
-- C2, C3, C6 and C10 as harness tasks do not exist; only the hand checks above were made. So the step's
-  condition "C1, C2, C3, C6, C10 pass for four languages on Windows and macOS" holds for C1 on Windows.
+- C2, C3, C6 and C10 now exist as harness tasks (section below) and pass on Windows; macOS is not run, so
+  the step's condition holds for Windows only.
+- The rename half of C6 (rename within the same second of an outside change) waits for step 5.
+- C10 `nonascii` on Go and TypeScript: the tool refuses ("shares its line with other code"), so the
+  position conversion behind a non-ASCII prefix is exercised on Rust only (20 of 20).
+- C2, C3, C6, C10 were not run against Serena (the tasks are tocapu-only until step 8).
 - `insert` was run by hand on Go and Rust only; `replace_symbol` with a different text on Go and Rust only.
 - A locked or read-only file, a file changed during the call, a symbolic link, a BOM: unit tests on
   temporary files only, not through the tool.
@@ -53,3 +57,42 @@ Refusals change nothing. Their classes, from the first 50 of each report (the re
 Grok did both rounds (29 and 23 minutes); Codex was tried once after its limit's stated reset time and
 stopped on the limit again. One fix was made by hand: `insert` placed the text on the far side of an
 existing blank line, gluing it to the neighbouring symbol; it now goes next to the anchor.
+
+## C2, C3, C6, C10 (added after the first report)
+
+Harness tasks `c2`, `c3`, `c6`, `c10` (`bench/edits.rs`), tocapu only. Files `c2-*`, `c3-*`, `c6-*`,
+`c10-*-tocapu.md`. Passed / failed / refused; "skipped" are candidates the task did not use (ambiguous
+name, no body opener, a name inside a Go `var (` group).
+
+| Repository | C2 (50 functions) | C3 before + after (50 symbols) | C6 (5 rounds x 4 checks) | C10 |
+|---|---|---|---|---|
+| quipu | 50/0/0, build same | 100/0/0, build same | 20/0/0 | 70/0/0 |
+| ripgrep | 50/0/0, build same | 100/0/0, build same | 20/0/0 | 70/0/0 |
+| cobra | 50/0/0, build same | 100/0/0, build same | 20/0/0 | 54/0/0, 16 no body |
+| zod | 50/0/0, 228 type errors before and after | 100/0/0, 228 before and after | 20/0/0 | 48/0/0, 22 no body |
+| flask | 50/0/0, compiles | 100/0/0, compiles | 20/0/0 | 60/0/0 |
+
+- Build check: `cargo check --all-targets`, `go build ./...`, `python -m compileall` (syntax only), and for
+  zod `tsc --noEmit` through a config outside the repository; zod has no dependencies installed, so the
+  check is "the same 228 errors", not "no errors".
+- C2: the file differs from the old one by exactly the added line, after the body's opening line.
+  1,068 candidates skipped on zod (names that match several symbols).
+- C3: the oracle's own start of the comment run agreed with the tool's in 250 of 250 cases.
+- C6 checks, each 5 of 5 per repository: outline after an outside change, references after it, replace
+  with the old text (refused with the current text, then applied to the new lines), references after an
+  outside change of a file the session never opened.
+- C10 variants: LF, CRLF, mixed, BOM, no final newline, tabs/spaces flipped, non-ASCII before the name.
+  In a mixed file the added line gets LF, the dominant ending (47 of 47). "No body": all 20 `nonascii`
+  cases on Go and TypeScript and 3 `mixed` ones.
+- Every checked-out source file of the five repositories has CRLF endings (git on Windows), so C1 to C6
+  ran on CRLF files; LF is covered by C10 only.
+
+Found by C10 and fixed: `replace_symbol` rewrote the line endings of unchanged lines of the symbol in a
+file with mixed endings. `replace_lines` now keeps the bytes of the lines that open and close both texts
+alike. C1 re-run after the fix: cobra 789/0/0, flask 411/0/254, quipu 2,549/0/50, `git diff` clean.
+
+Harness faults found on the first run and fixed, not tool faults: LF was assumed for checked-out files;
+a declaration was inserted inside a Go `var (` group; a TypeScript return type literal `): {` was taken
+for the body's opening line.
+
+Codex (gpt-6.1-terra, medium) wrote the harness tasks in one round of about 5 minutes.

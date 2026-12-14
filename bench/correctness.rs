@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
-fn files(o: &Options) -> Result<Vec<String>, String> {
+pub(crate) fn files(o: &Options) -> Result<Vec<String>, String> {
     fn walk(base: &Path, dir: &Path, ext: &str, out: &mut Vec<String>) -> Result<(), String> {
         for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
             let entry = entry.map_err(|e| e.to_string())?;
@@ -59,7 +59,7 @@ fn tocapu_body(text: &str) -> Result<crate::json::Value, String> {
         crate::json::Value::Str(body.into()),
     )]))
 }
-fn write_out(o: &Options, rows: &[String]) -> Result<(), String> {
+pub(crate) fn write_out(o: &Options, rows: &[String]) -> Result<(), String> {
     if let Some(path) = &o.out {
         std::fs::write(path, rows.join("\n") + "\n")
             .map_err(|e| format!("output {}: {e}", path.display()))?;

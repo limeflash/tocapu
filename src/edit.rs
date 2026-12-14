@@ -482,23 +482,26 @@ pub fn rebase_indent(text: &str, target: &str) -> (String, Rebase) {
 
 pub fn replace_lines(file: &str, first: usize, last: usize, prepared: &str) -> String {
     let lines = split_lines(file);
-    let Some(head) = lines.get(first) else {
-        return file.to_string();
-    };
-    let Some(tail) = lines.get(last) else {
-        return file.to_string();
-    };
-    if first > last {
+    if first > last || lines.get(last).is_none() {
         return file.to_string();
     }
-    let prefix = file.get(..head.start).unwrap_or("");
-    let brk = file.get(tail.content_end..tail.end).unwrap_or("");
-    let suffix = file.get(tail.end..).unwrap_or("");
+    // Lines that open or close both texts alike keep their bytes, line endings included,
+    // so a file with mixed endings changes only where the text does.
+    let old = &lines[first..=last];
+    let new: Vec<&str> = prepared
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let text = |l: &Line| file.get(l.start..l.content_end).unwrap_or("");
+    let room = old.len().min(new.len()) - 1;
+    let p = (0..room).take_while(|&i| text(&old[i]) == new[i]).count();
+    let s = (0..room - p)
+        .take_while(|&i| text(&old[old.len() - 1 - i]) == new[new.len() - 1 - i])
+        .count();
     let mut out = String::with_capacity(file.len().saturating_add(prepared.len()));
-    out.push_str(prefix);
-    out.push_str(prepared);
-    out.push_str(brk);
-    out.push_str(suffix);
+    out.push_str(file.get(..old[p].start).unwrap_or(""));
+    out.push_str(&new[p..new.len() - s].join(dominant_ending(file)));
+    out.push_str(file.get(old[old.len() - 1 - s].content_end..).unwrap_or(""));
     out
 }
 
@@ -1312,6 +1315,20 @@ mod tests {
         assert_eq!(out, text);
         assert_eq!(prepare_text("a\r\nb\n", "\r\n"), "a\r\nb");
         assert_eq!(prepare_text("a\nb", "\n"), "a\nb");
+    }
+
+    #[test]
+    fn replace_keeps_unchanged_line_bytes() {
+        let file = "a\r\nfn f() {\n    x\r\n}\nb";
+        assert_eq!(
+            replace_lines(file, 1, 3, "fn f() {\n    y\n    x\n}"),
+            "a\r\nfn f() {\n    y\n    x\r\n}\nb"
+        );
+        assert_eq!(replace_lines(file, 1, 3, "fn f() {\n    x\n}"), file);
+        assert_eq!(
+            replace_lines(file, 4, 4, "c\nd"),
+            "a\r\nfn f() {\n    x\r\n}\nc\nd"
+        );
     }
 
     #[test]

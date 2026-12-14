@@ -24,7 +24,21 @@ pub fn call(
     body: &str,
     depth: usize,
 ) -> Result<String, String> {
-    let (method, args) = match tool {
+    call_line(client, tool, operation, file, name, body, depth, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_line(
+    client: &mut Client,
+    tool: Tool,
+    operation: &str,
+    file: &str,
+    name: &str,
+    body: &str,
+    depth: usize,
+    line: Option<usize>,
+) -> Result<String, String> {
+    let (method, mut args) = match tool {
         Tool::Tocapu => match operation {
             "symbols" => (
                 "symbols",
@@ -66,12 +80,19 @@ pub fn call(
                     ("text", mcp::s(body)),
                 ],
             ),
-            "insert" => (
+            "insert" | "insert_before" | "insert_after" => (
                 "insert",
                 vec![
                     ("name", mcp::s(name)),
                     ("path", mcp::s(file)),
-                    ("where", mcp::s("after")),
+                    (
+                        "where",
+                        mcp::s(if operation == "insert_before" {
+                            "before"
+                        } else {
+                            "after"
+                        }),
+                    ),
                     ("text", mcp::s(body)),
                 ],
             ),
@@ -149,6 +170,9 @@ pub fn call(
             _ => return Err(format!("unknown operation {operation}")),
         },
     };
+    if let Some(line) = line {
+        args.push(("line", Value::Num(line as f64)));
+    }
     client.call(method, mcp::obj(args))
 }
 
