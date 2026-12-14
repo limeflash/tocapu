@@ -70,6 +70,7 @@ pub struct State {
     pub progress: String,
     pub requests: BTreeSet<String>,
     pub diagnostics: HashMap<PathBuf, Vec<Value>>,
+    pub diagnostic_pushes: HashMap<PathBuf, u64>,
     pub flycheck: Flycheck,
     flycheck_tokens: BTreeSet<String>,
 }
@@ -336,9 +337,12 @@ fn reader(
                             .str_at("uri")
                             .and_then(decode_file_uri)
                             .and_then(|p| crate::tools::canonical(&p).ok())
-                            && let Some(items) = params.get("diagnostics").and_then(Value::as_array)
                         {
-                            st.diagnostics.insert(path, items.to_vec());
+                            *st.diagnostic_pushes.entry(path.clone()).or_default() += 1;
+                            if let Some(items) = params.get("diagnostics").and_then(Value::as_array)
+                            {
+                                st.diagnostics.insert(path, items.to_vec());
+                            }
                         }
                     }
                     _ => (),
@@ -578,7 +582,7 @@ impl Client {
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Stopped),
         }
     }
-    pub fn open(&self, path: &Path, text: &str) -> Result<(), Error> {
+    pub fn open(&self, path: &Path, text: &str) -> Result<bool, Error> {
         let mut docs = lock(&self.docs);
         let uri = s(&uri(path));
         let used = self.doc_clock.fetch_add(1, Ordering::Relaxed);
@@ -597,7 +601,9 @@ impl Client {
                     ]),
                 )?;
                 *old = text.into();
+                return Ok(true);
             }
+            return Ok(false);
         } else {
             if docs.len() >= 64
                 && let Some(oldest) = docs.iter().min_by_key(|(_, v)| v.2).map(|(p, _)| p.clone())
@@ -625,7 +631,7 @@ impl Client {
             )?;
             docs.insert(path.to_path_buf(), (1, text.into(), used));
         }
-        Ok(())
+        Ok(true)
     }
     pub fn has_open_documents(&self) -> bool {
         !lock(&self.docs).is_empty()
@@ -656,9 +662,10 @@ impl Client {
         }
     }
     // ponytail: re-reads every open file (at most 64); compare size and mtime first if a profile shows it
-    pub fn sync_open(&self) -> Result<(), Error> {
+    pub fn sync_open(&self) -> Result<Vec<PathBuf>, Error> {
         let mut docs = lock(&self.docs);
         let paths: Vec<_> = docs.keys().cloned().collect();
+        let mut changed = Vec::new();
         for path in paths {
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
@@ -678,6 +685,7 @@ impl Client {
                         )?;
                         *version = next;
                         *old = text;
+                        changed.push(path);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -690,7 +698,7 @@ impl Client {
                 Err(e) => return Err(Error::Other(e.to_string())),
             }
         }
-        Ok(())
+        Ok(changed)
     }
     pub fn references(
         &self,

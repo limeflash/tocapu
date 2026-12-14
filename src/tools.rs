@@ -400,64 +400,59 @@ impl Tools {
         let errors_only = bool_arg(args, "errors_only")?;
         let root = self.root.as_ref().map_err(Clone::clone)?;
         let file = checked_path(root, raw)?;
-        if Lang::from_path(&file) != Some(Lang::Rust) {
-            return Err("tocapu diagnostics: only Rust files in this build".into());
-        }
-        let (server, _) = server_root(&file, root, Lang::Rust);
+        let language = file_language(&file)?;
+        let (server, _) = server_root(&file, root, language);
         let client = self
-            .client(&server, Lang::Rust, deadline)
+            .client(&server, language, deadline)
             .map_err(|e| e.to_string())?;
         client.wait_loaded(deadline)?;
-        client.sync_open().map_err(|e| e.to_string())?;
+        let before_sync = push_count(&client, &file);
+        let changed = client.sync_open().map_err(|e| e.to_string())?;
+        let sent_sync = changed.iter().any(|p| p == &file);
+        let before_open = push_count(&client, &file);
         let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
-        client.open(&file, &text).map_err(|e| e.to_string())?;
-        let pull_deadline = (Instant::now() + Duration::from_secs(4)).min(deadline);
-        let mut result = Err(Error::Timeout);
-        for attempt in 0..=3 {
-            let remaining = pull_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            result = client.request(
-                "textDocument/diagnostic",
-                crate::lsp::obj(vec![(
-                    "textDocument",
-                    crate::lsp::obj(vec![("uri", crate::lsp::s(&crate::lsp::uri(&file)))]),
-                )]),
-                remaining,
-            );
-            if matches!(result, Err(Error::Rpc(-32801 | -32802, _))) && attempt < 3 {
-                let pause = Duration::from_millis(200);
-                if pull_deadline.saturating_duration_since(Instant::now()) < pause {
-                    result = Err(Error::Timeout);
-                    break;
-                }
-                std::thread::sleep(pause);
+        let sent_open = client.open(&file, &text).map_err(|e| e.to_string())?;
+        // sync_open can be published before the counter is read, so that send uses the earlier value.
+        let before = if sent_sync { before_sync } else { before_open };
+        let text_sent = sent_sync || sent_open;
+        let result = pull_diagnostic(&client, &file, deadline);
+        if language == Lang::Rust {
+            let report = result.map_err(|e| format!("diagnostics not ready: {e}; call again"))?;
+            let items = if report.str_at("kind") == Some("full") {
+                report.get("items").and_then(Value::as_array)
             } else {
-                break;
+                None
             }
+            .ok_or("diagnostics not ready: invalid full report; call again")?;
+            let state = lock(&client.state);
+            let pushed = state
+                .diagnostics
+                .get(&file)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let label = diagnostic_label(language, state.flycheck);
+            return Ok(format_diagnostics(
+                &relative(root, &file),
+                &text,
+                &lock(&client.encoding),
+                items,
+                pushed,
+                errors_only,
+                &label,
+            ));
         }
-        let report = result.map_err(|e| format!("diagnostics not ready: {e}; call again"))?;
-        let items = if report.str_at("kind") == Some("full") {
-            report.get("items").and_then(Value::as_array)
-        } else {
-            None
-        }
-        .ok_or("diagnostics not ready: invalid full report; call again")?;
-        let state = lock(&client.state);
-        let pushed = state
-            .diagnostics
-            .get(&file)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let (pulled, pushed) =
+            pushed_or_pulled(text_sent, before, &result, &client, &file, deadline)
+                .map_err(|()| diagnostics_not_ready(language.display()))?;
+        let encoding = lock(&client.encoding).clone();
         Ok(format_diagnostics(
             &relative(root, &file),
             &text,
-            &lock(&client.encoding),
-            items,
-            pushed,
+            &encoding,
+            &pulled,
+            &pushed,
             errors_only,
-            state.flycheck,
+            language.display(),
         ))
     }
     pub fn references(&self, args: Option<&Value>) -> Result<String, String> {
@@ -853,6 +848,165 @@ fn character_column(line: &str, position: u64, encoding: &str) -> usize {
     }
     count + 1
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PullAttempt {
+    Full,
+    MethodNotFound,
+    Failed,
+    Timeout,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiagChoice {
+    UsePull,
+    WaitForPush,
+    UseStored,
+    NotReady,
+}
+fn choose_diagnostics(
+    pull: PullAttempt,
+    text_sent: bool,
+    counter_before: u64,
+    counter_after: u64,
+    wait_expired: bool,
+) -> DiagChoice {
+    if pull == PullAttempt::Full {
+        return DiagChoice::UsePull;
+    }
+    if !text_sent {
+        return DiagChoice::UseStored;
+    }
+    if counter_after > counter_before {
+        return DiagChoice::UseStored;
+    }
+    if wait_expired {
+        DiagChoice::NotReady
+    } else {
+        DiagChoice::WaitForPush
+    }
+}
+fn classify_pull(result: &Result<Value, Error>) -> PullAttempt {
+    match result {
+        Ok(report)
+            if report.str_at("kind") == Some("full")
+                && report.get("items").and_then(Value::as_array).is_some() =>
+        {
+            PullAttempt::Full
+        }
+        Err(Error::Rpc(-32601, _)) => PullAttempt::MethodNotFound,
+        Err(Error::Timeout) => PullAttempt::Timeout,
+        _ => PullAttempt::Failed,
+    }
+}
+fn push_count(client: &Client, file: &Path) -> u64 {
+    lock(&client.state)
+        .diagnostic_pushes
+        .get(file)
+        .copied()
+        .unwrap_or(0)
+}
+fn push_snapshot(client: &Client, file: &Path) -> (u64, Vec<Value>) {
+    let state = lock(&client.state);
+    (
+        state.diagnostic_pushes.get(file).copied().unwrap_or(0),
+        state.diagnostics.get(file).cloned().unwrap_or_default(),
+    )
+}
+fn diagnostics_not_ready(server: &str) -> String {
+    format!("diagnostics not ready: {server} has not reported on this file yet; call again")
+}
+fn pull_diagnostic(client: &Client, file: &Path, deadline: Instant) -> Result<Value, Error> {
+    let pull_deadline = (Instant::now() + Duration::from_secs(4)).min(deadline);
+    let mut result = Err(Error::Timeout);
+    for attempt in 0..=3 {
+        let remaining = pull_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        result = client.request(
+            "textDocument/diagnostic",
+            crate::lsp::obj(vec![(
+                "textDocument",
+                crate::lsp::obj(vec![("uri", crate::lsp::s(&crate::lsp::uri(file)))]),
+            )]),
+            remaining,
+        );
+        if matches!(result, Err(Error::Rpc(-32801 | -32802, _))) && attempt < 3 {
+            let pause = Duration::from_millis(200);
+            if pull_deadline.saturating_duration_since(Instant::now()) < pause {
+                result = Err(Error::Timeout);
+                break;
+            }
+            std::thread::sleep(pause);
+        } else {
+            break;
+        }
+    }
+    result
+}
+fn pushed_or_pulled(
+    text_sent: bool,
+    before: u64,
+    result: &Result<Value, Error>,
+    client: &Client,
+    file: &Path,
+    deadline: Instant,
+) -> Result<(Vec<Value>, Vec<Value>), ()> {
+    let (count, stored) = push_snapshot(client, file);
+    match choose_diagnostics(classify_pull(result), text_sent, before, count, false) {
+        DiagChoice::UsePull => {
+            let pulled = result
+                .as_ref()
+                .ok()
+                .and_then(|report| report.get("items"))
+                .and_then(Value::as_array)
+                .map(<[Value]>::to_vec)
+                .unwrap_or_default();
+            Ok((pulled, stored))
+        }
+        DiagChoice::UseStored => Ok((Vec::new(), stored)),
+        DiagChoice::WaitForPush => Ok((
+            Vec::new(),
+            wait_for_diagnostic_push(client, file, before, deadline)?,
+        )),
+        DiagChoice::NotReady => Err(()),
+    }
+}
+fn wait_for_diagnostic_push(
+    client: &Client,
+    file: &Path,
+    before: u64,
+    deadline: Instant,
+) -> Result<Vec<Value>, ()> {
+    let limit = (Instant::now() + Duration::from_secs(8)).min(deadline);
+    loop {
+        let (count, stored) = push_snapshot(client, file);
+        let expired = Instant::now() >= limit;
+        match choose_diagnostics(PullAttempt::Failed, true, before, count, expired) {
+            DiagChoice::UseStored => return Ok(stored),
+            DiagChoice::NotReady => return Err(()),
+            DiagChoice::UsePull | DiagChoice::WaitForPush => {
+                let left = limit.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(());
+                }
+                std::thread::sleep(Duration::from_millis(50).min(left));
+            }
+        }
+    }
+}
+fn diagnostic_label(language: Lang, flycheck: crate::lsp::Flycheck) -> String {
+    match language {
+        Lang::Rust => {
+            let status = match flycheck {
+                crate::lsp::Flycheck::Finished => "finished",
+                crate::lsp::Flycheck::Running => "still running",
+                crate::lsp::Flycheck::NotRun => "not run",
+            };
+            format!("rust-analyzer; cargo check {status}")
+        }
+        other => other.display().to_string(),
+    }
+}
 #[allow(clippy::too_many_arguments)]
 fn format_diagnostics(
     path: &str,
@@ -861,7 +1015,7 @@ fn format_diagnostics(
     pulled: &[Value],
     pushed: &[Value],
     errors_only: bool,
-    flycheck: crate::lsp::Flycheck,
+    server: &str,
 ) -> String {
     let mut seen = BTreeSet::new();
     let mut entries = Vec::new();
@@ -908,14 +1062,7 @@ fn format_diagnostics(
             count(warnings, "warning", "warnings")
         )
     };
-    let status = match flycheck {
-        crate::lsp::Flycheck::Finished => "finished",
-        crate::lsp::Flycheck::Running => "still running",
-        crate::lsp::Flycheck::NotRun => "not run",
-    };
-    let mut output = vec![format!(
-        "{path}: {counts} (rust-analyzer; cargo check {status})"
-    )];
+    let mut output = vec![format!("{path}: {counts} ({server})")];
     let lines: Vec<_> = text.lines().collect();
     for (line, character, severity, message, code) in entries.iter().take(200) {
         let source = usize::try_from(*line)
@@ -1707,7 +1854,7 @@ mod tests {
             &[error.clone(), warning.clone(), hint],
             std::slice::from_ref(&error),
             false,
-            Flycheck::Finished,
+            &diagnostic_label(Lang::Rust, Flycheck::Finished),
         );
         assert_eq!(
             output,
@@ -1720,21 +1867,138 @@ mod tests {
             &[warning, error],
             &[],
             true,
-            Flycheck::Running,
+            &diagnostic_label(Lang::Rust, Flycheck::Running),
         );
         assert!(output.starts_with("a.rs: 1 error (rust-analyzer; cargo check still running)"));
         assert_eq!(
-            format_diagnostics("a.rs", "", "utf-16", &[], &[], false, Flycheck::NotRun),
+            format_diagnostics(
+                "a.rs",
+                "",
+                "utf-16",
+                &[],
+                &[],
+                false,
+                &diagnostic_label(Lang::Rust, Flycheck::NotRun),
+            ),
             "a.rs: no errors or warnings (rust-analyzer; cargo check not run)"
         );
         assert!(
-            format_diagnostics("a.rs", "", "utf-16", &[], &[], true, Flycheck::NotRun)
-                .contains("no errors (")
+            format_diagnostics(
+                "a.rs",
+                "",
+                "utf-16",
+                &[],
+                &[],
+                true,
+                &diagnostic_label(Lang::Rust, Flycheck::NotRun),
+            )
+            .contains("no errors (")
         );
         let many: Vec<_> = (0..201).map(|n| parse(&format!(r#"{{"range":{{"start":{{"line":{n},"character":0}}}},"severity":1,"message":"bad"}}"#))).collect();
         assert!(
-            format_diagnostics("a", "", "utf-8", &many, &[], false, Flycheck::NotRun)
-                .ends_with("… 1 more not shown")
+            format_diagnostics(
+                "a",
+                "",
+                "utf-8",
+                &many,
+                &[],
+                false,
+                &diagnostic_label(Lang::Rust, Flycheck::NotRun),
+            )
+            .ends_with("… 1 more not shown")
+        );
+    }
+
+    #[test]
+    fn diagnostic_source_decision() {
+        assert_eq!(
+            choose_diagnostics(PullAttempt::Full, true, 0, 0, true),
+            DiagChoice::UsePull
+        );
+        assert_eq!(
+            choose_diagnostics(PullAttempt::Full, false, 3, 9, false),
+            DiagChoice::UsePull
+        );
+        assert_eq!(
+            choose_diagnostics(PullAttempt::MethodNotFound, true, 1, 1, false),
+            DiagChoice::WaitForPush
+        );
+        assert_eq!(
+            choose_diagnostics(PullAttempt::MethodNotFound, true, 0, 0, true),
+            DiagChoice::NotReady
+        );
+        assert_eq!(
+            choose_diagnostics(PullAttempt::Failed, true, 1, 2, false),
+            DiagChoice::UseStored
+        );
+        assert_eq!(
+            choose_diagnostics(PullAttempt::Failed, true, 5, 4, false),
+            DiagChoice::WaitForPush
+        );
+        assert_eq!(
+            choose_diagnostics(PullAttempt::Timeout, true, 4, 4, true),
+            DiagChoice::NotReady
+        );
+        assert_eq!(
+            choose_diagnostics(PullAttempt::Timeout, true, 4, 4, false),
+            DiagChoice::WaitForPush
+        );
+        assert_eq!(
+            choose_diagnostics(PullAttempt::MethodNotFound, false, 0, 0, false),
+            DiagChoice::UseStored
+        );
+        assert_eq!(
+            choose_diagnostics(PullAttempt::Timeout, false, 2, 5, true),
+            DiagChoice::UseStored
+        );
+        assert_eq!(
+            choose_diagnostics(PullAttempt::Failed, false, 2, 2, true),
+            DiagChoice::UseStored
+        );
+    }
+
+    #[test]
+    fn diagnostic_header_other_server() {
+        let mut items = vec![parse(
+            r#"{"range":{"start":{"line":0,"character":0}},"severity":1,"message":"e"}"#,
+        )];
+        for n in 1..=3 {
+            items.push(parse(&format!(
+                r#"{{"range":{{"start":{{"line":{n},"character":0}}}},"severity":2,"message":"w{n}"}}"#
+            )));
+        }
+        let output = format_diagnostics(
+            "pkg/core.py",
+            "a\nb\nc\nd",
+            "utf-16",
+            &[],
+            &items,
+            false,
+            "basedpyright",
+        );
+        assert!(output.starts_with("pkg/core.py: 1 error, 3 warnings (basedpyright)\n"));
+        assert_eq!(
+            format_diagnostics("pkg/core.py", "", "utf-16", &[], &[], false, "basedpyright",),
+            "pkg/core.py: no errors or warnings (basedpyright)"
+        );
+    }
+
+    #[test]
+    fn diagnostic_numeric_code() {
+        let item = parse(
+            r#"{"range":{"start":{"line":0,"character":0}},"severity":1,"message":"type","code":2322}"#,
+        );
+        assert_eq!(
+            format_diagnostics(
+                "a.ts",
+                "x",
+                "utf-16",
+                &[item],
+                &[],
+                false,
+                "typescript-language-server",
+            ),
+            "a.ts: 1 error, 0 warnings (typescript-language-server)\n  E 1:1 type [2322]"
         );
     }
 

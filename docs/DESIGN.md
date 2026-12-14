@@ -885,7 +885,7 @@ Stated plainly, so that nobody builds on them as facts. Each has the step of §9
 
 **Settled at step 2 (`…/step2.md`):** the probe of Appendix B repeated by the real client agrees for rust-analyzer; the first outline on a clean checkout takes 0.12 s (Serena 2.64 s). `symbols` was called by the model under Claude Code and under Codex.
 
-**Step 3 is partly done (`…/step3-partial.md`):** `find_symbol` in one file and `references` exist for Rust; `find_symbol` over a directory, `diagnostics`, Go, TypeScript and Python do not. The owner's open decisions before it goes on: session identity under Vibe (above) and the Python server (row 7).
+**Settled at step 3 (`bench/results/2026-12-14-windows/step3.md`):** the four reading tools work on Rust, Go, TypeScript and Python. The Python server is basedpyright (the owner's decision, 2026-12-14); it lists parameters as children of functions and answers `workspace/symbol` with an empty list until its file list exists, both handled in the client. C5's word oracle cannot reach 50 of 50 on any language (docstrings, `super()` calls, same-named symbols); every failure of tocapu was read and none was the tool's. Open: files changed on disk while closed are not announced to the servers; session identity under Vibe (above) is still to be decided before step 4.
 
 **Not run at all**
 1. **Python.** No Python language server was probed. All of §4.4, the Python rows of §1.5, §3.5 and §3.6, and the claim that pyright waits for the `workspace/configuration` answer are from reading source. (Step 3.)

@@ -1,0 +1,3 @@
+failed	command.go	/HasAvailableInheritedFlags	missing: command.go:1962: {{.LocalFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasAvailableInheritedFlags}}	extra: 
+failed	command.go	/HasHelpSubCommands	missing: command.go:1965: {{.InheritedFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasHelpSubCommands}}	extra: 
+failed	command.go	/IsAdditionalHelpTopicCommand	missing: command.go:1967: Additional help topics:{{range .Commands}}{{if .IsAdditionalHelpTopicCommand}}	extra: 
