@@ -3,7 +3,8 @@ use crate::{
     lang::Lang,
     lsp::{Client, Error},
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -190,6 +191,8 @@ pub struct Tools {
     root: Result<PathBuf, String>,
     home: PathBuf,
     servers: Mutex<HashMap<(PathBuf, Lang), Arc<Client>>>,
+    seen: Mutex<SeenSet>,
+    writes: Mutex<()>,
 }
 impl Tools {
     pub fn new(project: Option<PathBuf>, home: PathBuf) -> Self {
@@ -197,6 +200,8 @@ impl Tools {
             root: session_root(project),
             home,
             servers: Mutex::new(HashMap::new()),
+            seen: Mutex::new(SeenSet::default()),
+            writes: Mutex::new(()),
         }
     }
     fn client(&self, root: &Path, language: Lang, deadline: Instant) -> Result<Arc<Client>, Error> {
@@ -357,8 +362,9 @@ impl Tools {
                     trees.insert(path, entry);
                 }
             }
-            let mut output =
+            let (mut output, bodies) =
                 format_directory_trees(root, &trees, name, substring, filter, max, body, limited);
+            self.remember_bodies(&bodies);
             for notice in notices {
                 output.push('\n');
                 output.push_str(&notice);
@@ -388,13 +394,9 @@ impl Tools {
             language,
             &encoding,
         );
-        Ok(format_found(
-            &relative(root, &file),
-            &text,
-            &found,
-            max,
-            body,
-        ))
+        let (output, bodies) = render_found(&relative(root, &file), &text, &found, max, body);
+        self.remember_file(&file, &bodies);
+        Ok(output)
     }
     pub fn diagnostics(&self, args: Option<&Value>) -> Result<String, String> {
         let deadline = Instant::now() + Duration::from_secs(45);
@@ -582,12 +584,514 @@ impl Tools {
             max,
         ))
     }
+    pub fn replace_symbol(&self, args: Option<&Value>) -> Result<String, String> {
+        self.edit(args, false)
+    }
+    pub fn insert(&self, args: Option<&Value>) -> Result<String, String> {
+        self.edit(args, true)
+    }
+    fn edit(&self, args: Option<&Value>, inserting: bool) -> Result<String, String> {
+        let input = parse_write(args, inserting)?;
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let pending = {
+            let _guard = lock(&self.writes);
+            self.write_under_lock(&input, deadline)?
+        };
+        let (first, last, symbol) = self.refine(&pending);
+        if !inserting && !symbol.is_empty() {
+            lock(&self.seen).note(&pending.file, &symbol);
+        }
+        Ok(finish_line(&pending, first, last))
+    }
+    fn write_under_lock(&self, input: &WriteInput, deadline: Instant) -> Result<Pending, String> {
+        let mut retry = false;
+        loop {
+            let attempt = self.prepare(input, deadline)?;
+            match crate::edit::write_atomic(
+                &attempt.pending.file,
+                attempt.bom,
+                &attempt.pending.composed.file,
+                &attempt.fingerprint,
+            ) {
+                Ok(()) => return Ok(attempt.pending),
+                Err(crate::edit::WriteError::Changed) if !retry => retry = true,
+                Err(crate::edit::WriteError::Changed) => {
+                    return Err(format!(
+                        "{} is being changed by something else; nothing was changed",
+                        input.raw
+                    ));
+                }
+                Err(crate::edit::WriteError::Failed(message)) => return Err(message),
+            }
+        }
+    }
+    fn prepare(&self, input: &WriteInput, deadline: Instant) -> Result<Attempt, String> {
+        let root = self.root.as_ref().map_err(Clone::clone)?;
+        let file = checked_path(root, &input.raw)?;
+        let (bom, text) = crate::edit::read_source(&file)?;
+        let fingerprint = crate::edit::fingerprint(&file)?;
+        let language = file_language(&file)?;
+        let (server, _) = server_root(&file, root, language);
+        let client = self
+            .client(&server, language, deadline)
+            .map_err(|e| e.to_string())?;
+        client.wait_loaded(deadline)?;
+        client.sync_open().map_err(|e| e.to_string())?;
+        client.open(&file, &text).map_err(|e| e.to_string())?;
+        let raw_tree = client.symbols(&file, deadline).map_err(|e| e.to_string())?;
+        ensure_hierarchical(&raw_tree, &input.raw)?;
+        let tree = normalize_symbols(raw_tree, language);
+        let encoding = lock(&client.encoding).clone();
+        let mut found = Vec::new();
+        find_in_tree(
+            tree.as_array().unwrap_or(&[]),
+            &mut Vec::new(),
+            &input.name,
+            false,
+            None,
+            &mut found,
+            language,
+            &encoding,
+        );
+        let selected = select_candidate(&found, &input.name, &input.raw, input.line)?;
+        let span = selected.span.as_ref().ok_or_else(|| {
+            format!(
+                "this language server gives no editable ranges for {}",
+                input.raw
+            )
+        })?;
+        let (first, last) = crate::edit::symbol_text(
+            &text,
+            language,
+            &encoding,
+            span.range,
+            span.selection,
+            &selected.own_name,
+        )?;
+        let symbol = crate::edit::line_span(&text, first, last).ok_or_else(|| {
+            format!(
+                "the language server and the file disagree about {}; nothing was changed",
+                selected.own_name
+            )
+        })?;
+        if input.place.is_none() {
+            require_seen(
+                &mut lock(&self.seen),
+                &file,
+                &selected.path,
+                &input.raw,
+                first as u64 + 1,
+                last as u64 + 1,
+                symbol,
+            )?;
+        }
+        let composed = crate::edit::compose_edit(
+            &text,
+            first,
+            last,
+            &input.text,
+            input.place,
+            &selected.path,
+            &input.raw,
+        );
+        if composed.count == 0 {
+            return Err("text must not be empty".into());
+        }
+        let expected_anchor = match input.place {
+            None => first,
+            Some(place) => {
+                crate::edit::anchor_line_after_insert(&text, first, last, place, composed.count)
+            }
+        };
+        Ok(Attempt {
+            pending: Pending {
+                client,
+                file,
+                raw: input.raw.clone(),
+                language,
+                encoding,
+                name: input.name.clone(),
+                name_path: selected.path.clone(),
+                old_first: first,
+                old_last: last,
+                expected_anchor,
+                composed,
+                place: input.place,
+                deadline,
+            },
+            fingerprint,
+            bom,
+        })
+    }
+    fn refine(&self, pending: &Pending) -> (usize, usize, String) {
+        let source = crate::edit::read_source(&pending.file)
+            .map(|(_, text)| text)
+            .unwrap_or_else(|_| pending.composed.file.clone());
+        let fallback = (
+            pending.composed.new_first,
+            pending.composed.new_last,
+            span_of(
+                &source,
+                pending.composed.new_first,
+                pending.composed.new_last,
+            ),
+        );
+        if pending
+            .client
+            .open(&pending.file, &pending.composed.file)
+            .is_err()
+        {
+            return fallback;
+        }
+        let _ = pending.client.notify(
+            "textDocument/didSave",
+            crate::lsp::obj(vec![(
+                "textDocument",
+                crate::lsp::obj(vec![(
+                    "uri",
+                    crate::lsp::s(&crate::lsp::uri(&pending.file)),
+                )]),
+            )]),
+        );
+        let Ok(raw_tree) = pending.client.symbols(&pending.file, pending.deadline) else {
+            return fallback;
+        };
+        if ensure_hierarchical(&raw_tree, &pending.raw).is_err() {
+            return fallback;
+        }
+        let tree = normalize_symbols(raw_tree, pending.language);
+        let symbols = tree.as_array().unwrap_or(&[]);
+        if pending.place.is_none() {
+            let Some((first, last)) = narrowest_at(
+                symbols,
+                &source,
+                pending.language,
+                &pending.encoding,
+                pending.expected_anchor,
+            ) else {
+                return fallback;
+            };
+            return (first, last, span_of(&source, first, last));
+        }
+        let Some(place) = pending.place else {
+            return fallback;
+        };
+        let Some((first, last)) = locate_anchor(
+            symbols,
+            &pending.name,
+            &pending.name_path,
+            &source,
+            pending.language,
+            &pending.encoding,
+            pending.expected_anchor,
+        ) else {
+            return fallback;
+        };
+        let Some((start, end)) =
+            crate::edit::inserted_lines_beside(&source, first, last, place, pending.composed.count)
+        else {
+            return fallback;
+        };
+        (start, end, span_of(&source, start, end))
+    }
+    fn remember_file(&self, path: &Path, bodies: &[String]) {
+        let pairs: Vec<_> = bodies
+            .iter()
+            .map(|body| (path.to_path_buf(), body.clone()))
+            .collect();
+        self.remember_bodies(&pairs);
+    }
+    fn remember_bodies(&self, bodies: &[(PathBuf, String)]) {
+        if bodies.is_empty() {
+            return;
+        }
+        let mut seen = lock(&self.seen);
+        for (path, body) in bodies {
+            let Ok(path) = canonical(path) else {
+                continue;
+            };
+            seen.note(&path, body);
+        }
+    }
     pub fn stop(&self) {
         for client in lock(&self.servers).values() {
             client.stop();
         }
     }
 }
+
+const SEEN_LIMIT: usize = 4096;
+
+#[derive(Default)]
+struct SeenSet {
+    hashes: HashSet<u64>,
+}
+impl SeenSet {
+    fn note(&mut self, path: &Path, symbol: &str) {
+        self.add(seen_hash(path, symbol));
+    }
+    fn add(&mut self, hash: u64) {
+        if self.hashes.len() >= SEEN_LIMIT && !self.hashes.contains(&hash) {
+            // ponytail: at 4096 the set is cleared instead of dropping one entry
+            self.hashes.clear();
+        }
+        self.hashes.insert(hash);
+    }
+    fn contains_symbol(&self, path: &Path, symbol: &str) -> bool {
+        self.hashes.contains(&seen_hash(path, symbol))
+    }
+}
+
+fn seen_hash(path: &Path, symbol: &str) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    path.to_string_lossy().hash(&mut hasher);
+    symbol.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn unseen_message(name_path: &str, path: &str, first: u64, last: u64, symbol: &str) -> String {
+    let mut out = format!(
+        "not replaced: this session has not read {name_path} as it is now. Its current text, {path} {first}-{last}:\n<<<\n"
+    );
+    for row in crate::edit::line_contents(symbol) {
+        out.push_str(&row);
+        out.push('\n');
+    }
+    out.push_str(">>>\nCall replace_symbol again to replace it.");
+    out
+}
+
+fn require_seen(
+    set: &mut SeenSet,
+    path: &Path,
+    name_path: &str,
+    file: &str,
+    first: u64,
+    last: u64,
+    symbol: &str,
+) -> Result<(), String> {
+    if set.contains_symbol(path, symbol) {
+        return Ok(());
+    }
+    set.note(path, symbol);
+    Err(unseen_message(name_path, file, first, last, symbol))
+}
+
+#[derive(Debug)]
+struct WriteInput {
+    name: String,
+    raw: String,
+    text: String,
+    line: Option<u64>,
+    place: Option<crate::edit::Place>,
+}
+
+fn parse_write(args: Option<&Value>, inserting: bool) -> Result<WriteInput, String> {
+    let name = args
+        .and_then(|v| v.str_at("name"))
+        .ok_or("name must be a string")?;
+    let raw = args
+        .and_then(|v| v.str_at("path"))
+        .ok_or("path must be a string")?;
+    let text = args
+        .and_then(|v| v.str_at("text"))
+        .ok_or("text must be a string")?;
+    if text.chars().all(char::is_whitespace) {
+        return Err("text must not be empty".into());
+    }
+    let line = if args.and_then(|v| v.get("line")).is_some() {
+        Some(positive_arg(args, "line", 1)? as u64)
+    } else {
+        None
+    };
+    let place = if inserting {
+        Some(match args.and_then(|v| v.str_at("where")) {
+            Some("before") => crate::edit::Place::Before,
+            Some("after") => crate::edit::Place::After,
+            _ => return Err("where must be \"before\" or \"after\"".into()),
+        })
+    } else {
+        None
+    };
+    Ok(WriteInput {
+        name: name.to_string(),
+        raw: raw.to_string(),
+        text: text.to_string(),
+        line,
+        place,
+    })
+}
+
+struct Pending {
+    client: Arc<Client>,
+    file: PathBuf,
+    raw: String,
+    language: Lang,
+    encoding: String,
+    name: String,
+    name_path: String,
+    old_first: usize,
+    old_last: usize,
+    expected_anchor: usize,
+    composed: crate::edit::Composed,
+    place: Option<crate::edit::Place>,
+    deadline: Instant,
+}
+
+struct Attempt {
+    pending: Pending,
+    fingerprint: crate::edit::Fingerprint,
+    bom: bool,
+}
+
+fn finish_line(pending: &Pending, first: usize, last: usize) -> String {
+    if first == pending.composed.new_first && last == pending.composed.new_last {
+        return pending.composed.line.clone();
+    }
+    match pending.place {
+        None => crate::edit::replace_message(
+            &pending.name_path,
+            &pending.raw,
+            pending.old_first,
+            pending.old_last,
+            first,
+            last,
+            pending.composed.as_given,
+        ),
+        Some(place) => crate::edit::insert_message(
+            &pending.name_path,
+            &pending.raw,
+            pending.composed.count,
+            place,
+            first,
+            last,
+        ),
+    }
+}
+
+fn ensure_hierarchical(tree: &Value, path: &str) -> Result<(), String> {
+    match tree {
+        Value::Null => Ok(()),
+        Value::Arr(items)
+            if items
+                .iter()
+                .all(|item| item.get("selectionRange").is_some()) =>
+        {
+            Ok(())
+        }
+        _ => Err(format!(
+            "this language server gives no editable ranges for {path}"
+        )),
+    }
+}
+
+fn span_of(text: &str, first: usize, last: usize) -> String {
+    crate::edit::line_span(text, first, last)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn each_symbol<'a>(symbols: &'a [Value], visit: &mut dyn FnMut(&'a Value)) {
+    fn walk<'a>(symbols: &'a [Value], visit: &mut dyn FnMut(&'a Value)) {
+        for symbol in symbols {
+            visit(symbol);
+            if let Some(children) = symbol.get("children").and_then(Value::as_array) {
+                walk(children, visit);
+            }
+        }
+    }
+    walk(symbols, visit);
+}
+
+fn symbol_bounds(
+    symbol: &Value,
+    text: &str,
+    language: Lang,
+    encoding: &str,
+) -> Option<(usize, usize)> {
+    let name = symbol.str_at("name")?;
+    let range = symbol.get("range").and_then(lsp_range)?;
+    let selection = symbol.get("selectionRange").and_then(lsp_range)?;
+    crate::edit::symbol_text(text, language, encoding, range, selection, name).ok()
+}
+
+fn narrowest_at(
+    symbols: &[Value],
+    text: &str,
+    language: Lang,
+    encoding: &str,
+    anchor: usize,
+) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    each_symbol(symbols, &mut |symbol| {
+        let Some((first, last)) = symbol_bounds(symbol, text, language, encoding) else {
+            return;
+        };
+        if first != anchor {
+            return;
+        }
+        let narrower = best.is_none_or(|(_, old_last)| {
+            last.saturating_sub(first) < old_last.saturating_sub(anchor)
+        });
+        if narrower {
+            best = Some((first, last));
+        }
+    });
+    best
+}
+
+fn locate_anchor(
+    symbols: &[Value],
+    name: &str,
+    name_path: &str,
+    text: &str,
+    language: Lang,
+    encoding: &str,
+    expected_first: usize,
+) -> Option<(usize, usize)> {
+    let mut found = Vec::new();
+    find_in_tree(
+        symbols,
+        &mut Vec::new(),
+        name,
+        false,
+        None,
+        &mut found,
+        language,
+        encoding,
+    );
+    let exact = found.iter().any(|item| item.path == name_path);
+    let mut best: Option<(usize, usize)> = None;
+    for item in &found {
+        if exact && item.path != name_path {
+            continue;
+        }
+        let Some(span) = &item.span else {
+            continue;
+        };
+        let Ok((first, last)) = crate::edit::symbol_text(
+            text,
+            language,
+            encoding,
+            span.range,
+            span.selection,
+            &item.own_name,
+        ) else {
+            continue;
+        };
+        if first != expected_first {
+            continue;
+        }
+        let narrower = best.is_none_or(|(_, old_last)| {
+            last.saturating_sub(first) < old_last.saturating_sub(expected_first)
+        });
+        if narrower {
+            best = Some((first, last));
+        }
+    }
+    best
+}
+
 const FILTER_KINDS: [&str; 10] = [
     "function",
     "method",
@@ -700,7 +1204,7 @@ fn format_directory_trees(
     max: usize,
     body: bool,
     limited: bool,
-) -> String {
+) -> (String, Vec<(PathBuf, String)>) {
     let mut matches = Vec::new();
     let mut skipped = 0;
     for (path, entry) in trees {
@@ -720,10 +1224,10 @@ fn format_directory_trees(
             encoding,
         );
         for item in found {
-            matches.push((relative(root, path), text, item));
+            matches.push((path.clone(), relative(root, path), text, item));
         }
     }
-    matches.sort_by(|a, b| a.0.cmp(&b.0));
+    matches.sort_by(|a, b| a.1.cmp(&b.1));
     let mut lines = vec![format!(
         "{} {}",
         matches.len(),
@@ -733,13 +1237,13 @@ fn format_directory_trees(
             "matches"
         }
     )];
-    for (path, text, item) in matches.iter().take(max) {
-        lines.extend(
-            format_found(path, text, std::slice::from_ref(item), 1, body)
-                .lines()
-                .skip(1)
-                .map(str::to_owned),
-        );
+    let mut seen = Vec::new();
+    for (absolute, path, text, item) in matches.iter().take(max) {
+        let (formatted, bodies) = render_found(path, text, std::slice::from_ref(item), 1, body);
+        lines.extend(formatted.lines().skip(1).map(str::to_owned));
+        for body_text in bodies {
+            seen.push((absolute.clone(), body_text));
+        }
     }
     if matches.len() > max {
         lines.push(format!(
@@ -753,7 +1257,7 @@ fn format_directory_trees(
     if limited {
         lines.push("the server's limit was reached; narrow with path".into());
     }
-    lines.join("\n")
+    (lines.join("\n"), seen)
 }
 fn workspace_files(
     root: &Path,
@@ -1526,48 +2030,40 @@ fn find_in_tree<'a>(
         }
     }
 }
+#[cfg(test)]
 fn format_found(path: &str, text: &str, found: &[Found], max: usize, body: bool) -> String {
+    render_found(path, text, found, max, body).0
+}
+
+struct ShownBody {
+    rows: Vec<String>,
+    exact: String,
+    failed: Option<String>,
+}
+
+fn render_found(
+    path: &str,
+    text: &str,
+    found: &[Found],
+    max: usize,
+    body: bool,
+) -> (String, Vec<String>) {
     let render = |with_body: bool| {
         let mut lines = vec![format!(
             "{} {}",
             found.len(),
             if found.len() == 1 { "match" } else { "matches" }
         )];
+        let mut bodies = Vec::new();
+        let mut spans = Vec::new();
         for item in found.iter().take(max) {
             let label = if item.kind == "impl" && item.path.starts_with("impl ") {
                 item.path.clone()
             } else {
                 format!("{} {}", item.kind, item.path)
             };
-            let (shown_first, shown_last, body) = if with_body {
-                if let Some(span) = &item.span {
-                    match crate::edit::symbol_text(
-                        text,
-                        item.language,
-                        &item.encoding,
-                        span.range,
-                        span.selection,
-                        &item.own_name,
-                    ) {
-                        Ok((first, last)) => {
-                            let rows = crate::edit::line_contents(text);
-                            let taken = rows
-                                .get(first..=last)
-                                .map(|slice| slice.to_vec())
-                                .unwrap_or_default();
-                            (first as u64 + 1, last as u64 + 1, Some(Ok(taken)))
-                        }
-                        Err(message) => (item.first, item.last, Some(Err(message))),
-                    }
-                } else {
-                    let taken: Vec<String> = text
-                        .lines()
-                        .skip(item.first.saturating_sub(1) as usize)
-                        .take(item.last.saturating_sub(item.first).saturating_add(1) as usize)
-                        .map(str::to_owned)
-                        .collect();
-                    (item.first, item.last, Some(Ok(taken)))
-                }
+            let (shown_first, shown_last, shown) = if with_body {
+                body_of(text, item)
             } else {
                 (item.first, item.last, None)
             };
@@ -1577,14 +2073,18 @@ fn format_found(path: &str, text: &str, found: &[Found], max: usize, body: bool)
                 format!("{shown_first}-{shown_last}")
             };
             lines.push(format!("{path}:{} {label} {range}", item.name_line));
-            if let Some(body) = body {
-                match body {
-                    Ok(rows) => {
-                        lines.push("<<<".into());
-                        lines.extend(rows);
-                        lines.push(">>>".into());
+            if let Some(shown) = shown {
+                if let Some(message) = shown.failed {
+                    lines.push(format!("  (no body: {message})"));
+                } else {
+                    let from = lines.len();
+                    lines.push("<<<".into());
+                    lines.extend(shown.rows);
+                    lines.push(">>>".into());
+                    if !shown.exact.is_empty() {
+                        spans.push((from, lines.len() - 1));
+                        bodies.push(shown.exact);
                     }
-                    Err(message) => lines.push(format!("  (no body: {message})")),
                 }
             }
         }
@@ -1594,23 +2094,96 @@ fn format_found(path: &str, text: &str, found: &[Found], max: usize, body: bool)
                 found.len() - max
             ));
         }
-        lines
+        (lines, bodies, spans)
     };
-    let mut lines = render(body);
+    let (mut lines, mut bodies, mut spans) = render(body);
     if body && lines.join("\n").chars().count() > 20_000 {
-        lines = render(false);
+        (lines, bodies, spans) = render(false);
         lines.push(
             "bodies left out: the result is over 20,000 characters; narrow the search".into(),
         );
+        bodies.clear();
+        spans.clear();
     }
     let total = lines.len();
     while lines.join("\n").chars().count() > 19_950 && lines.len() > 1 {
         lines.pop();
     }
+    let kept = bodies
+        .into_iter()
+        .zip(spans)
+        .filter(|(_, (_, to))| *to < lines.len())
+        .map(|(body, _)| body)
+        .collect();
     if lines.len() < total {
         lines.push(format!("… {} more lines not shown", total - lines.len()));
     }
-    lines.join("\n")
+    (lines.join("\n"), kept)
+}
+
+fn body_of(text: &str, item: &Found) -> (u64, u64, Option<ShownBody>) {
+    if let Some(span) = &item.span {
+        match crate::edit::symbol_text(
+            text,
+            item.language,
+            &item.encoding,
+            span.range,
+            span.selection,
+            &item.own_name,
+        ) {
+            Ok((first, last)) => {
+                let rows = crate::edit::line_contents(text);
+                let taken = rows
+                    .get(first..=last)
+                    .map(|slice| slice.to_vec())
+                    .unwrap_or_default();
+                let exact = crate::edit::line_span(text, first, last)
+                    .unwrap_or("")
+                    .to_string();
+                (
+                    first as u64 + 1,
+                    last as u64 + 1,
+                    Some(ShownBody {
+                        rows: taken,
+                        exact,
+                        failed: None,
+                    }),
+                )
+            }
+            Err(message) => (
+                item.first,
+                item.last,
+                Some(ShownBody {
+                    rows: Vec::new(),
+                    exact: String::new(),
+                    failed: Some(message),
+                }),
+            ),
+        }
+    } else {
+        let start = item.first.saturating_sub(1);
+        let taken: Vec<String> = text
+            .lines()
+            .skip(start as usize)
+            .take(item.last.saturating_sub(item.first).saturating_add(1) as usize)
+            .map(str::to_owned)
+            .collect();
+        let exact = usize::try_from(start)
+            .ok()
+            .zip(usize::try_from(item.last.saturating_sub(1)).ok())
+            .and_then(|(s, e)| crate::edit::line_span(text, s, e))
+            .unwrap_or("")
+            .to_string();
+        (
+            item.first,
+            item.last,
+            Some(ShownBody {
+                rows: taken,
+                exact,
+                failed: None,
+            }),
+        )
+    }
 }
 fn kind(n: u64) -> &'static str {
     match n {
@@ -2392,5 +2965,97 @@ mod tests {
                 "{raw}"
             );
         }
+    }
+
+    #[test]
+    fn seen_set_refuses_records_replacement_and_clears() {
+        let path = Path::new("src/a.rs");
+        let mut seen = SeenSet::default();
+        let old = "fn a() {}";
+        let err = require_seen(&mut seen, path, "a", "a.rs", 1, 1, old).unwrap_err();
+        assert_eq!(
+            err,
+            "not replaced: this session has not read a as it is now. Its current text, a.rs 1-1:\n<<<\nfn a() {}\n>>>\nCall replace_symbol again to replace it."
+        );
+        assert!(seen.contains_symbol(path, old));
+        assert!(require_seen(&mut seen, path, "a", "a.rs", 1, 1, old).is_ok());
+        let new_text = "fn a() { 1 }";
+        seen.note(path, new_text);
+        assert!(seen.contains_symbol(path, new_text));
+        assert!(require_seen(&mut seen, path, "a", "a.rs", 1, 1, new_text).is_ok());
+
+        let mut full = SeenSet::default();
+        for hash in 0..SEEN_LIMIT as u64 {
+            full.add(hash);
+        }
+        assert_eq!(full.hashes.len(), SEEN_LIMIT);
+        full.add(0);
+        assert_eq!(full.hashes.len(), SEEN_LIMIT);
+        full.add(SEEN_LIMIT as u64);
+        assert_eq!(full.hashes.len(), 1);
+        assert!(full.hashes.contains(&(SEEN_LIMIT as u64)));
+        assert!(!full.hashes.contains(&0));
+    }
+
+    #[test]
+    fn printed_body_is_remembered_only_when_whole() {
+        let text = "/// doc\nfn foo() {}\n";
+        let tree = parse(
+            r#"[{"name":"foo","kind":12,"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":11}},"selectionRange":{"start":{"line":1,"character":3},"end":{"line":1,"character":6}}}]"#,
+        );
+        let mut found = Vec::new();
+        find_in_tree(
+            tree.as_array().unwrap(),
+            &mut Vec::new(),
+            "foo",
+            false,
+            None,
+            &mut found,
+            Lang::Rust,
+            "utf-8",
+        );
+        let (_, bodies) = render_found("a.rs", text, &found, 20, true);
+        assert_eq!(bodies, vec!["/// doc\nfn foo() {}".to_string()]);
+        let path = Path::new("a.rs");
+        let mut seen = SeenSet::default();
+        seen.note(path, &bodies[0]);
+        assert!(require_seen(&mut seen, path, "foo", "a.rs", 1, 2, &bodies[0]).is_ok());
+
+        let flat = parse(
+            r#"[{"name":"foo","kind":12,"range":{"start":{"line":0},"end":{"line":0}},"selectionRange":{"start":{"line":0}}}]"#,
+        );
+        found.clear();
+        find_in_tree(
+            flat.as_array().unwrap(),
+            &mut Vec::new(),
+            "foo",
+            false,
+            None,
+            &mut found,
+            Lang::Rust,
+            "utf-16",
+        );
+        let (_, bodies) = render_found("a.rs", &"x".repeat(20_001), &found, 20, true);
+        assert!(bodies.is_empty());
+        let (_, bodies) = render_found("a.rs", &"y".repeat(19_920), &found, 20, true);
+        assert!(bodies.is_empty());
+    }
+
+    #[test]
+    fn write_arguments() {
+        let empty = parse(r#"{"name":"a","path":"a.rs","text":" \n\t"}"#);
+        assert_eq!(
+            parse_write(Some(&empty), false).unwrap_err(),
+            "text must not be empty"
+        );
+        let missing = parse(r#"{"name":"a","path":"a.rs","text":"fn a() {}"}"#);
+        assert_eq!(
+            parse_write(Some(&missing), true).unwrap_err(),
+            "where must be \"before\" or \"after\""
+        );
+        let ok = parse(r#"{"name":"a","path":"a.rs","text":"fn a() {}","where":"after","line":2}"#);
+        let input = parse_write(Some(&ok), true).unwrap();
+        assert_eq!(input.line, Some(2));
+        assert_eq!(input.place, Some(crate::edit::Place::After));
     }
 }

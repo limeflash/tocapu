@@ -276,6 +276,14 @@ fn handle_with(line: &str, tools: Option<&crate::tools::Tools>) -> Option<String
                 tools
                     .map(|t| t.symbols(params.and_then(|p| p.get("arguments"))))
                     .unwrap_or_else(|| Err(String::new()))
+            } else if name == "replace_symbol" && tools.is_some() {
+                tools
+                    .map(|t| t.replace_symbol(params.and_then(|p| p.get("arguments"))))
+                    .unwrap_or_else(|| Err(String::new()))
+            } else if name == "insert" && tools.is_some() {
+                tools
+                    .map(|t| t.insert(params.and_then(|p| p.get("arguments"))))
+                    .unwrap_or_else(|| Err(String::new()))
             } else if TOOLS.iter().any(|t| t.name == name) {
                 Err(format!(
                     "tocapu {name}: not implemented in this build (step 1 of the plan: the front only)."
@@ -495,5 +503,16 @@ mod tests {
             answers[5].get("result").unwrap().get("isError"),
             Some(&Value::Bool(true))
         );
+    }
+    #[test]
+    fn edits_without_tools_stay_unimplemented() {
+        for name in ["replace_symbol", "insert", "rename"] {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}"}}}}"#
+            );
+            let answer = handle(&line).unwrap();
+            assert!(answer.contains("not implemented"), "{name}: {answer}");
+            assert!(answer.contains("\"isError\":true"), "{name}");
+        }
     }
 }

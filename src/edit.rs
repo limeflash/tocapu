@@ -111,6 +111,18 @@ pub fn line_contents(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Bytes of whole lines `first..=last`, without the break after the last line.
+/// That is the span `replace_lines` overwrites.
+pub fn line_span(text: &str, first: usize, last: usize) -> Option<&str> {
+    if first > last {
+        return None;
+    }
+    let lines = split_lines(text);
+    let start = lines.get(first)?.start;
+    let end = lines.get(last)?.content_end;
+    text.get(start..end)
+}
+
 fn horiz_ws(c: char) -> bool {
     c == ' ' || c == '\t'
 }
@@ -501,17 +513,9 @@ fn insert_before(
     ending: &str,
     prepared: &str,
 ) -> String {
-    let mut index = first;
-    let mut extra_blank = multi;
-    if multi
-        && first > 0
-        && lines
-            .get(first - 1)
-            .is_some_and(|line| is_blank(content(file, line)))
-    {
-        index = first - 1;
-        extra_blank = false;
-    }
+    // the blank line that was above the symbol stays above the inserted lines
+    let index = first;
+    let extra_blank = multi;
     let Some(line) = lines.get(index) else {
         return file.to_string();
     };
@@ -537,16 +541,9 @@ fn insert_after(
     ending: &str,
     prepared: &str,
 ) -> String {
-    let mut index = last;
-    let mut extra_blank = multi;
-    if multi
-        && lines
-            .get(last + 1)
-            .is_some_and(|line| is_blank(content(file, line)))
-    {
-        index = last + 1;
-        extra_blank = false;
-    }
+    // the blank line that was below the symbol stays below the inserted lines
+    let index = last;
+    let extra_blank = multi;
     let Some(line) = lines.get(index) else {
         return file.to_string();
     };
@@ -738,6 +735,228 @@ pub fn write_atomic(
         )));
     }
     Ok(())
+}
+
+pub struct Composed {
+    pub file: String,
+    pub line: String,
+    /// 0-based inclusive lines the replacement or the inserted text occupies.
+    pub new_first: usize,
+    pub new_last: usize,
+    pub as_given: bool,
+    pub count: usize,
+}
+
+pub fn replace_message(
+    name_path: &str,
+    path: &str,
+    old_first: usize,
+    old_last: usize,
+    new_first: usize,
+    new_last: usize,
+    as_given: bool,
+) -> String {
+    let mut line = format!(
+        "replaced {name_path}, {path} {}-{} → {}-{}",
+        old_first + 1,
+        old_last + 1,
+        new_first + 1,
+        new_last + 1
+    );
+    if as_given {
+        line.push('\n');
+        line.push_str("text written as given (its lines are not uniformly indented)");
+    }
+    line
+}
+
+pub fn insert_message(
+    name_path: &str,
+    path: &str,
+    count: usize,
+    place: Place,
+    first: usize,
+    last: usize,
+) -> String {
+    let word = match place {
+        Place::Before => "before",
+        Place::After => "after",
+    };
+    format!(
+        "inserted {count} lines {word} {name_path}, {path} {}-{}",
+        first + 1,
+        last + 1
+    )
+}
+
+/// Where the anchor's symbol text starts after an insert into `file` (the text before the edit).
+pub fn anchor_line_after_insert(
+    file: &str,
+    first: usize,
+    last: usize,
+    place: Place,
+    count: usize,
+) -> usize {
+    match place {
+        Place::After => first,
+        Place::Before => {
+            let lines = split_lines(file);
+            let multi = last > first;
+            let absorbed = multi
+                && first > 0
+                && lines
+                    .get(first - 1)
+                    .is_some_and(|line| is_blank(content(file, line)));
+            let extra = usize::from(multi && !absorbed);
+            first + count + extra
+        }
+    }
+}
+
+/// Lines the inserted text occupies, given the anchor's symbol-text range in the new file.
+pub fn inserted_lines_beside(
+    file: &str,
+    anchor_first: usize,
+    anchor_last: usize,
+    place: Place,
+    count: usize,
+) -> Option<(usize, usize)> {
+    if count == 0 || anchor_first > anchor_last {
+        return None;
+    }
+    let rows = line_contents(file);
+    let multi = anchor_last > anchor_first;
+    let (start, end) = match place {
+        Place::Before => {
+            let end = if multi {
+                let above = anchor_first.checked_sub(1)?;
+                if !rows.get(above).is_some_and(|row| is_blank(row)) {
+                    return None;
+                }
+                above.checked_sub(1)?
+            } else {
+                anchor_first.checked_sub(1)?
+            };
+            let start = end.checked_sub(count - 1)?;
+            (start, end)
+        }
+        Place::After => {
+            let start = if multi {
+                let below = anchor_last.checked_add(1)?;
+                if !rows.get(below).is_some_and(|row| is_blank(row)) {
+                    return None;
+                }
+                anchor_last.checked_add(2)?
+            } else {
+                anchor_last.checked_add(1)?
+            };
+            let end = start.checked_add(count - 1)?;
+            (start, end)
+        }
+    };
+    if rows.get(start).is_none() || rows.get(end).is_none() {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// The edit after the symbol's line range is known: prepare, re-base, replace or insert.
+pub fn compose_edit(
+    file: &str,
+    first: usize,
+    last: usize,
+    text: &str,
+    place: Option<Place>,
+    name_path: &str,
+    path: &str,
+) -> Composed {
+    let ending = dominant_ending(file);
+    let prepared = prepare_text(text, ending);
+    let indent = line_contents(file)
+        .get(first)
+        .map(|row| leading_ws(row).to_string())
+        .unwrap_or_default();
+    let (prepared, rebase) = rebase_indent(&prepared, &indent);
+    let count = split_lines(&prepared).len();
+    if count == 0 || first > last {
+        return Composed {
+            file: file.to_string(),
+            line: String::new(),
+            new_first: first,
+            new_last: last,
+            as_given: false,
+            count: 0,
+        };
+    }
+    let as_given = rebase == Rebase::Unchanged;
+    match place {
+        None => {
+            let new_file = replace_lines(file, first, last, &prepared);
+            let new_first = first;
+            let new_last = first + count - 1;
+            let line = replace_message(name_path, path, first, last, new_first, new_last, as_given);
+            Composed {
+                file: new_file,
+                line,
+                new_first,
+                new_last,
+                as_given,
+                count,
+            }
+        }
+        Some(place) => {
+            let new_file = insert_lines(file, first, last, place, &prepared);
+            let (new_first, new_last) = inserted_span(file, first, last, place, count);
+            let line = insert_message(name_path, path, count, place, new_first, new_last);
+            Composed {
+                file: new_file,
+                line,
+                new_first,
+                new_last,
+                as_given,
+                count,
+            }
+        }
+    }
+}
+
+fn inserted_span(
+    file: &str,
+    first: usize,
+    last: usize,
+    place: Place,
+    count: usize,
+) -> (usize, usize) {
+    let lines = split_lines(file);
+    let multi = last > first;
+    match place {
+        Place::Before => {
+            let mut index = first;
+            if multi
+                && first > 0
+                && lines
+                    .get(first - 1)
+                    .is_some_and(|line| is_blank(content(file, line)))
+            {
+                index = first - 1;
+            }
+            (index, index + count - 1)
+        }
+        Place::After => {
+            let mut index = last;
+            let mut extra_blank = multi;
+            if multi
+                && lines
+                    .get(last + 1)
+                    .is_some_and(|line| is_blank(content(file, line)))
+            {
+                index = last + 1;
+                extra_blank = false;
+            }
+            let start = index + 1 + usize::from(extra_blank);
+            (start, start + count - 1)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1100,11 +1319,11 @@ mod tests {
         let separated = "fn a() {\n}\n\nfn b() {\n}\n";
         assert_eq!(
             insert_lines(separated, 0, 1, Place::After, inserted),
-            "fn a() {\n}\n\nfn c() {\n}\nfn b() {\n}\n"
+            "fn a() {\n}\n\nfn c() {\n}\n\nfn b() {\n}\n"
         );
         assert_eq!(
             insert_lines(separated, 3, 4, Place::Before, inserted),
-            "fn a() {\n}\nfn c() {\n}\n\nfn b() {\n}\n"
+            "fn a() {\n}\n\nfn c() {\n}\n\nfn b() {\n}\n"
         );
         let single = "fn a() {}\nfn b() {}\n";
         assert_eq!(
@@ -1219,5 +1438,91 @@ mod tests {
             WriteError::Changed
         );
         assert_eq!(std::fs::read(&live).unwrap(), b"two");
+    }
+
+    #[test]
+    fn compose_replace_same_text_keeps_lf_and_crlf() {
+        for file in ["fn a() {}\nfn b() {}\n", "fn a() {}\r\nfn b() {}\r\n"] {
+            let span = line_span(file, 0, 0).expect("span");
+            let out = compose_edit(file, 0, 0, span, None, "a", "a.rs");
+            assert_eq!(out.file, file, "{file:?}");
+            assert_eq!(out.line, "replaced a, a.rs 1-1 → 1-1");
+            let mut with_break = span.to_string();
+            with_break.push_str(dominant_ending(file));
+            let out = compose_edit(file, 0, 0, &with_break, None, "a", "a.rs");
+            assert_eq!(out.file, file, "{file:?}");
+        }
+    }
+
+    #[test]
+    fn compose_rebases_method_pasted_at_column_zero() {
+        let file = "impl Foo {\n    fn bar() {\n        x\n    }\n}\n";
+        let out = compose_edit(
+            file,
+            1,
+            3,
+            "fn bar() {\n    y\n}",
+            None,
+            "Foo/bar",
+            "src/a.rs",
+        );
+        assert_eq!(
+            out.file,
+            "impl Foo {\n    fn bar() {\n        y\n    }\n}\n"
+        );
+        assert_eq!(out.line, "replaced Foo/bar, src/a.rs 2-4 → 2-4");
+        let file = "fn a() {\n    x\n}\n";
+        let text = "    fn a() {\nx\n    }\n";
+        let out = compose_edit(file, 0, 2, text, None, "a", "a.rs");
+        assert_eq!(out.file, "    fn a() {\nx\n    }\n");
+        assert_eq!(
+            out.line,
+            "replaced a, a.rs 1-3 → 1-3\ntext written as given (its lines are not uniformly indented)"
+        );
+    }
+
+    #[test]
+    fn compose_insert_before_go_doc_and_after_multiline() {
+        let file = "package p\n\n// Doc.\nfunc F() {\n}\n";
+        let (start, end) = at(file, 3, "F", "utf-8");
+        let (first, last) = ok_lines(
+            file,
+            Lang::Go,
+            "utf-8",
+            range(pos(3, 0), pos(5, 0)),
+            range(pos(3, start), pos(3, end)),
+            "F",
+        );
+        assert_eq!((first, last), (2, 4));
+        let out = compose_edit(
+            file,
+            first,
+            last,
+            "func G() {}\n",
+            Some(Place::Before),
+            "F",
+            "p.go",
+        );
+        assert_eq!(
+            out.file,
+            "package p\n\nfunc G() {}\n\n// Doc.\nfunc F() {\n}\n"
+        );
+        let g = out.file.find("func G()").expect("inserted");
+        let doc = out.file.find("// Doc.").expect("doc");
+        assert!(g < doc);
+        assert_eq!(out.line, "inserted 1 lines before F, p.go 2-2");
+
+        let multi = "func F() {\n}\nfunc G() {}\n";
+        let out = compose_edit(
+            multi,
+            0,
+            1,
+            "func H() {}\n",
+            Some(Place::After),
+            "F",
+            "p.go",
+        );
+        assert_eq!(out.file, "func F() {\n}\n\nfunc H() {}\nfunc G() {}\n");
+        assert_eq!(out.line, "inserted 1 lines after F, p.go 4-4");
     }
 }
