@@ -70,6 +70,51 @@ pub struct State {
     pub progress: String,
     pub requests: BTreeSet<String>,
 }
+fn loading_message(state: &State, elapsed: Duration) -> String {
+    let detail = if !state.message.is_empty() {
+        &state.message
+    } else if !state.progress.is_empty() {
+        &state.progress
+    } else {
+        "no status yet"
+    };
+    format!(
+        "rust-analyzer is still loading ({detail}, {} s so far); call again",
+        elapsed.as_secs()
+    )
+}
+
+pub fn decode_file_uri(uri: &str) -> Option<PathBuf> {
+    let encoded = uri.strip_prefix("file://")?;
+    if !encoded.starts_with('/') {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let mut it = encoded.bytes();
+    while let Some(b) = it.next() {
+        if b == b'%' {
+            let hi = (it.next()? as char).to_digit(16)?;
+            let lo = (it.next()? as char).to_digit(16)?;
+            bytes.push((hi * 16 + lo) as u8);
+        } else {
+            bytes.push(b);
+        }
+    }
+    let path = String::from_utf8(bytes).ok()?;
+    #[cfg(windows)]
+    {
+        let b = path.as_bytes();
+        if b.first() == Some(&b'/')
+            && b.get(1).is_some_and(u8::is_ascii_alphabetic)
+            && b.get(2) == Some(&b':')
+        {
+            let mut p = path.get(1..)?.replace('/', "\\");
+            p.replace_range(..1, &p.get(..1)?.to_ascii_uppercase());
+            return Some(PathBuf::from(p));
+        }
+    }
+    Some(PathBuf::from(path))
+}
 type Pending = HashMap<u64, mpsc::Sender<Value>>;
 pub struct Client {
     child: Mutex<Child>,
@@ -78,7 +123,8 @@ pub struct Client {
     pub state: Arc<Mutex<State>>,
     dead: Arc<AtomicBool>,
     next: AtomicU64,
-    docs: Mutex<HashMap<PathBuf, (u64, String)>>,
+    docs: Mutex<HashMap<PathBuf, (u64, String, u64)>>,
+    doc_clock: AtomicU64,
     pub encoding: Mutex<String>,
     pub spawned: Instant,
     pub initialized: Mutex<Duration>,
@@ -281,6 +327,7 @@ impl Client {
             dead,
             next: AtomicU64::new(1),
             docs: Mutex::new(HashMap::new()),
+            doc_clock: AtomicU64::new(0),
             encoding: Mutex::new("utf-16".into()),
             spawned,
             initialized: Mutex::new(Duration::ZERO),
@@ -433,7 +480,9 @@ impl Client {
     pub fn open(&self, path: &Path, text: &str) -> Result<(), Error> {
         let mut docs = lock(&self.docs);
         let uri = s(&uri(path));
-        if let Some((version, old)) = docs.get_mut(path) {
+        let used = self.doc_clock.fetch_add(1, Ordering::Relaxed);
+        if let Some((version, old, last_used)) = docs.get_mut(path) {
+            *last_used = used;
             if old != text {
                 *version += 1;
                 self.notify(
@@ -449,6 +498,18 @@ impl Client {
                 *old = text.into();
             }
         } else {
+            if docs.len() >= 64
+                && let Some(oldest) = docs.iter().min_by_key(|(_, v)| v.2).map(|(p, _)| p.clone())
+            {
+                self.notify(
+                    "textDocument/didClose",
+                    obj(vec![(
+                        "textDocument",
+                        obj(vec![("uri", s(&self::uri(&oldest)))]),
+                    )]),
+                )?;
+                docs.remove(&oldest);
+            }
             self.notify(
                 "textDocument/didOpen",
                 obj(vec![(
@@ -461,9 +522,99 @@ impl Client {
                     ]),
                 )]),
             )?;
-            docs.insert(path.to_path_buf(), (1, text.into()));
+            docs.insert(path.to_path_buf(), (1, text.into(), used));
         }
         Ok(())
+    }
+    pub fn wait_loaded(&self, deadline: Instant) -> Result<(), String> {
+        loop {
+            let st = lock(&self.state);
+            if st.quiescent && st.health != "error" {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(loading_message(&st, self.spawned.elapsed()));
+            }
+            drop(st);
+            if !self.alive() {
+                return Err(Error::Stopped.to_string());
+            }
+            std::thread::sleep(
+                Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+    }
+    // ponytail: re-reads every open file (at most 64); compare size and mtime first if a profile shows it
+    pub fn sync_open(&self) -> Result<(), Error> {
+        let mut docs = lock(&self.docs);
+        let paths: Vec<_> = docs.keys().cloned().collect();
+        for path in paths {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    if let Some((version, old, _)) = docs.get_mut(&path)
+                        && *old != text
+                    {
+                        let next = version.saturating_add(1);
+                        self.notify(
+                            "textDocument/didChange",
+                            obj(vec![
+                                (
+                                    "textDocument",
+                                    obj(vec![("uri", s(&uri(&path))), ("version", number(next))]),
+                                ),
+                                ("contentChanges", array(vec![obj(vec![("text", s(&text))])])),
+                            ]),
+                        )?;
+                        *version = next;
+                        *old = text;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    self.notify(
+                        "textDocument/didClose",
+                        obj(vec![("textDocument", obj(vec![("uri", s(&uri(&path)))]))]),
+                    )?;
+                    docs.remove(&path);
+                }
+                Err(e) => return Err(Error::Other(e.to_string())),
+            }
+        }
+        Ok(())
+    }
+    pub fn references(
+        &self,
+        path: &Path,
+        position: Value,
+        deadline: Instant,
+    ) -> Result<Value, Error> {
+        for attempt in 0..=3 {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            if timeout.is_zero() {
+                return Err(Error::Timeout);
+            }
+            let result = self.request(
+                "textDocument/references",
+                obj(vec![
+                    ("textDocument", obj(vec![("uri", s(&uri(path)))])),
+                    ("position", position.clone()),
+                    (
+                        "context",
+                        obj(vec![("includeDeclaration", Value::Bool(false))]),
+                    ),
+                ]),
+                timeout,
+            );
+            if matches!(result, Err(Error::Rpc(-32801, _))) && attempt < 3 {
+                let pause = Duration::from_millis(200);
+                if deadline.saturating_duration_since(Instant::now()) < pause {
+                    return Err(Error::Timeout);
+                }
+                std::thread::sleep(pause);
+            } else {
+                return result;
+            }
+        }
+        Err(Error::Timeout)
     }
     pub fn symbols(&self, path: &Path, deadline: Instant) -> Result<Value, Error> {
         for attempt in 0..=3 {
@@ -533,6 +684,37 @@ impl Drop for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn loading_text() {
+        let mut state = State::default();
+        assert_eq!(
+            loading_message(&state, Duration::from_secs(8)),
+            "rust-analyzer is still loading (no status yet, 8 s so far); call again"
+        );
+        state.progress = "indexing".into();
+        assert!(loading_message(&state, Duration::ZERO).contains("indexing"));
+        state.message = "loading crates".into();
+        assert!(loading_message(&state, Duration::ZERO).contains("loading crates"));
+    }
+    #[test]
+    fn decode_uris() {
+        assert!(decode_file_uri("https://example.com/a").is_none());
+        let p = decode_file_uri("file:///x/%C3%A9%20a.rs").unwrap();
+        assert!(p.to_string_lossy().contains("é a.rs"));
+        #[cfg(windows)]
+        for uri in [
+            "file:///c:/x/y.rs",
+            "file:///C:/x/y.rs",
+            "file:///c%3A/x/y.rs",
+        ] {
+            assert_eq!(decode_file_uri(uri), Some(PathBuf::from(r"C:\x\y.rs")));
+        }
+        #[cfg(not(windows))]
+        assert_eq!(
+            decode_file_uri("file:///x/y.rs"),
+            Some(PathBuf::from("/x/y.rs"))
+        );
+    }
     #[test]
     fn uri_encoding() {
         assert!(uri(Path::new("/tmp/é space.rs")).ends_with("/tmp/%C3%A9%20space.rs"));

@@ -260,7 +260,15 @@ fn handle_with(line: &str, tools: Option<&crate::tools::Tools>) -> Option<String
         "tools/list" => list(),
         "tools/call" => {
             let name = params.and_then(|p| p.str_at("name")).unwrap_or("");
-            let result = if name == "symbols" && tools.is_some() {
+            let result = if name == "references" && tools.is_some() {
+                tools
+                    .map(|t| t.references(params.and_then(|p| p.get("arguments"))))
+                    .unwrap_or_else(|| Err(String::new()))
+            } else if name == "find_symbol" && tools.is_some() {
+                tools
+                    .map(|t| t.find_symbol(params.and_then(|p| p.get("arguments"))))
+                    .unwrap_or_else(|| Err(String::new()))
+            } else if name == "symbols" && tools.is_some() {
                 tools
                     .map(|t| t.symbols(params.and_then(|p| p.get("arguments"))))
                     .unwrap_or_else(|| Err(String::new()))

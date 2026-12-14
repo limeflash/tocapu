@@ -2,7 +2,7 @@ use crate::{
     json::Value,
     lsp::{Client, Error},
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -51,6 +51,47 @@ fn relative(root: &Path, file: &Path) -> String {
         .unwrap_or(file)
         .to_string_lossy()
         .replace('\\', "/")
+}
+fn inside_root(root: &Path, file: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let normalize = |p: &Path| {
+            let s = p.to_string_lossy().replace('/', "\\");
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+        };
+        let root = normalize(root);
+        let file = normalize(file);
+        let r: Vec<_> = root.split('\\').filter(|s| !s.is_empty()).collect();
+        let f: Vec<_> = file.split('\\').filter(|s| !s.is_empty()).collect();
+        if r.len() > f.len() || !r.iter().zip(&f).all(|(a, b)| a.eq_ignore_ascii_case(b)) {
+            return None;
+        }
+        if f.contains(&"..") {
+            return None;
+        }
+        Some(
+            f.iter()
+                .skip(r.len())
+                .copied()
+                .collect::<Vec<_>>()
+                .join("/"),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        if file
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        Some(
+            file.strip_prefix(root)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/"),
+        )
+    }
 }
 pub fn session_root(project: Option<PathBuf>) -> Result<PathBuf, String> {
     let path = project
@@ -196,11 +237,604 @@ impl Tools {
             depth,
         ))
     }
+    pub fn find_symbol(&self, args: Option<&Value>) -> Result<String, String> {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(45);
+        let name = args
+            .and_then(|v| v.str_at("name"))
+            .ok_or("name must be a string")?;
+        let raw = args
+            .and_then(|v| v.str_at("path"))
+            .ok_or("directory and project search are not implemented yet; specify a file")?;
+        let substring = bool_arg(args, "substring")?;
+        let body = bool_arg(args, "body")?;
+        let max = positive_arg(args, "max", 20)?;
+        let filter = match args.and_then(|v| v.get("kind")) {
+            None => None,
+            Some(Value::Str(k)) if FILTER_KINDS.contains(&k.as_str()) => Some(k.as_str()),
+            _ => return Err(format!("kind must be one of: {}", FILTER_KINDS.join(", "))),
+        };
+        let root = self.root.as_ref().map_err(Clone::clone)?;
+        let file = checked_path(root, raw)?;
+        if file.extension().and_then(|x| x.to_str()) != Some("rs") {
+            return Err("tocapu find_symbol: only Rust files in this build".into());
+        }
+        let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+        let (server, _) = server_root(&file, root);
+        let client = self.client(&server, deadline).map_err(|e| e.to_string())?;
+        client.open(&file, &text).map_err(|e| e.to_string())?;
+        let tree = client.symbols(&file, deadline).map_err(|e| e.to_string())?;
+        let mut found = Vec::new();
+        find_in_tree(
+            tree.as_array().unwrap_or(&[]),
+            &mut Vec::new(),
+            name,
+            substring,
+            filter,
+            &mut found,
+        );
+        Ok(format_found(
+            &relative(root, &file),
+            &text,
+            &found,
+            max,
+            body,
+        ))
+    }
+    pub fn references(&self, args: Option<&Value>) -> Result<String, String> {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let name = args
+            .and_then(|v| v.str_at("name"))
+            .ok_or("name must be a string")?;
+        let raw = args
+            .and_then(|v| v.str_at("path"))
+            .ok_or("path must be a string")?;
+        let line = if args.and_then(|v| v.get("line")).is_some() {
+            Some(positive_arg(args, "line", 1)? as u64)
+        } else {
+            None
+        };
+        let max = positive_arg(args, "max", 100)?;
+        let root = self.root.as_ref().map_err(Clone::clone)?;
+        let file = checked_path(root, raw)?;
+        let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+        let (server, _) = server_root(&file, root);
+        let client = self.client(&server, deadline).map_err(|e| e.to_string())?;
+        client.open(&file, &text).map_err(|e| e.to_string())?;
+        let tree = client.symbols(&file, deadline).map_err(|e| e.to_string())?;
+        let mut found = Vec::new();
+        find_in_tree(
+            tree.as_array().unwrap_or(&[]),
+            &mut Vec::new(),
+            name,
+            false,
+            None,
+            &mut found,
+        );
+        let selected = select_candidate(&found, name, raw, line)?;
+        client.wait_loaded(deadline)?;
+        client.sync_open().map_err(|e| e.to_string())?;
+        let current = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+        client.open(&file, &current).map_err(|e| e.to_string())?;
+        let result = client
+            .references(&file, selected.position.clone(), deadline)
+            .map_err(|e| e.to_string())?;
+        let mut inside: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        let mut outside = BTreeSet::new();
+        let mut first_outside = None;
+        for location in result.as_array().unwrap_or(&[]) {
+            let Some(uri) = location.str_at("uri") else {
+                continue;
+            };
+            let Some(path) = crate::lsp::decode_file_uri(uri) else {
+                let key = (
+                    uri.to_string(),
+                    number(
+                        location
+                            .get("range")
+                            .and_then(|r| r.get("start"))
+                            .and_then(|s| s.get("line")),
+                    ),
+                );
+                if outside.insert(key) && first_outside.is_none() {
+                    first_outside = Some(uri.to_string());
+                }
+                continue;
+            };
+            let line = number(
+                location
+                    .get("range")
+                    .and_then(|r| r.get("start"))
+                    .and_then(|s| s.get("line")),
+            )
+            .saturating_add(1);
+            if let Some(rel) = inside_root(root, &path) {
+                inside.entry(rel).or_default().insert(line);
+            } else {
+                let p = path.to_string_lossy().replace('\\', "/");
+                if outside.insert((p.clone(), line)) && first_outside.is_none() {
+                    first_outside = Some(p);
+                }
+            }
+        }
+        let mut refs = Vec::new();
+        for (path, lines) in inside {
+            let absolute = root.join(&path);
+            let text = std::fs::read_to_string(&absolute).unwrap_or_default();
+            let tree = client.symbols(&absolute, deadline).unwrap_or(Value::Null);
+            let source: Vec<_> = text.lines().collect();
+            for line in lines {
+                refs.push(Reference {
+                    path: path.clone(),
+                    line,
+                    enclosing: enclosing_symbol(&tree, line),
+                    text: source
+                        .get(line.saturating_sub(1) as usize)
+                        .unwrap_or(&"")
+                        .to_string(),
+                });
+            }
+        }
+        Ok(format_references(
+            &selected.path,
+            &refs,
+            outside.len(),
+            first_outside.as_deref(),
+            max,
+        ))
+    }
     pub fn stop(&self) {
         for client in lock(&self.servers).values() {
             client.stop();
         }
     }
+}
+const FILTER_KINDS: [&str; 10] = [
+    "function",
+    "method",
+    "class",
+    "struct",
+    "enum",
+    "interface",
+    "constant",
+    "variable",
+    "field",
+    "module",
+];
+fn bool_arg(args: Option<&Value>, key: &str) -> Result<bool, String> {
+    match args.and_then(|v| v.get(key)) {
+        None => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        _ => Err(format!("{key} must be a boolean")),
+    }
+}
+fn positive_arg(args: Option<&Value>, key: &str, default: usize) -> Result<usize, String> {
+    match args.and_then(|v| v.get(key)) {
+        None => Ok(default),
+        Some(Value::Num(n))
+            if n.is_finite() && *n >= 1.0 && n.fract() == 0.0 && *n < usize::MAX as f64 =>
+        {
+            Ok(*n as usize)
+        }
+        _ => Err(format!("{key} must be an integer of at least 1")),
+    }
+}
+#[derive(Debug)]
+struct Found {
+    path: String,
+    kind: &'static str,
+    first: u64,
+    last: u64,
+    name_line: u64,
+    position: Value,
+}
+fn select_candidate<'a>(
+    found: &'a [Found],
+    name: &str,
+    path: &str,
+    line: Option<u64>,
+) -> Result<&'a Found, String> {
+    if found.is_empty() {
+        return Err(format!("no symbol matches {name} in {path}"));
+    }
+    if let Some(n) = line {
+        if let Some(item) = found
+            .iter()
+            .filter(|f| f.first <= n && n <= f.last)
+            .min_by_key(|f| f.last.saturating_sub(f.first))
+        {
+            return Ok(item);
+        }
+    } else if let [one] = found {
+        return Ok(one);
+    }
+    let mut message = if let Some(n) = line {
+        format!("no candidate for {name} contains line {n} in {path}; candidates:")
+    } else {
+        format!(
+            "{} symbols match {name} in {path}; call again with line:",
+            found.len()
+        )
+    };
+    for item in found {
+        message.push_str(&format!(
+            "\n  {path}:{}  {}  {}",
+            item.name_line, item.kind, item.path
+        ));
+    }
+    Err(message)
+}
+#[cfg(test)]
+mod references_tests {
+    use super::*;
+    fn found(path: &str, first: u64, last: u64) -> Found {
+        Found {
+            path: path.into(),
+            kind: "function",
+            first,
+            last,
+            name_line: first,
+            position: Value::Null,
+        }
+    }
+    #[test]
+    fn candidates() {
+        assert!(
+            select_candidate(&[], "f", "a.rs", None)
+                .unwrap_err()
+                .contains("no symbol matches")
+        );
+        let items = vec![found("f", 2, 8), found("f", 12, 20)];
+        let err = match select_candidate(&items, "f", "a.rs", None) {
+            Err(e) => e,
+            Ok(_) => panic!("ambiguous"),
+        };
+        assert!(
+            err.contains("2 symbols match f in a.rs; call again with line:\n  a.rs:2  function  f")
+        );
+        assert_eq!(
+            select_candidate(&items, "f", "a.rs", Some(15)).map(|f| f.first),
+            Ok(12)
+        );
+        assert!(
+            select_candidate(&items, "f", "a.rs", Some(10))
+                .err()
+                .unwrap()
+                .contains("no candidate for f contains line 10")
+        );
+        let nested = vec![found("outer", 1, 30), found("outer/f", 5, 10)];
+        assert_eq!(
+            select_candidate(&nested, "f", "a.rs", Some(6)).map(|f| f.first),
+            Ok(5)
+        );
+    }
+    #[test]
+    fn roots() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                inside_root(
+                    Path::new(r"\\?\C:\Project"),
+                    Path::new(r"c:\project\src\x.rs")
+                ),
+                Some("src/x.rs".into())
+            );
+            assert_eq!(
+                inside_root(Path::new(r"C:\Project"), Path::new(r"C:\Project2\x.rs")),
+                None
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                inside_root(Path::new("/project"), Path::new("/project/src/x.rs")),
+                Some("src/x.rs".into())
+            );
+            assert_eq!(
+                inside_root(Path::new("/project"), Path::new("/project2/x.rs")),
+                None
+            );
+        }
+    }
+    #[test]
+    fn enclosing() {
+        let tree = crate::json::parse(r#"[{"name":"impl Client","range":{"start":{"line":0},"end":{"line":30}},"children":[{"name":"request","range":{"start":{"line":4},"end":{"line":10}}}]}]"#).unwrap();
+        assert_eq!(enclosing_symbol(&tree, 6), "impl Client/request");
+        assert_eq!(enclosing_symbol(&tree, 50), "-");
+    }
+    #[test]
+    fn formatting() {
+        let refs = vec![
+            Reference {
+                path: "b.rs".into(),
+                line: 5,
+                enclosing: "-".into(),
+                text: " b ".into(),
+            },
+            Reference {
+                path: "a.rs".into(),
+                line: 2,
+                enclosing: "f".into(),
+                text: " a ".into(),
+            },
+            Reference {
+                path: "a.rs".into(),
+                line: 1,
+                enclosing: "f".into(),
+                text: " z ".into(),
+            },
+        ];
+        let out = format_references("f", &refs, 1, Some("C:/outside.rs"), 1);
+        assert!(out.starts_with("4 references to f in 2 files\na.rs\n  1  f  z\n  2  f  a"));
+        assert!(out.contains("… 1 more references in 1 files not shown; raise max"));
+        assert!(out.contains("(1 more in files outside the project: C:/outside.rs)"));
+        assert_eq!(
+            format_references("f", &[], 0, None, 100),
+            "0 references to f"
+        );
+        assert!(
+            format_references("f", &refs[..1], 0, None, 100)
+                .starts_with("1 reference to f in 1 file")
+        );
+        let many: Vec<_> = (0..1000)
+            .map(|line| Reference {
+                path: "a".into(),
+                line,
+                enclosing: "f".into(),
+                text: "x".repeat(160),
+            })
+            .collect();
+        let out = format_references("f", &many, 0, None, 2000);
+        assert!(out.chars().count() <= 20_000 && out.contains("more lines not shown"));
+    }
+}
+fn enclosing_symbol(tree: &Value, line: u64) -> String {
+    fn visit(
+        symbols: &[Value],
+        line: u64,
+        path: &mut Vec<String>,
+        best: &mut Option<(u64, usize, String)>,
+    ) {
+        for symbol in symbols {
+            let Some(name) = symbol.str_at("name") else {
+                continue;
+            };
+            path.push(name.to_string());
+            let range = symbol
+                .get("range")
+                .or_else(|| symbol.get("location").and_then(|v| v.get("range")));
+            if let Some(range) = range {
+                let first =
+                    number(range.get("start").and_then(|s| s.get("line"))).saturating_add(1);
+                let last = number(range.get("end").and_then(|s| s.get("line"))).saturating_add(1);
+                let size = last.saturating_sub(first);
+                if first <= line
+                    && line <= last
+                    && best.as_ref().is_none_or(|(old, depth, _)| {
+                        size < *old || (size == *old && path.len() > *depth)
+                    })
+                {
+                    *best = Some((size, path.len(), path.join("/")));
+                }
+            }
+            visit(
+                symbol
+                    .get("children")
+                    .and_then(Value::as_array)
+                    .unwrap_or(&[]),
+                line,
+                path,
+                best,
+            );
+            path.pop();
+        }
+    }
+    let mut best = None;
+    visit(
+        tree.as_array().unwrap_or(&[]),
+        line,
+        &mut Vec::new(),
+        &mut best,
+    );
+    best.map_or_else(|| "-".to_string(), |(_, _, path)| path)
+}
+struct Reference {
+    path: String,
+    line: u64,
+    enclosing: String,
+    text: String,
+}
+fn format_references(
+    name: &str,
+    refs: &[Reference],
+    outside: usize,
+    first: Option<&str>,
+    max: usize,
+) -> String {
+    let mut files: BTreeMap<&str, Vec<&Reference>> = BTreeMap::new();
+    for r in refs {
+        files.entry(&r.path).or_default().push(r);
+    }
+    for entries in files.values_mut() {
+        entries.sort_by_key(|r| r.line);
+    }
+    let total = refs.len() + outside;
+    if total == 0 {
+        return format!("0 references to {name}");
+    }
+    let mut lines = vec![format!(
+        "{total} {} to {name} in {} {}",
+        if total == 1 {
+            "reference"
+        } else {
+            "references"
+        },
+        files.len(),
+        if files.len() == 1 { "file" } else { "files" }
+    )];
+    let mut shown = 0;
+    let mut shown_files = 0;
+    for (path, entries) in &files {
+        if shown_files > 0 && shown + entries.len() > max {
+            break;
+        }
+        lines.push((*path).to_string());
+        for r in entries {
+            lines.push(format!(
+                "  {}  {}  {}",
+                r.line,
+                r.enclosing,
+                r.text.trim().chars().take(160).collect::<String>()
+            ));
+        }
+        shown += entries.len();
+        shown_files += 1;
+    }
+    if shown < refs.len() {
+        lines.push(format!(
+            "… {} more references in {} files not shown; raise max",
+            refs.len() - shown,
+            files.len() - shown_files
+        ));
+    }
+    if outside > 0 {
+        lines.push(format!(
+            "({outside} more in files outside the project: {})",
+            first.unwrap_or("unknown")
+        ));
+    }
+    let total_lines = lines.len();
+    let mut count = 0;
+    let mut used = 0;
+    for line in &lines {
+        let size = line.chars().count() + usize::from(count > 0);
+        if used + size > 20_000 {
+            break;
+        }
+        used += size;
+        count += 1;
+    }
+    if count < total_lines {
+        loop {
+            let footer = format!("… {} more lines not shown", total_lines - count);
+            if used + usize::from(count > 0) + footer.chars().count() <= 20_000 {
+                lines.truncate(count);
+                lines.push(footer);
+                break;
+            }
+            if count == 0 {
+                return footer;
+            }
+            count -= 1;
+            used -= lines.get(count).map_or(0, |s| s.chars().count()) + usize::from(count > 0);
+        }
+    }
+    lines.join("\n")
+}
+fn find_in_tree<'a>(
+    symbols: &'a [Value],
+    path: &mut Vec<&'a str>,
+    pattern: &str,
+    substring: bool,
+    filter: Option<&str>,
+    out: &mut Vec<Found>,
+) {
+    for symbol in symbols {
+        let Some(name) = symbol.str_at("name") else {
+            continue;
+        };
+        path.push(name);
+        let k = kind(number(symbol.get("kind")));
+        let range = symbol
+            .get("range")
+            .or_else(|| symbol.get("location").and_then(|v| v.get("range")));
+        if filter.is_none_or(|f| f == k) && matches_path(path, pattern, substring) {
+            let first = number(
+                range
+                    .and_then(|v| v.get("start"))
+                    .and_then(|v| v.get("line")),
+            )
+            .saturating_add(1);
+            let last = number(range.and_then(|v| v.get("end")).and_then(|v| v.get("line")))
+                .saturating_add(1);
+            let name_line = symbol
+                .get("selectionRange")
+                .and_then(|v| v.get("start"))
+                .and_then(|v| v.get("line"))
+                .map_or(first, |v| number(Some(v)).saturating_add(1));
+            out.push(Found {
+                path: path.join("/"),
+                kind: k,
+                first,
+                last,
+                name_line,
+                position: symbol
+                    .get("selectionRange")
+                    .and_then(|v| v.get("start"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            });
+        }
+        if let Some(children) = symbol.get("children").and_then(Value::as_array) {
+            find_in_tree(children, path, pattern, substring, filter, out);
+        }
+        path.pop();
+    }
+}
+fn format_found(path: &str, text: &str, found: &[Found], max: usize, body: bool) -> String {
+    let render = |with_body: bool| {
+        let mut lines = vec![format!(
+            "{} {}",
+            found.len(),
+            if found.len() == 1 { "match" } else { "matches" }
+        )];
+        for item in found.iter().take(max) {
+            let label = if item.kind == "impl" && item.path.starts_with("impl ") {
+                item.path.clone()
+            } else {
+                format!("{} {}", item.kind, item.path)
+            };
+            let range = if item.first == item.last {
+                item.first.to_string()
+            } else {
+                format!("{}-{}", item.first, item.last)
+            };
+            lines.push(format!("{path}:{} {label} {range}", item.name_line));
+            if with_body {
+                // step 4 replaces this with the symbol text of §3.2
+                lines.push("<<<".into());
+                lines.extend(
+                    text.lines()
+                        .skip(item.first.saturating_sub(1) as usize)
+                        .take(item.last.saturating_sub(item.first).saturating_add(1) as usize)
+                        .map(str::to_owned),
+                );
+                lines.push(">>>".into());
+            }
+        }
+        if found.len() > max {
+            lines.push(format!(
+                "… {} more matches not shown; narrow with path or kind",
+                found.len() - max
+            ));
+        }
+        lines
+    };
+    let mut lines = render(body);
+    if body && lines.join("\n").chars().count() > 20_000 {
+        lines = render(false);
+        lines.push(
+            "bodies left out: the result is over 20,000 characters; narrow the search".into(),
+        );
+    }
+    let total = lines.len();
+    while lines.join("\n").chars().count() > 19_950 && lines.len() > 1 {
+        lines.pop();
+    }
+    if lines.len() < total {
+        lines.push(format!("… {} more lines not shown", total - lines.len()));
+    }
+    lines.join("\n")
 }
 fn kind(n: u64) -> &'static str {
     match n {
@@ -233,6 +867,58 @@ fn number(v: Option<&Value>) -> u64 {
         Some(Value::Num(n)) if *n >= 0.0 && n.is_finite() => *n as u64,
         _ => 0,
     }
+}
+
+// Generic parameters do not distinguish an impl container in a name path.
+fn impl_target(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("impl")?;
+    if !rest.starts_with([' ', '<']) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut plain = String::new();
+    for c in rest.chars() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => plain.push(c),
+            _ => (),
+        }
+    }
+    let plain = plain.trim();
+    Some(
+        plain
+            .rsplit_once(" for ")
+            .map_or(plain, |(_, t)| t)
+            .trim()
+            .to_owned(),
+    )
+}
+
+fn matches_path(path: &[&str], pattern: &str, substring: bool) -> bool {
+    let anchored = pattern.starts_with('/');
+    let parts: Vec<_> = pattern.trim_start_matches('/').split('/').collect();
+    if parts.iter().any(|p| p.is_empty())
+        || parts.len() > path.len()
+        || (anchored && parts.len() != path.len())
+    {
+        return false;
+    }
+    let start = path.len() - parts.len();
+    parts.iter().enumerate().all(|(i, part)| {
+        let Some(name) = path.get(start + i) else {
+            return false;
+        };
+        if i + 1 == parts.len() {
+            if substring {
+                name.contains(part)
+            } else {
+                name == part
+            }
+        } else {
+            name == part || impl_target(name).as_deref() == Some(*part)
+        }
+    })
 }
 fn collect_symbols(symbols: &[Value], level: usize, depth: usize, out: &mut Vec<String>) {
     for symbol in symbols {
@@ -399,6 +1085,46 @@ mod tests {
 
     fn parse(s: &str) -> Value {
         crate::json::parse(s).unwrap()
+    }
+
+    #[test]
+    fn name_path_patterns() {
+        assert!(matches_path(
+            &["outer", "impl<T> Trait for Foo<T>", "hi"],
+            "Foo/hi",
+            false
+        ));
+        assert!(matches_path(
+            &["outer", "impl Foo", "hello"],
+            "Foo/ell",
+            true
+        ));
+        assert!(!matches_path(&["outer", "Foo", "hi"], "/Foo/hi", false));
+        assert!(matches_path(&["Foo", "hi"], "/Foo/hi", false));
+        assert!(!matches_path(&["impl Foo"], "Foo", false));
+        assert!(matches_path(&["Foo"], "Foo", false));
+    }
+
+    #[test]
+    fn find_output_limits() {
+        let tree = parse(
+            r#"[{"name":"foo","kind":12,"range":{"start":{"line":0},"end":{"line":0}},"selectionRange":{"start":{"line":0}}}]"#,
+        );
+        let mut found = Vec::new();
+        find_in_tree(
+            tree.as_array().unwrap(),
+            &mut Vec::new(),
+            "foo",
+            false,
+            None,
+            &mut found,
+        );
+        assert_eq!(
+            format_found("a.rs", "fn foo() {}", &found, 20, true),
+            "1 match\na.rs:1 function foo 1\n<<<\nfn foo() {}\n>>>"
+        );
+        let large = "x".repeat(20_001);
+        assert!(format_found("a.rs", &large, &found, 20, true).contains("bodies left out:"));
     }
 
     #[test]
