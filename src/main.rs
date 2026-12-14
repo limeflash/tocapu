@@ -17,6 +17,7 @@ fn main() {
     let mut home = None;
     let mut started = None;
     let mut life = 600;
+    let mut idle = 1800;
     let mut detach = false;
     let mut no_daemon = false;
     let mut project = None;
@@ -49,6 +50,12 @@ fn main() {
                     .and_then(|s| s.to_str().and_then(|s| s.parse().ok()))
                     .unwrap_or_else(|| usage())
             }
+            Some("--idle") if idle == 1800 => {
+                idle = args
+                    .next()
+                    .and_then(|s| s.to_str().and_then(|s| s.parse().ok()))
+                    .unwrap_or_else(|| usage())
+            }
             Some("--detach") if !detach => detach = true,
             _ => usage(),
         }
@@ -75,12 +82,15 @@ fn main() {
                     .as_deref()
                     .is_none_or(|s| ["wmi", "intermediate", "detach", "direct"].contains(&s)) =>
         {
-            daemon::run(&home, started.as_deref().unwrap_or("direct"), life)
+            daemon::run(&home, started.as_deref().unwrap_or("direct"), life, idle)
         }
         Some("daemon-spawn") if started.is_none() && life == 600 && !detach => {
             daemon::intermediate(&home)
         }
         Some("status") if started.is_none() && life == 600 && !detach => daemon::status(&home),
+        Some("restart") if started.is_none() && life == 600 && idle == 1800 && !detach => {
+            daemon::restart(&home)
+        }
         Some("stop") if started.is_none() && life == 600 && !detach => daemon::stop(&home),
         _ => usage(),
     };
@@ -93,7 +103,7 @@ fn main() {
 }
 fn usage() -> ! {
     eprintln!(
-        "Usage: tocapu mcp [--home DIR]\n       tocapu daemon [--home DIR] [--started-by METHOD] [--life SECONDS]\n       tocapu status [--home DIR]\n       tocapu stop [--home DIR]\n       tocapu daemon-spawn --home DIR"
+        "Usage: tocapu mcp [--home DIR]\n       tocapu daemon [--home DIR] [--started-by METHOD] [--life SECONDS] [--idle SECONDS]\n       tocapu status [--home DIR]\n       tocapu restart [--home DIR]\n       tocapu stop [--home DIR]\n       tocapu daemon-spawn --home DIR"
     );
     std::process::exit(2)
 }

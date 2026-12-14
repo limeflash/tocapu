@@ -1,4 +1,4 @@
-use crate::{
+﻿use crate::{
     daemon,
     json::{self, Value},
     pipe,
@@ -630,7 +630,7 @@ mod tests {
             std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let h = home.clone();
-        let daemon_thread = thread::spawn(move || daemon::run(&h, "direct", 60).unwrap());
+        let daemon_thread = thread::spawn(move || daemon::run(&h, "direct", 60, 1800).unwrap());
         let until = Instant::now() + Duration::from_secs(5);
         loop {
             if let Ok(conn) = pipe::connect(&home, Duration::from_millis(20)) {

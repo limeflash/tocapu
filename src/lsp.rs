@@ -55,7 +55,10 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Timeout => write!(f, "language server timed out"),
-            Self::Stopped => write!(f, "the language server stopped; call again"),
+            Self::Stopped => write!(
+                f,
+                "the language server stopped; it is being restarted; call again"
+            ),
             Self::Rpc(c, m) => write!(f, "language server error {c}: {m}"),
             Self::Other(m) => f.write_str(m),
         }
@@ -165,6 +168,8 @@ type Pending = HashMap<u64, mpsc::Sender<Value>>;
 pub struct Client {
     language: lang::Lang,
     child: Mutex<Child>,
+    #[cfg(windows)]
+    job: Mutex<Option<Job>>,
     out: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<Pending>>,
     pub state: Arc<Mutex<State>>,
@@ -390,8 +395,15 @@ impl Client {
             .stdout(Stdio::piped())
             .stderr(Stdio::from(log));
         lang::no_window(&mut cmd);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let spawned = Instant::now();
         let mut child = cmd.spawn().map_err(|e| Error::Other(e.to_string()))?;
+        #[cfg(windows)]
+        let job = Job::attach(&child, home);
         let stdin = child
             .stdin
             .take()
@@ -417,6 +429,8 @@ impl Client {
         let c = Arc::new(Self {
             language,
             child: Mutex::new(child),
+            #[cfg(windows)]
+            job: Mutex::new(job),
             out,
             pending,
             state,
@@ -530,7 +544,7 @@ impl Client {
         Ok(c)
     }
     pub fn alive(&self) -> bool {
-        !self.dead.load(Ordering::SeqCst)
+        !self.dead.load(Ordering::SeqCst) && lock(&self.child).try_wait().is_ok_and(|s| s.is_none())
     }
     pub fn notify(&self, method: &str, params: Value) -> Result<(), Error> {
         send(
@@ -808,27 +822,126 @@ impl Client {
         let _ = self.notify("exit", Value::Null);
         let start = Instant::now();
         let mut child = lock(&self.child);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return status.code(),
-                Ok(None) if start.elapsed() < Duration::from_secs(1) => {
-                    std::thread::sleep(Duration::from_millis(20))
-                }
-                _ => break,
+        while start.elapsed() < Duration::from_secs(1) {
+            if child.try_wait().ok().flatten().is_some() {
+                break;
             }
+            std::thread::sleep(Duration::from_millis(20));
         }
-        // ponytail: the process tree is not in a Job Object yet; step 6 (the daemon) adds it
+        #[cfg(unix)]
+        unsafe {
+            kill(-(child.id() as i32), 9);
+        }
+        #[cfg(windows)]
+        drop(lock(&self.job).take());
         let _ = child.kill();
         child.wait().ok().and_then(|s| s.code())
     }
 }
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, signal: i32) -> i32;
+}
 impl Drop for Client {
     fn drop(&mut self) {
         let child = self.child.get_mut().unwrap_or_else(|e| e.into_inner());
-        if child.try_wait().ok().flatten().is_none() {
-            // ponytail: the process tree is not in a Job Object yet; step 6 (the daemon) adds it
-            let _ = child.kill();
-            let _ = child.wait();
+        #[cfg(unix)]
+        unsafe {
+            kill(-(child.id() as i32), 9);
+        }
+        #[cfg(windows)]
+        drop(self.job.get_mut().unwrap_or_else(|e| e.into_inner()).take());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(windows)]
+struct Job(*mut std::ffi::c_void);
+#[cfg(windows)]
+unsafe impl Send for Job {}
+#[cfg(windows)]
+#[repr(C)]
+struct BasicLimits {
+    per_process: i64,
+    per_job: i64,
+    flags: u32,
+    min_working: usize,
+    max_working: usize,
+    active: u32,
+    affinity: usize,
+    priority: u32,
+    scheduling: u32,
+}
+#[cfg(windows)]
+#[repr(C)]
+struct IoCounters {
+    read_ops: u64,
+    write_ops: u64,
+    other_ops: u64,
+    read_bytes: u64,
+    write_bytes: u64,
+    other_bytes: u64,
+}
+#[cfg(windows)]
+#[repr(C)]
+struct ExtendedLimits {
+    basic: BasicLimits,
+    io: IoCounters,
+    process_memory: usize,
+    job_memory: usize,
+    peak_process: usize,
+    peak_job: usize,
+}
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateJobObjectW(
+        attributes: *mut std::ffi::c_void,
+        name: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn SetInformationJobObject(
+        job: *mut std::ffi::c_void,
+        class: i32,
+        info: *const std::ffi::c_void,
+        length: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(job: *mut std::ffi::c_void, process: *mut std::ffi::c_void) -> i32;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+#[cfg(windows)]
+impl Job {
+    fn attach(child: &Child, home: &Path) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if handle.is_null() {
+                crate::daemon::log(home, "daemon.log", "server job creation failed");
+                return None;
+            }
+            let mut limits: ExtendedLimits = std::mem::zeroed();
+            limits.basic.flags = 0x2000;
+            if SetInformationJobObject(
+                handle,
+                9,
+                (&limits as *const ExtendedLimits).cast(),
+                std::mem::size_of::<ExtendedLimits>() as u32,
+            ) == 0
+                || AssignProcessToJobObject(handle, child.as_raw_handle()) == 0
+            {
+                CloseHandle(handle);
+                crate::daemon::log(home, "daemon.log", "server job assignment failed");
+                return None;
+            }
+            Some(Self(handle))
+        }
+    }
+}
+#[cfg(windows)]
+impl Drop for Job {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
         }
     }
 }

@@ -187,33 +187,125 @@ pub fn server_root(file: &Path, session: &Path, language: Lang) -> (PathBuf, boo
     (found.unwrap_or_else(|| dir.to_path_buf()), missing)
 }
 
+type ServerKey = (PathBuf, Lang);
+struct ServerEntry {
+    client: Option<Arc<Client>>,
+    last_call: Instant,
+    failures: Vec<Instant>,
+}
+#[derive(Debug, PartialEq, Eq)]
+enum Recovery {
+    Start,
+    Wait(u64),
+    Broken,
+}
+fn recovery(failures: &[Instant], now: Instant) -> Recovery {
+    let Some(&last) = failures.last() else {
+        return Recovery::Start;
+    };
+    let broken = failures
+        .windows(3)
+        .any(|window| window[2].saturating_duration_since(window[0]) <= Duration::from_secs(300));
+    let elapsed = now.saturating_duration_since(last);
+    if broken {
+        return if elapsed >= Duration::from_secs(600) {
+            Recovery::Start
+        } else {
+            Recovery::Broken
+        };
+    }
+    let delay = [1, 5, 25][failures.len().saturating_sub(1).min(2)];
+    let remaining = Duration::from_secs(delay).saturating_sub(elapsed);
+    if remaining.is_zero() {
+        Recovery::Start
+    } else {
+        Recovery::Wait(remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0))
+    }
+}
 pub struct Shared {
     home: PathBuf,
-    servers: Mutex<HashMap<(PathBuf, Lang), Arc<Client>>>,
+    servers: Mutex<HashMap<ServerKey, ServerEntry>>,
     writes: Mutex<()>,
+    managed: bool,
 }
 impl Shared {
     pub fn new(home: PathBuf) -> Self {
+        Self::make(home, false)
+    }
+    pub fn daemon(home: PathBuf) -> Self {
+        Self::make(home, true)
+    }
+    fn make(home: PathBuf, managed: bool) -> Self {
         Self {
             home,
             servers: Mutex::new(HashMap::new()),
             writes: Mutex::new(()),
+            managed,
+        }
+    }
+    fn event(&self, event: &str, key: &ServerKey) {
+        if self.managed {
+            crate::daemon::log(
+                &self.home,
+                "daemon.log",
+                &format!("{event} {} {}", key.1.display(), key.0.display()),
+            );
         }
     }
     pub fn stop(&self) {
-        for client in lock(&self.servers).values() {
+        let mut map = lock(&self.servers);
+        for (_, entry) in map.drain() {
+            if let Some(client) = entry.client {
+                client.stop();
+            }
+        }
+    }
+    pub fn restart(&self) {
+        self.stop();
+        crate::daemon::log(&self.home, "daemon.log", "restart");
+    }
+    pub fn housekeep(&self, idle: Duration, all: bool) {
+        let mut map = lock(&self.servers);
+        let now = Instant::now();
+        let mut stopped = Vec::new();
+        for (key, e) in map.iter_mut() {
+            if let Some(c) = &e.client {
+                if !c.alive() {
+                    e.client.take();
+                    e.failures.push(now);
+                    self.event("crashed", key);
+                    if matches!(recovery(&e.failures, now), Recovery::Broken) {
+                        self.event("broken", key);
+                    }
+                } else if Arc::strong_count(c) == 1
+                    && (all || now.duration_since(e.last_call) >= idle)
+                {
+                    stopped.push(e.client.take().unwrap());
+                    self.event("stopped idle", key);
+                }
+            }
+        }
+        for client in stopped {
             client.stop();
         }
+        drop(map);
+    }
+    pub fn has_servers(&self) -> bool {
+        lock(&self.servers).values().any(|e| e.client.is_some())
     }
     pub fn status_text(&self) -> String {
         lock(&self.servers)
             .iter()
-            .map(|((root, lang), client)| {
+            .map(|((root, lang), e)| {
                 format!(
-                    "{} {} {}",
+                    "{} {} {} last-call={}s failures={}",
                     lang.display(),
                     root.display(),
-                    client.status_text()
+                    e.client
+                        .as_ref()
+                        .map_or("stopped".to_string(), |c| c.status_text()),
+                    e.last_call.elapsed().as_secs(),
+                    e.failures.len()
                 )
             })
             .collect::<Vec<_>>()
@@ -237,17 +329,121 @@ impl Tools {
         }
     }
     fn client(&self, root: &Path, language: Lang, deadline: Instant) -> Result<Arc<Client>, Error> {
-        let mut map = lock(&self.shared.servers);
         let key = (root.to_path_buf(), language);
-        if let Some(c) = map.get(&key)
-            && c.alive()
-        {
-            return Ok(c.clone());
+        loop {
+            let now = Instant::now();
+            let mut map = loop {
+                match self.shared.servers.try_lock() {
+                    Ok(map) => break map,
+                    Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Err(Error::Other(
+                                "too many language servers are busy; call again".into(),
+                            ));
+                        }
+                        std::thread::sleep(
+                            Duration::from_millis(20).min(deadline.saturating_duration_since(now)),
+                        );
+                    }
+                }
+            };
+            if let Some(e) = map.get_mut(&key) {
+                if let Some(c) = &e.client {
+                    if c.alive() {
+                        e.last_call = now;
+                        return Ok(c.clone());
+                    }
+                    e.client.take();
+                    e.failures.push(now);
+                    self.shared.event("crashed", &key);
+                    if matches!(recovery(&e.failures, now), Recovery::Broken) {
+                        self.shared.event("broken", &key);
+                    }
+                }
+                if self.shared.managed {
+                    match recovery(&e.failures, now) {
+                        Recovery::Wait(n) => {
+                            return Err(Error::Other(format!(
+                                "language server restarting; wait {n} seconds; call again"
+                            )));
+                        }
+                        Recovery::Broken => {
+                            let mut hash = 0xcbf29ce484222325u64;
+                            for b in root.to_string_lossy().bytes() {
+                                hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+                            }
+                            let log = std::fs::read_to_string(
+                                self.shared
+                                    .home
+                                    .join("logs")
+                                    .join(format!("{}-{hash:016x}.log", language.name())),
+                            )
+                            .unwrap_or_default();
+                            let lines: Vec<_> = log.lines().rev().take(10).collect();
+                            return Err(Error::Other(format!(
+                                "language server is broken; run `tocapu doctor`\n{}",
+                                lines.into_iter().rev().collect::<Vec<_>>().join("\n")
+                            )));
+                        }
+                        Recovery::Start => (),
+                    }
+                }
+            }
+            if self.shared.managed && map.values().filter(|e| e.client.is_some()).count() >= 6 {
+                let victim = map
+                    .iter()
+                    .filter(|(_, e)| e.client.as_ref().is_some_and(|c| Arc::strong_count(c) == 1))
+                    .min_by_key(|(_, e)| e.last_call)
+                    .map(|(k, _)| k.clone());
+                if let Some(victim) = victim {
+                    let c = map.get_mut(&victim).unwrap().client.take().unwrap();
+                    self.shared.event("evicted", &victim);
+                    c.stop();
+                    drop(map);
+                    continue;
+                }
+                drop(map);
+                if now >= deadline {
+                    return Err(Error::Other(
+                        "too many language servers are busy; call again".into(),
+                    ));
+                }
+                std::thread::sleep(
+                    Duration::from_millis(20).min(deadline.saturating_duration_since(now)),
+                );
+                continue;
+            }
+            match Client::start(root, &self.shared.home, language, deadline) {
+                Ok(c) => {
+                    let e = map.entry(key.clone()).or_insert_with(|| ServerEntry {
+                        client: None,
+                        last_call: now,
+                        failures: Vec::new(),
+                    });
+                    e.client = Some(c.clone());
+                    e.last_call = now;
+                    self.shared.event("server started", &key);
+                    return Ok(c);
+                }
+                Err(err) => {
+                    if self.shared.managed && matches!(err, Error::Stopped) {
+                        let e = map.entry(key.clone()).or_insert_with(|| ServerEntry {
+                            client: None,
+                            last_call: now,
+                            failures: Vec::new(),
+                        });
+                        e.failures.push(Instant::now());
+                        self.shared.event("crashed", &key);
+                        if matches!(recovery(&e.failures, Instant::now()), Recovery::Broken) {
+                            self.shared.event("broken", &key);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
         }
-        map.remove(&key);
-        let c = Client::start(root, &self.shared.home, language, deadline)?;
-        map.insert(key, c.clone());
-        Ok(c)
     }
     pub fn call(&self, name: &str, args: Option<&Value>) -> Result<String, String> {
         match name {
@@ -3837,5 +4033,35 @@ mod tests {
         let input = parse_write(Some(&ok), true).unwrap();
         assert_eq!(input.line, Some(2));
         assert_eq!(input.place, Some(crate::edit::Place::After));
+    }
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+    #[test]
+    fn recovery_decisions() {
+        let now = Instant::now();
+        assert_eq!(recovery(&[], now), Recovery::Start);
+        assert_eq!(recovery(&[now], now), Recovery::Wait(1));
+        assert_eq!(recovery(&[now, now], now), Recovery::Wait(5));
+        assert_eq!(recovery(&[now, now, now], now), Recovery::Broken);
+        assert_eq!(
+            recovery(&[now, now, now], now + Duration::from_secs(600)),
+            Recovery::Start
+        );
+        let later = now + Duration::from_secs(600);
+        assert_eq!(recovery(&[now, now, now, later], later), Recovery::Broken);
+        assert_eq!(
+            recovery(
+                &[
+                    now,
+                    now + Duration::from_secs(301),
+                    now + Duration::from_secs(602)
+                ],
+                now + Duration::from_secs(602)
+            ),
+            Recovery::Wait(25)
+        );
     }
 }

@@ -42,7 +42,7 @@ pub fn lock(home: &Path) -> io::Result<Option<File>> {
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
 }
-pub fn run(home: &Path, started: &str, life: u64) -> Result<(), String> {
+pub fn run(home: &Path, started: &str, life: u64, idle: u64) -> Result<(), String> {
     let Some(lock_file) = lock(home).map_err(|e| e.to_string())? else {
         return Ok(());
     };
@@ -68,18 +68,30 @@ pub fn run(home: &Path, started: &str, life: u64) -> Result<(), String> {
     let state = Arc::new(State {
         home: home.to_path_buf(),
         started: started.into(),
-        shared: Arc::new(crate::tools::Shared::new(home.to_path_buf())),
+        shared: Arc::new(crate::tools::Shared::daemon(home.to_path_buf())),
         sessions: Mutex::new(HashMap::new()),
         idle: Mutex::new(Instant::now()),
         stopping: AtomicBool::new(false),
+        had_session: AtomicBool::new(false),
         calls: Mutex::new(0),
     });
     let watcher = state.clone();
     thread::spawn(move || {
+        let mut last_check = Instant::now() - Duration::from_secs(30);
         while !watcher.stopping.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(100));
-            if watcher.sessions.lock().unwrap().is_empty()
-                && watcher.idle.lock().unwrap().elapsed() >= Duration::from_secs(life)
+            let no_sessions = watcher.sessions.lock().unwrap().is_empty();
+            let cold =
+                no_sessions && watcher.idle.lock().unwrap().elapsed() >= Duration::from_secs(life);
+            if last_check.elapsed() >= Duration::from_secs(30) || cold {
+                if !no_sessions || cold {
+                    watcher.shared.housekeep(Duration::from_secs(idle), cold);
+                }
+                last_check = Instant::now();
+            }
+            if no_sessions
+                && (cold || watcher.had_session.load(Ordering::SeqCst))
+                && !watcher.shared.has_servers()
             {
                 watcher.shutdown();
             }
@@ -113,6 +125,7 @@ struct State {
     sessions: Mutex<HashMap<String, Session>>,
     idle: Mutex<Instant>,
     stopping: AtomicBool,
+    had_session: AtomicBool,
     calls: Mutex<usize>,
 }
 impl State {
@@ -198,6 +211,7 @@ fn serve_connection(mut conn: crate::pipe::Conn, state: Arc<State>) {
                 .lock()
                 .unwrap()
                 .insert(id.into(), (tools.clone(), description));
+            state.had_session.store(true, Ordering::SeqCst);
             log(&state.home, "daemon.log", &format!("session opened {id}"));
             reply(
                 &mut conn,
@@ -257,7 +271,10 @@ fn serve_connection(mut conn: crate::pipe::Conn, state: Arc<State>) {
             }
         }
         "admin" => {
-            let text = if hello.str_at("cmd") == Some("stop") {
+            let text = if hello.str_at("cmd") == Some("restart") {
+                state.shared.restart();
+                "language servers restarted on next call".to_string()
+            } else if hello.str_at("cmd") == Some("stop") {
                 "daemon stopped".to_string()
             } else {
                 let sessions = state
@@ -308,6 +325,9 @@ fn admin(home: &Path, cmd: &str) -> Result<(), String> {
 }
 pub fn status(home: &Path) -> Result<(), String> {
     admin(home, "status")
+}
+pub fn restart(home: &Path) -> Result<(), String> {
+    admin(home, "restart")
 }
 pub fn stop(home: &Path) -> Result<(), String> {
     admin(home, "stop")
@@ -451,7 +471,7 @@ mod tests {
             fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let h = home.clone();
-        let daemon = thread::spawn(move || run(&h, "direct", 60).unwrap());
+        let daemon = thread::spawn(move || run(&h, "direct", 60, 1800).unwrap());
         let until = Instant::now() + Duration::from_secs(5);
         let connect = || loop {
             if let Ok(c) = pipe::connect(&home, Duration::from_millis(50)) {
