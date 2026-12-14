@@ -45,6 +45,20 @@ fn one(text: &str) -> Result<crate::json::Value, String> {
     }
     matches.into_iter().next().ok_or_else(|| "not found".into())
 }
+// "1 match", a header line, then the body between <<< and >>> lines.
+fn tocapu_body(text: &str) -> Result<crate::json::Value, String> {
+    let first = text.lines().next().unwrap_or("");
+    if first != "1 match" {
+        return Err(format!("ambiguous/not found: {first}"));
+    }
+    let start = text.find("\n<<<\n").ok_or("missing body")? + 5;
+    let end = text.rfind("\n>>>").ok_or("missing body")?;
+    let body = text.get(start..end).ok_or("missing body")?;
+    Ok(crate::json::Value::Obj(vec![(
+        "body".into(),
+        crate::json::Value::Str(body.into()),
+    )]))
+}
 fn write_out(o: &Options, rows: &[String]) -> Result<(), String> {
     if let Some(path) = &o.out {
         std::fs::write(path, rows.join("\n") + "\n")
@@ -87,7 +101,7 @@ pub fn c1(o: &Options) -> Result<(), String> {
         eprintln!("C1 {file}");
         let original = std::fs::read(o.dir.join(file)).map_err(|e| format!("{file}: {e}"))?;
         let list = match call(&mut c, "symbols", file, "", "", o.depth)
-            .and_then(|s| serena::overview(&s))
+            .and_then(|s| parse_overview(o.tool, &s))
         {
             Ok(v) => v,
             Err(e) => {
@@ -102,7 +116,10 @@ pub fn c1(o: &Options) -> Result<(), String> {
                 continue;
             }
             let path = format!("/{}", sym.path);
-            let result = call(&mut c, "find", file, &path, "", 0).and_then(|s| one(&s));
+            let result = call(&mut c, "find", file, &path, "", 0).and_then(|s| match o.tool {
+                serena::Tool::Tocapu => tocapu_body(&s),
+                _ => one(&s),
+            });
             let found = match result {
                 Ok(v) => v,
                 Err(e) => {

@@ -177,6 +177,16 @@ fn pos_cmp(a: Position, b: Position) -> std::cmp::Ordering {
 }
 
 fn name_token(name: &str) -> &str {
+    // rust-analyzer names a block `impl Trait for Type<T>`; its selection range is the type
+    if let Some(rest) = name.rsplit('/').next().and_then(|n| n.strip_prefix("impl")) {
+        let ty = rest.rsplit(" for ").next().unwrap_or(rest);
+        let ty = ty.rsplit_once("> ").map_or(ty, |(_, t)| t).trim();
+        let ty = ty.split('<').next().unwrap_or(ty);
+        let ty = ty
+            .trim_start_matches(['&', '*', '(', '['])
+            .trim_start_matches("mut ");
+        return ty.rsplit("::").next().unwrap_or(ty).trim();
+    }
     match name.rfind(['/', '.']) {
         Some(index) => name.get(index + 1..).unwrap_or(""),
         None => name,
@@ -1302,6 +1312,21 @@ mod tests {
         assert_eq!(out, text);
         assert_eq!(prepare_text("a\r\nb\n", "\r\n"), "a\r\nb");
         assert_eq!(prepare_text("a\nb", "\n"), "a\nb");
+    }
+
+    #[test]
+    fn impl_names() {
+        for (name, want) in [
+            ("impl Arm", "Arm"),
+            ("impl Memory<'_>", "Memory"),
+            ("impl fmt::Display for Error", "Error"),
+            ("impl<T> From<T> for Wrap<T>", "Wrap"),
+            ("impl<'a> Lexer<'a>", "Lexer"),
+            ("mod/impl Foo for &mut bar::Baz", "Baz"),
+            ("Server/Start", "Start"),
+        ] {
+            assert_eq!(name_token(name), want, "{name}");
+        }
     }
 
     #[test]
