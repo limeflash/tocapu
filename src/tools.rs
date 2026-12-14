@@ -597,11 +597,20 @@ impl Tools {
             let _guard = lock(&self.writes);
             self.write_under_lock(&input, deadline)?
         };
-        let (first, last, symbol) = self.refine(&pending);
+        let (first, last, symbol, after) = self.refine(&pending);
         if !inserting && !symbol.is_empty() {
             lock(&self.seen).note(&pending.file, &symbol);
         }
-        Ok(finish_line(&pending, first, last))
+        Ok(format!(
+            "{}\n{}",
+            finish_line(&pending, first, last),
+            format_edit_diagnostics(
+                pending.language,
+                pending.before.as_deref(),
+                after.as_deref(),
+                Some((first, last)),
+            )
+        ))
     }
     fn write_under_lock(&self, input: &WriteInput, deadline: Instant) -> Result<Pending, String> {
         let mut retry = false;
@@ -636,8 +645,19 @@ impl Tools {
             .client(&server, language, deadline)
             .map_err(|e| e.to_string())?;
         client.wait_loaded(deadline)?;
-        client.sync_open().map_err(|e| e.to_string())?;
-        client.open(&file, &text).map_err(|e| e.to_string())?;
+        let before_sync = push_count(&client, &file);
+        let changed = client.sync_open().map_err(|e| e.to_string())?;
+        let sent_sync = changed.iter().any(|p| p == &file);
+        let before_open = push_count(&client, &file);
+        let sent_open = client.open(&file, &text).map_err(|e| e.to_string())?;
+        let before = current_diagnostics(
+            &client,
+            &file,
+            language,
+            sent_sync || sent_open,
+            if sent_sync { before_sync } else { before_open },
+            deadline,
+        );
         let raw_tree = client.symbols(&file, deadline).map_err(|e| e.to_string())?;
         ensure_hierarchical(&raw_tree, &input.raw)?;
         let tree = normalize_symbols(raw_tree, language);
@@ -718,12 +738,13 @@ impl Tools {
                 composed,
                 place: input.place,
                 deadline,
+                before,
             },
             fingerprint,
             bom,
         })
     }
-    fn refine(&self, pending: &Pending) -> (usize, usize, String) {
+    fn refine(&self, pending: &Pending) -> (usize, usize, String, Option<Vec<Value>>) {
         let source = crate::edit::read_source(&pending.file)
             .map(|(_, text)| text)
             .unwrap_or_else(|_| pending.composed.file.clone());
@@ -736,13 +757,10 @@ impl Tools {
                 pending.composed.new_last,
             ),
         );
-        if pending
-            .client
-            .open(&pending.file, &pending.composed.file)
-            .is_err()
-        {
-            return fallback;
-        }
+        let pushes_before = push_count(&pending.client, &pending.file);
+        let Ok(sent) = pending.client.open(&pending.file, &pending.composed.file) else {
+            return (fallback.0, fallback.1, fallback.2, None);
+        };
         let _ = pending.client.notify(
             "textDocument/didSave",
             crate::lsp::obj(vec![(
@@ -753,11 +771,21 @@ impl Tools {
                 )]),
             )]),
         );
+        let after = pending.before.as_ref().and_then(|_| {
+            current_diagnostics(
+                &pending.client,
+                &pending.file,
+                pending.language,
+                sent,
+                pushes_before,
+                pending.deadline,
+            )
+        });
         let Ok(raw_tree) = pending.client.symbols(&pending.file, pending.deadline) else {
-            return fallback;
+            return (fallback.0, fallback.1, fallback.2, after);
         };
         if ensure_hierarchical(&raw_tree, &pending.raw).is_err() {
-            return fallback;
+            return (fallback.0, fallback.1, fallback.2, after);
         }
         let tree = normalize_symbols(raw_tree, pending.language);
         let symbols = tree.as_array().unwrap_or(&[]);
@@ -769,12 +797,12 @@ impl Tools {
                 &pending.encoding,
                 pending.expected_anchor,
             ) else {
-                return fallback;
+                return (fallback.0, fallback.1, fallback.2, after);
             };
-            return (first, last, span_of(&source, first, last));
+            return (first, last, span_of(&source, first, last), after);
         }
         let Some(place) = pending.place else {
-            return fallback;
+            return (fallback.0, fallback.1, fallback.2, after);
         };
         let Some((first, last)) = locate_anchor(
             symbols,
@@ -785,14 +813,14 @@ impl Tools {
             &pending.encoding,
             pending.expected_anchor,
         ) else {
-            return fallback;
+            return (fallback.0, fallback.1, fallback.2, after);
         };
         let Some((start, end)) =
             crate::edit::inserted_lines_beside(&source, first, last, place, pending.composed.count)
         else {
-            return fallback;
+            return (fallback.0, fallback.1, fallback.2, after);
         };
-        (start, end, span_of(&source, start, end))
+        (start, end, span_of(&source, start, end), after)
     }
     fn remember_file(&self, path: &Path, bodies: &[String]) {
         let pairs: Vec<_> = bodies
@@ -936,6 +964,7 @@ struct Pending {
     composed: crate::edit::Composed,
     place: Option<crate::edit::Place>,
     deadline: Instant,
+    before: Option<Vec<Value>>,
 }
 
 struct Attempt {
@@ -1425,6 +1454,171 @@ fn push_snapshot(client: &Client, file: &Path) -> (u64, Vec<Value>) {
         state.diagnostic_pushes.get(file).copied().unwrap_or(0),
         state.diagnostics.get(file).cloned().unwrap_or_default(),
     )
+}
+fn current_diagnostics(
+    client: &Client,
+    file: &Path,
+    language: Lang,
+    text_sent: bool,
+    pushes_before: u64,
+    deadline: Instant,
+) -> Option<Vec<Value>> {
+    let (limit, quiet) = match language {
+        Lang::Rust => (Duration::from_secs(4), Duration::ZERO),
+        Lang::Python => (Duration::from_secs(3), Duration::from_millis(300)),
+        Lang::Go => (Duration::from_secs(2), Duration::from_millis(300)),
+        _ => (Duration::from_secs(3), Duration::from_secs(1)),
+    };
+    let end = (Instant::now() + limit).min(deadline);
+    if matches!(language, Lang::Rust | Lang::Python) {
+        let result = pull_diagnostic(client, file, end);
+        match classify_pull(&result) {
+            PullAttempt::Full => {
+                return result.ok()?.get("items")?.as_array().map(<[Value]>::to_vec);
+            }
+            PullAttempt::MethodNotFound if language == Lang::Python => {}
+            _ => return None,
+        }
+    }
+    if language == Lang::Go {
+        // gopls names the version each push is for; pushes for older versions arrive late.
+        let sent = client.version(file)?;
+        loop {
+            let state = lock(&client.state);
+            if state
+                .diagnostic_versions
+                .get(file)
+                .is_some_and(|v| *v >= sent)
+            {
+                return Some(state.diagnostics.get(file).cloned().unwrap_or_default());
+            }
+            drop(state);
+            if Instant::now() >= end {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if !text_sent {
+        return Some(push_snapshot(client, file).1);
+    }
+    let mut last = pushes_before;
+    let mut changed_at = None;
+    loop {
+        let (count, stored) = push_snapshot(client, file);
+        let now = Instant::now();
+        if count > last {
+            last = count;
+            changed_at = Some(now);
+        }
+        if changed_at.is_some_and(|t| now.duration_since(t) >= quiet) {
+            return Some(stored);
+        }
+        if now >= end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50).min(end.saturating_duration_since(now)));
+    }
+}
+fn diagnostic_key(item: &Value) -> (String, String) {
+    let code = match item.get("code") {
+        Some(Value::Str(s)) => s.clone(),
+        Some(Value::Num(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    (code, item.str_at("message").unwrap_or("").to_owned())
+}
+/// Of several errors with one text, those inside the edited lines are taken as the new ones.
+fn new_errors<'a>(
+    before: &[Value],
+    after: &'a [Value],
+    edited: Option<(usize, usize)>,
+) -> Vec<&'a Value> {
+    let line = |v: &Value| {
+        number(
+            v.get("range")
+                .and_then(|r| r.get("start"))
+                .and_then(|s| s.get("line")),
+        ) as usize
+    };
+    let inside = |v: &Value| edited.is_some_and(|(a, b)| (a..=b).contains(&line(v)));
+    let mut counts = HashMap::new();
+    for item in before.iter().filter(|v| number(v.get("severity")) == 1) {
+        *counts.entry(diagnostic_key(item)).or_insert(0usize) += 1;
+    }
+    let mut result = Vec::new();
+    let mut errors: Vec<_> = after
+        .iter()
+        .filter(|v| number(v.get("severity")) == 1)
+        .collect();
+    errors.sort_by_key(|v| inside(v));
+    for item in errors {
+        let count = counts.entry(diagnostic_key(item)).or_insert(0);
+        if *count > 0 {
+            *count -= 1;
+        } else {
+            result.push(item);
+        }
+    }
+    result.sort_by_key(|v| line(v));
+    result
+}
+fn format_edit_diagnostics(
+    language: Lang,
+    before: Option<&[Value]>,
+    after: Option<&[Value]>,
+    edited: Option<(usize, usize)>,
+) -> String {
+    let Some(before) = before else {
+        return "diagnostics skipped: the state before the edit was not available in time".into();
+    };
+    let Some(after) = after else {
+        return format!(
+            "diagnostics not ready ({}); call diagnostics",
+            language.display()
+        );
+    };
+    let label = if language == Lang::Rust {
+        "rust-analyzer; cargo check not waited for"
+    } else {
+        language.display()
+    };
+    let errors = new_errors(before, after, edited);
+    let warnings = after
+        .iter()
+        .filter(|v| number(v.get("severity")) == 2)
+        .count();
+    let suffix = if warnings > 0 {
+        format!("; {warnings} warnings in the file")
+    } else {
+        String::new()
+    };
+    if errors.is_empty() {
+        return format!("no new errors ({label}){suffix}");
+    }
+    let mut output = format!(
+        "{} new error{} ({label}){suffix}:",
+        errors.len(),
+        if errors.len() == 1 { "" } else { "s" }
+    );
+    for item in errors.iter().take(10) {
+        let line = number(
+            item.get("range")
+                .and_then(|r| r.get("start"))
+                .and_then(|s| s.get("line")),
+        ) + 1;
+        let message = item
+            .str_at("message")
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("");
+        output.push_str(&format!("\n  {line}: {message}"));
+    }
+    if errors.len() > 10 {
+        output.push_str(&format!("\n  … {} more", errors.len() - 10));
+    }
+    output
 }
 fn diagnostics_not_ready(server: &str) -> String {
     format!("diagnostics not ready: {server} has not reported on this file yet; call again")
@@ -2444,6 +2638,39 @@ mod tests {
 
     fn parse(s: &str) -> Value {
         crate::json::parse(s).unwrap()
+    }
+
+    #[test]
+    fn edit_diagnostics_multiset_and_format() {
+        let error = |line: usize| {
+            parse(&format!(
+                r#"{{"severity":1,"code":"E1","message":"broken\nmore","range":{{"start":{{"line":{line}}}}}}}"#
+            ))
+        };
+        let warning = parse(r#"{"severity":2,"message":"warning"}"#);
+        let before = vec![error(1), warning.clone()];
+        let after = vec![error(4), error(5), warning];
+        assert_eq!(new_errors(&before, &after, None).len(), 1);
+        let picked = new_errors(&before, &after, Some((4, 4)));
+        assert_eq!(picked[0].get("range"), error(4).get("range"));
+        let none = format_edit_diagnostics(Lang::Go, Some(&before), Some(&before), None);
+        assert!(none.contains("no new errors") && none.contains("1 warnings"));
+        let one = format_edit_diagnostics(Lang::Go, Some(&before), Some(&after), None);
+        assert!(one.contains("1 new error") && one.contains("  6: broken"));
+        let many = vec![error(0); 12];
+        let output = format_edit_diagnostics(Lang::Rust, Some(&[]), Some(&many), None);
+        assert!(output.contains("12 new errors") && output.contains("  … 2 more"));
+        assert!(
+            format_edit_diagnostics(Lang::Go, None, None, None).contains("diagnostics skipped")
+        );
+        assert!(
+            format_edit_diagnostics(Lang::Go, Some(&[]), None, None)
+                .contains("diagnostics not ready")
+        );
+        assert_eq!(
+            format_edit_diagnostics(Lang::Go, Some(&[]), Some(&[]), None),
+            format!("no new errors ({})", Lang::Go.display())
+        );
     }
 
     #[test]

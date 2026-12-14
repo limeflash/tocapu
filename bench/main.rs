@@ -150,7 +150,7 @@ fn parse() -> Result<Options, String> {
     let mut args = raw.into_iter();
     let command = args.next().ok_or("missing command")?;
     if ![
-        "start", "sessions", "ops", "c1", "c2", "c3", "c5", "c6", "c10",
+        "start", "sessions", "ops", "c1", "c2", "c4b", "c3", "c5", "c6", "c10",
     ]
     .contains(&command.as_str())
     {
@@ -192,7 +192,8 @@ fn parse() -> Result<Options, String> {
         "tocapu" => serena::Tool::Tocapu,
         _ => return Err("invalid --tool".into()),
     };
-    if matches!(tool, serena::Tool::Serena) && ["c2", "c3", "c6", "c10"].contains(&command.as_str())
+    if matches!(tool, serena::Tool::Serena)
+        && ["c2", "c4b", "c3", "c6", "c10"].contains(&command.as_str())
     {
         return Err("not implemented for Serena".into());
     }
@@ -311,7 +312,7 @@ fn run() -> Result<(), String> {
         "ops" => tasks::ops(&o),
         "c1" => correctness::c1(&o),
         "c5" => correctness::c5(&o),
-        "c2" | "c3" | "c6" | "c10" => edits::run(&o),
+        "c2" | "c4b" | "c3" | "c6" | "c10" => edits::run(&o),
         _ => unreachable!(),
     }
 }

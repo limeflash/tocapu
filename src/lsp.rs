@@ -71,6 +71,8 @@ pub struct State {
     pub requests: BTreeSet<String>,
     pub diagnostics: HashMap<PathBuf, Vec<Value>>,
     pub diagnostic_pushes: HashMap<PathBuf, u64>,
+    /// Document version the last push named (gopls names it).
+    pub diagnostic_versions: HashMap<PathBuf, u64>,
     pub flycheck: Flycheck,
     flycheck_tokens: BTreeSet<String>,
 }
@@ -339,6 +341,9 @@ fn reader(
                             .and_then(|p| crate::tools::canonical(&p).ok())
                         {
                             *st.diagnostic_pushes.entry(path.clone()).or_default() += 1;
+                            if let Some(Value::Num(v)) = params.get("version") {
+                                st.diagnostic_versions.insert(path.clone(), *v as u64);
+                            }
                             if let Some(items) = params.get("diagnostics").and_then(Value::as_array)
                             {
                                 st.diagnostics.insert(path, items.to_vec());
@@ -632,6 +637,10 @@ impl Client {
             docs.insert(path.to_path_buf(), (1, text.into(), used));
         }
         Ok(true)
+    }
+    /// Version of the text last sent for this file.
+    pub fn version(&self, path: &Path) -> Option<u64> {
+        lock(&self.docs).get(path).map(|d| d.0)
     }
     pub fn has_open_documents(&self) -> bool {
         !lock(&self.docs).is_empty()

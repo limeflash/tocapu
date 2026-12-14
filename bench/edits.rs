@@ -448,6 +448,7 @@ pub fn run(o: &Options) -> Result<(), String> {
                 }
             }
         }
+        "c4b" => diagnostic_edits(&mut c, o, &mut r)?,
         "c3" => {
             let all = candidates(&mut c, o, false, true)?;
             let mut done = 0;
@@ -548,6 +549,126 @@ pub fn run(o: &Options) -> Result<(), String> {
     }
     r.print(o, started)?;
     tasks::finish(&mut c);
+    Ok(())
+}
+
+fn diagnostic_edits(c: &mut Client, o: &Options, r: &mut Report) -> Result<(), String> {
+    let path = o.dir.join(&o.file);
+    let mut source = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let ending = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    if !source.ends_with('\n') {
+        source.push_str(ending);
+    }
+    let old = match o.repo.lang {
+        "rust" => "fn tocapu_old() -> u8 { \"x\" }",
+        "go" => "func tocapuOld() int { return \"x\" }",
+        "typescript" => "export const tocapuOld: number = \"x\";",
+        _ => "tocapu_old: int = \"x\"",
+    };
+    source.push_str(old);
+    source.push_str(ending);
+    std::fs::write(&path, source).map_err(|e| e.to_string())?;
+    let all = candidates(c, o, true, false)?;
+    let mut phase_times = [Vec::new(), Vec::new(), Vec::new()];
+    let mut counts = [[0usize; 4]; 3];
+    let mut done = 0;
+    for i in order(all.len(), 10) {
+        if done == 10 {
+            break;
+        }
+        let (file, sym) = &all[i];
+        let name = format!("/{}", sym.path);
+        let Ok(f) = call(c, "find", file, &name, "", None).and_then(|s| found(&s)) else {
+            r.skipped += 1;
+            continue;
+        };
+        let Some((good, op, inserted)) = add_statement(o.repo.lang, &f.text, false) else {
+            r.skipped += 1;
+            continue;
+        };
+        let bad_statement = match o.repo.lang {
+            "rust" => "let _tocapu_bad: u8 = \"x\";",
+            "go" => "var _ int = \"x\"",
+            "typescript" => "const tocapuBad: number = \"x\"; void tocapuBad;",
+            _ => "tocapu_bad: int = \"x\"",
+        };
+        let bad = good.replacen(
+            &inserted,
+            &inserted.replacen(statement(o.repo.lang, false), bad_statement, 1),
+            1,
+        );
+        done += 1;
+        for (phase, body) in [good.as_str(), bad.as_str(), f.text.as_str()]
+            .iter()
+            .enumerate()
+        {
+            let (result, time) = tasks::timed(|| {
+                call(
+                    c,
+                    "replace",
+                    file,
+                    &name,
+                    body,
+                    if phase == 0 { Some(f.name_line) } else { None },
+                )
+            });
+            phase_times[phase].push(time);
+            let answer = result.unwrap_or_else(|e| e);
+            let passed = if phase == 1 {
+                answer.contains("1 new error")
+                    && answer
+                        .lines()
+                        .any(|line| line.starts_with(&format!("  {}: ", f.start + op + 1)))
+            } else {
+                answer.contains("no new errors")
+            };
+            let category = if answer.contains("diagnostics not ready") {
+                2
+            } else if answer.contains("diagnostics skipped") {
+                3
+            } else if passed {
+                0
+            } else {
+                1
+            };
+            counts[phase][category] += 1;
+            if category == 0 {
+                r.passed += 1;
+            } else if category == 1 {
+                r.failures.push(format!(
+                    "{}\t{}\t{}",
+                    ["good", "bad", "back"][phase],
+                    name,
+                    answer
+                        .lines()
+                        .skip(1)
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                        .replace('\t', " | ")
+                ));
+            } else {
+                r.skipped += 1;
+            }
+        }
+    }
+    for phase in 0..3 {
+        println!(
+            "{} passed/failed/not ready/skipped: {:?}; median: {} s",
+            ["good", "bad", "back"][phase],
+            counts[phase],
+            tasks::median(&phase_times[phase])
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "not measured".into())
+        );
+    }
+    match call(c, "diagnostics", &o.file, "", "", None) {
+        Ok(answer) => println!("{}", answer.lines().take(5).collect::<Vec<_>>().join("\n")),
+        Err(e) => println!("diagnostics: {e}"),
+    }
     Ok(())
 }
 
