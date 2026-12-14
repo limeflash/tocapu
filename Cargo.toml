@@ -1,0 +1,14 @@
+[package]
+name = "tocapu"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+# Policy: no crates (docs/DESIGN.md section 5)
+
+[[bin]]
+name = "tocapu-bench"
+path = "bench/main.rs"

@@ -1,0 +1,257 @@
+mod correctness;
+#[allow(dead_code)]
+#[path = "../src/json.rs"]
+mod json;
+mod mcp;
+mod proc;
+mod serena;
+mod tasks;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct Repo {
+    name: &'static str,
+    url: &'static str,
+    commit: &'static str,
+    lang: &'static str,
+    root: &'static str,
+    ext: &'static str,
+    file: &'static str,
+    symbol: &'static str,
+}
+const REPOS: [Repo; 3] = [
+    Repo {
+        name: "quipu",
+        url: "local",
+        commit: "02f564ae6b9817b2250d6748ff0f9a81c52018bf",
+        lang: "rust",
+        root: "src",
+        ext: "rs",
+        file: "src/json.rs",
+        symbol: "text_of",
+    },
+    Repo {
+        name: "ripgrep",
+        url: "https://github.com/BurntSushi/ripgrep",
+        commit: "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+        lang: "rust",
+        root: "crates",
+        ext: "rs",
+        file: "crates/searcher/src/lines.rs",
+        symbol: "locate",
+    },
+    Repo {
+        name: "zod",
+        url: "https://github.com/colinhacks/zod",
+        commit: "3202cedf255f9cb1df1b790ae481b8aa04009813",
+        lang: "typescript",
+        root: "packages/zod/src",
+        ext: "ts",
+        file: "packages/zod/src/v4/core/util.ts",
+        symbol: "joinValues",
+    },
+];
+struct Options {
+    command: String,
+    repo: &'static Repo,
+    dir: PathBuf,
+    home: PathBuf,
+    logs: PathBuf,
+    file: String,
+    symbol: String,
+    runs: usize,
+    count: usize,
+    depth: usize,
+    max_files: Option<usize>,
+    every: usize,
+    cold: usize,
+    out: Option<PathBuf>,
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+fn restore(o: &Options) -> Result<(), String> {
+    git(&o.dir, &["checkout", "-q", "--", "."])?;
+    Ok(())
+}
+fn clean(o: &Options) -> Result<(), String> {
+    restore(o)?;
+    git(&o.dir, &["clean", "-fdxq"])?;
+    Ok(())
+}
+fn date() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (seconds / 86400) as i64 + 719468;
+    let era = days / 146097;
+    let doe = days - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        seconds / 3600 % 24,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+fn parse() -> Result<Options, String> {
+    let mut args = std::env::args().skip(1);
+    let command = args.next().ok_or("missing command")?;
+    if !["start", "sessions", "ops", "c1", "c5"].contains(&command.as_str()) {
+        return Err(format!("unknown command {command}"));
+    }
+    let mut opts = std::collections::BTreeMap::new();
+    while let Some(k) = args.next() {
+        if !k.starts_with("--") {
+            return Err(format!("unexpected argument {k}"));
+        }
+        let v = args
+            .next()
+            .ok_or_else(|| format!("missing value for {k}"))?;
+        if opts.insert(k.clone(), v).is_some() {
+            return Err(format!("duplicate option {k}"));
+        }
+    }
+    let allowed = [
+        "--repo",
+        "--file",
+        "--symbol",
+        "--runs",
+        "--count",
+        "--depth",
+        "--max-files",
+        "--every",
+        "--cold",
+        "--out",
+    ];
+    for k in opts.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(format!("unknown option {k}"));
+        }
+    }
+    let name = opts.get("--repo").ok_or("missing --repo")?;
+    let repo = REPOS
+        .iter()
+        .find(|r| r.name == name)
+        .ok_or_else(|| format!("unknown repo {name}"))?;
+    let number = |key: &str, default: usize| -> Result<usize, String> {
+        let n = opts
+            .get(key)
+            .map(|x| x.parse::<usize>().map_err(|_| format!("invalid {key}")))
+            .transpose()?
+            .unwrap_or(default);
+        if n == 0 && key != "--depth" && key != "--cold" {
+            Err(format!("{key} must be positive"))
+        } else {
+            Ok(n)
+        }
+    };
+    let base = std::env::current_dir()
+        .map_err(|e| e.to_string())?
+        .join("target/bench");
+    let dir = base
+        .join("repos")
+        .join(repo.name)
+        .canonicalize()
+        .map(plain)
+        .map_err(|e| format!("repository: {e}"))?;
+    let home = base
+        .join("serena-home")
+        .canonicalize()
+        .map(plain)
+        .map_err(|e| format!("SERENA_HOME: {e}"))?;
+    let logs = base.join("logs");
+    std::fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
+    let head = git(&dir, &["rev-parse", "HEAD"])?;
+    if head != repo.commit {
+        return Err(format!(
+            "{} HEAD is {head}, expected {}",
+            repo.name, repo.commit
+        ));
+    }
+    Ok(Options {
+        command: command.clone(),
+        repo,
+        dir,
+        home,
+        logs,
+        file: opts
+            .get("--file")
+            .cloned()
+            .unwrap_or_else(|| repo.file.into())
+            .replace('\\', "/"),
+        symbol: opts
+            .get("--symbol")
+            .cloned()
+            .unwrap_or_else(|| repo.symbol.into()),
+        runs: number("--runs", if command == "start" { 3 } else { 20 })?,
+        count: number("--count", if command == "sessions" { 7 } else { 50 })?,
+        depth: number("--depth", 2)?,
+        max_files: opts
+            .get("--max-files")
+            .map(|s| {
+                s.parse::<usize>()
+                    .map_err(|_| "invalid --max-files".to_string())
+            })
+            .transpose()?,
+        every: number("--every", 1)?,
+        cold: number("--cold", 3)?,
+        out: opts.get("--out").map(PathBuf::from),
+    })
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+fn run() -> Result<(), String> {
+    let o = parse()?;
+    println!(
+        "# {} — {}\n\nCommit: `{}` · Tool: Serena · Date: {} · OS: {} · Language: {} · Source: {}\n",
+        o.command,
+        o.repo.name,
+        o.repo.commit,
+        date(),
+        std::env::consts::OS,
+        o.repo.lang,
+        o.repo.url
+    );
+    match o.command.as_str() {
+        "start" => tasks::start(&o),
+        "sessions" => tasks::sessions(&o),
+        "ops" => tasks::ops(&o),
+        "c1" => correctness::c1(&o),
+        "c5" => correctness::c5(&o),
+        _ => unreachable!(),
+    }
+}
+
+/// `canonicalize` gives `\\\\?\\G:\\...` on Windows; node cannot resolve a script under such a path.
+fn plain(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) => PathBuf::from(rest),
+        None => path,
+    }
+}
