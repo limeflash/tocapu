@@ -1480,6 +1480,11 @@ fn current_diagnostics(
             _ => return None,
         }
     }
+    if language == Lang::TypeScript
+        && let Some(items) = tsserver_diagnostics(client, file, end)
+    {
+        return Some(items);
+    }
     if language == Lang::Go {
         // gopls names the version each push is for; pushes for older versions arrive late.
         let sent = client.version(file)?;
@@ -1519,6 +1524,60 @@ fn current_diagnostics(
         }
         std::thread::sleep(Duration::from_millis(50).min(end.saturating_duration_since(now)));
     }
+}
+/// typescript-language-server has no pull diagnostics and its pushes carry no version and no end
+/// mark, so the answer is asked from tsserver itself through the server's `typescript.tsserverRequest`.
+fn tsserver_diagnostics(client: &Client, file: &Path, end: Instant) -> Option<Vec<Value>> {
+    let path = file.to_string_lossy().replace('\\', "/");
+    let mut out = Vec::new();
+    for command in ["syntacticDiagnosticsSync", "semanticDiagnosticsSync"] {
+        let answer = client
+            .request(
+                "workspace/executeCommand",
+                crate::lsp::obj(vec![
+                    ("command", crate::lsp::s("typescript.tsserverRequest")),
+                    (
+                        "arguments",
+                        Value::Arr(vec![
+                            crate::lsp::s(command),
+                            crate::lsp::obj(vec![("file", crate::lsp::s(&path))]),
+                        ]),
+                    ),
+                ]),
+                end.saturating_duration_since(Instant::now()),
+            )
+            .ok()?;
+        out.extend(tsserver_items(&answer)?);
+    }
+    Some(out)
+}
+/// tsserver diagnostics (`text`, `category`, 1-based `start.line`) in the LSP shape the rest reads.
+fn tsserver_items(answer: &Value) -> Option<Vec<Value>> {
+    let body = answer.get("body").unwrap_or(answer).as_array()?;
+    Some(
+        body.iter()
+            .map(|d| {
+                let severity = match d.str_at("category") {
+                    Some("error") => 1.0,
+                    Some("warning") => 2.0,
+                    _ => 4.0,
+                };
+                let line = number(d.get("start").and_then(|s| s.get("line"))).saturating_sub(1);
+                crate::lsp::obj(vec![
+                    ("severity", Value::Num(severity)),
+                    ("code", d.get("code").cloned().unwrap_or(Value::Null)),
+                    ("message", crate::lsp::s(d.str_at("text").unwrap_or(""))),
+                    (
+                        "range",
+                        crate::lsp::obj(vec![(
+                            "start",
+                            crate::lsp::obj(vec![("line", Value::Num(line as f64))]),
+                        )]),
+                    ),
+                ])
+            })
+            .collect(),
+    )
 }
 fn diagnostic_key(item: &Value) -> (String, String) {
     let code = match item.get("code") {
@@ -2638,6 +2697,20 @@ mod tests {
 
     fn parse(s: &str) -> Value {
         crate::json::parse(s).unwrap()
+    }
+
+    #[test]
+    fn tsserver_answer_shape() {
+        let answer = parse(
+            r#"{"body":[{"start":{"line":7,"offset":3},"text":"bad","code":2322,"category":"error"},{"start":{"line":1,"offset":1},"text":"hint","code":6133,"category":"suggestion"}]}"#,
+        );
+        let items = tsserver_items(&answer).unwrap();
+        assert_eq!(new_errors(&[], &items, None).len(), 1);
+        assert!(
+            format_edit_diagnostics(Lang::TypeScript, Some(&[]), Some(&items), None)
+                .contains("  7: bad")
+        );
+        assert!(tsserver_items(&parse(r#"{"body":null}"#)).is_none());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # c1 — zod
 
-Commit: `3202cedf255f9cb1df1b790ae481b8aa04009813` · Tool: tocapu · Date: 2026-12-14T21:23:57Z · OS: windows · Language: typescript · Source: https://github.com/colinhacks/zod
+Commit: `3202cedf255f9cb1df1b790ae481b8aa04009813` · Tool: tocapu · Date: 2026-12-14T21:38:36Z · OS: windows · Language: typescript · Source: https://github.com/colinhacks/zod
 
 Files: 333; symbols seen: 29158; passed: 472; failed: 0; refused: 986
 
@@ -62,5 +62,5 @@ By kind (passed, failed, refused): {"Class": (1, 0, 0), "Constant": (328, 0, 77)
 - packages/zod/src/v3/tests/error.test.ts | /test("formatting with nullable and optional fields") callback/schema/nullableObject | field | missing body
 - packages/zod/src/v3/tests/error.test.ts | /test("invalid and required and errorMap") callback/expect() callback/invalid_type_error | field | missing body
 
-Wall: 65.725 s; median replace: 0.030 s; git diff: clean
+Wall: 60.137 s; median replace: 0.048 s; git diff: clean
 Left behind: []

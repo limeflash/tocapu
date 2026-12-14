@@ -10,8 +10,10 @@ After a write the answer of `replace_symbol` and `insert` ends with one of: `no 
 `diagnostics not ready (<server>); call diagnostics`; the count of warnings in the file is appended when
 it is not zero. "Before" is read just before the write and "after" just after it, by one function:
 pull (`textDocument/diagnostic`) for rust-analyzer (4 s) and basedpyright (3 s); for gopls the push that
-names the version just sent (2 s); for typescript-language-server the pushes, taken when 1 s passed
-without a new one (3 s). Errors are compared as multisets of (code, message); of several errors with the
+names the version just sent (2 s); for typescript-language-server two requests to tsserver itself
+(`syntacticDiagnosticsSync`, `semanticDiagnosticsSync`) through the server's command
+`typescript.tsserverRequest`, with the pushes (taken when 1 s passed without a new one, 3 s) as the
+fallback when the command fails. Errors are compared as multisets of (code, message); of several errors with the
 same text, those inside the edited lines are reported as the new ones.
 
 ## Harness task `c4b`
@@ -25,10 +27,9 @@ Passes: good and back answer `no new errors`; bad answers `1 new error` with the
 | quipu (Rust) | 10/10 | 10/10 | 10/10 | 0.03 s |
 | ripgrep (Rust) | 10/10 | 10/10 | 10/10 | 0.06 s |
 | cobra (Go) | 10/10 | 10/10 | 10/10 | 0.015 s |
-| zod (TypeScript) | 9/10, 1 "not ready" | 10/10 | 10/10 | 1.59 s |
+| zod (TypeScript) | 10/10 | 10/10 | 10/10 | 0.19 s (1.59 s with pushes, and 1 "not ready") |
 | flask (Python) | 10/10 | 10/10 | 10/10 | 0.10 s |
 
-The one "not ready" on zod is the first edit after the outside change (the 3 s limit ran out).
 
 ## C1 to C3 with it on (passed / failed / refused)
 
@@ -37,12 +38,13 @@ The one "not ready" on zod is the first edit after the outside change (the 3 s l
 | quipu | 2,549/0/50 | 50/0/0, build same | 100/0/0, build same | 0.036 / 0.127 / 0.234 s |
 | ripgrep | 4,395/0/207 | 50/0/0, build same | 100/0/0, build same | 0.042 / 0.172 / 0.110 s |
 | cobra | 789/0/0 | 50/0/0, build same | 100/0/0, build same | 0.048 / 0.111 / 0.090 s |
-| zod | 472/0/986 (every 20th symbol) | 50/0/0, same 228 errors | 100/0/0, same 228 errors | 0.030 / 3.70 / 2.98 s |
+| zod | 472/0/986 (every 20th symbol) | 50/0/0, same 228 errors | 100/0/0, same 228 errors | 0.048 / 0.059 / 0.062 s |
 | flask | 411/0/254 | 50/0/0 | 100/0/0 | 0.018 / 0.107 / 0.090 s |
 
 Cost: before 4b the median C2 edit was 0.03 / 0.04 / 0.09 / 0.017 / 0.02 s (quipu, ripgrep, cobra, zod,
-flask). On TypeScript an edit now takes 1.6 s in a file the server already has and 3 to 3.7 s when the
-edit is the first in that file (two waits). C1 writes the same text, sends nothing and waits for nothing.
+flask). With the first version, which read the pushes, a TypeScript edit took 1.6 s in `c4b` and 3 to 3.7 s
+in C2 and C3 (median): the server asks tsserver only 300 to 800 ms after a change, publishes nothing
+when a file stays clean, and marks no end. Asking tsserver directly: 0.19 s in `c4b`, 0.06 s in C2 and C3.
 
 ## Found and fixed
 
@@ -57,6 +59,7 @@ edit is the first in that file (two waits). C1 writes the same text, sends nothi
 - Errors that only `cargo check` finds (borrow checker, lints) are not waited for; the label says so.
 - An edit that introduces an error in ANOTHER file: only the edited file is compared.
 - `insert` in `c4b` (only `replace_symbol` is exercised there); `rename` is step 5.
+- The fallback to pushes on TypeScript (the command did not fail in any run).
 - macOS. Serena was not run through `c4b`.
 
 Codex (gpt-6.1-terra, medium) wrote the feature and the task in one round of about 6 minutes; the two
