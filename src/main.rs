@@ -1,4 +1,6 @@
 mod daemon;
+#[allow(dead_code)] // §3.4 helpers are tested now and wired by a later step.
+mod edit;
 #[allow(dead_code)]
 mod json;
 mod lang;

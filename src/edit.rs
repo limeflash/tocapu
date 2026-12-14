@@ -1,0 +1,1223 @@
+//! Symbol text (§3.2) and the pure edits around it (§3.4).
+//!
+//! Line breaks are the LSP set: `\n`, `\r\n`, and a lone `\r`. A position at
+//! `(line count, 0)` is the end of the file. A range end at character 0 on a
+//! later line is exclusive, so the preceding line is the last line included.
+
+use crate::lang::Lang;
+use std::fs::File;
+use std::hash::{Hash, Hasher};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Position {
+    pub line: u64,
+    pub character: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Range {
+    pub start: Position,
+    pub end: Position,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rebase {
+    Applied,
+    Unchanged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Before,
+    After,
+}
+
+/// The file changed after `expected` was taken. The caller may redo the call once.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WriteError {
+    Changed,
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fingerprint {
+    pub size: u64,
+    pub modified: SystemTime,
+    pub hash: u64,
+}
+
+struct Line {
+    start: usize,
+    content_end: usize,
+    end: usize,
+}
+
+fn split_lines(text: &str) -> Vec<Line> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes.get(i) {
+            Some(b'\n') => {
+                lines.push(Line {
+                    start,
+                    content_end: i,
+                    end: i + 1,
+                });
+                i += 1;
+                start = i;
+            }
+            Some(b'\r') => {
+                let end = if bytes.get(i + 1) == Some(&b'\n') {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                lines.push(Line {
+                    start,
+                    content_end: i,
+                    end,
+                });
+                i = end;
+                start = i;
+            }
+            Some(_) => i += 1,
+            None => break,
+        }
+    }
+    if start < bytes.len() {
+        lines.push(Line {
+            start,
+            content_end: bytes.len(),
+            end: bytes.len(),
+        });
+    }
+    lines
+}
+
+fn content<'a>(text: &'a str, line: &Line) -> &'a str {
+    text.get(line.start..line.content_end).unwrap_or("")
+}
+
+pub fn line_contents(text: &str) -> Vec<String> {
+    let lines = split_lines(text);
+    lines
+        .iter()
+        .map(|line| content(text, line).to_string())
+        .collect()
+}
+
+fn horiz_ws(c: char) -> bool {
+    c == ' ' || c == '\t'
+}
+
+fn trim_start_ws(line: &str) -> &str {
+    line.trim_start_matches(horiz_ws)
+}
+
+fn leading_ws(line: &str) -> &str {
+    let rest = trim_start_ws(line);
+    let cut = line.len().saturating_sub(rest.len());
+    line.get(..cut).unwrap_or("")
+}
+
+fn unit_width(c: char, encoding: &str) -> u64 {
+    if encoding == "utf-8" {
+        c.len_utf8() as u64
+    } else {
+        c.len_utf16() as u64
+    }
+}
+
+fn char_offset(content: &str, character: u64, encoding: &str) -> Option<usize> {
+    let mut units = 0u64;
+    for (index, ch) in content.char_indices() {
+        if units == character {
+            return Some(index);
+        }
+        if units > character {
+            return None;
+        }
+        units += unit_width(ch, encoding);
+    }
+    if units == character {
+        Some(content.len())
+    } else {
+        None
+    }
+}
+
+fn position_byte(text: &str, lines: &[Line], pos: Position, encoding: &str) -> Option<usize> {
+    if pos.line as usize == lines.len() && pos.character == 0 {
+        return Some(text.len());
+    }
+    let line = lines.get(pos.line as usize)?;
+    let offset = char_offset(content(text, line), pos.character, encoding)?;
+    Some(line.start + offset)
+}
+
+fn pos_cmp(a: Position, b: Position) -> std::cmp::Ordering {
+    (a.line, a.character).cmp(&(b.line, b.character))
+}
+
+fn name_token(name: &str) -> &str {
+    match name.rfind(['/', '.']) {
+        Some(index) => name.get(index + 1..).unwrap_or(""),
+        None => name,
+    }
+}
+
+fn disagree(name: &str) -> String {
+    format!("the language server and the file disagree about {name}; nothing was changed")
+}
+
+fn shares(name: &str) -> String {
+    format!("{name} shares its line with other code; edit it as text")
+}
+
+fn keyword_prefix(prefix: &str, words: &[&str], many: bool) -> bool {
+    let rest = trim_start_ws(prefix);
+    if rest.is_empty() {
+        return true;
+    }
+    if !rest.ends_with(horiz_ws) {
+        return false;
+    }
+    let parts: Vec<&str> = rest
+        .split(horiz_ws)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return true;
+    }
+    if !many && parts.len() != 1 {
+        return false;
+    }
+    parts.iter().all(|part| words.contains(part))
+}
+
+fn prefix_ok(prefix: &str, language: Lang) -> bool {
+    match language {
+        Lang::Go => keyword_prefix(prefix, &["type", "var", "const"], false),
+        Lang::TypeScript => keyword_prefix(
+            prefix,
+            &["export", "default", "declare", "const", "let", "var"],
+            true,
+        ),
+        Lang::Rust | Lang::Python => prefix.chars().all(horiz_ws),
+    }
+}
+
+fn suffix_ok(suffix: &str, language: Lang) -> bool {
+    let rest = match language {
+        Lang::Rust | Lang::Python => suffix.strip_prefix(',').unwrap_or(suffix),
+        Lang::TypeScript => suffix.strip_prefix(';').unwrap_or(suffix),
+        Lang::Go => suffix,
+    };
+    let rest = trim_start_ws(rest);
+    if rest.is_empty() {
+        return true;
+    }
+    match language {
+        Lang::Python => rest.starts_with('#'),
+        Lang::Rust | Lang::Go | Lang::TypeScript => rest.starts_with("//"),
+    }
+}
+
+fn is_blank(line: &str) -> bool {
+    line.chars().all(horiz_ws)
+}
+
+fn marker_line(line: &str, language: Lang) -> bool {
+    let text = trim_start_ws(line);
+    match language {
+        Lang::Rust => text.starts_with("//") || text.starts_with("#["),
+        Lang::Go => text.starts_with("//"),
+        Lang::TypeScript => text.starts_with("//") || text.starts_with('@'),
+        Lang::Python => text.starts_with('#') || text.starts_with('@'),
+    }
+}
+
+fn block_open(line: &str, language: Lang) -> bool {
+    let text = trim_start_ws(line);
+    match language {
+        Lang::Rust | Lang::Go => text.starts_with("/*"),
+        Lang::TypeScript => text.starts_with("/**"),
+        Lang::Python => false,
+    }
+}
+
+fn attach_above(lines: &[&str], first: usize, language: Lang) -> usize {
+    let Some(anchor) = lines.get(first) else {
+        return first;
+    };
+    let indent = leading_ws(anchor);
+    let mut top = first;
+    let mut index = first;
+    while index > 0 {
+        let above = index - 1;
+        let Some(line) = lines.get(above) else {
+            break;
+        };
+        if is_blank(line) {
+            break;
+        }
+        if line.trim_end().ends_with("*/") {
+            let mut open = above;
+            let mut found = false;
+            loop {
+                if lines.get(open).is_some_and(|row| block_open(row, language)) {
+                    found = true;
+                    break;
+                }
+                if open == 0 {
+                    break;
+                }
+                let Some(prev) = lines.get(open - 1) else {
+                    break;
+                };
+                if is_blank(prev) {
+                    break;
+                }
+                open -= 1;
+            }
+            if !found || leading_ws(lines.get(open).copied().unwrap_or("")) != indent {
+                break;
+            }
+            top = open;
+            index = open;
+            continue;
+        }
+        if marker_line(line, language) && leading_ws(line) == indent {
+            top = above;
+            index = above;
+            continue;
+        }
+        break;
+    }
+    top
+}
+
+/// First and last line (0-based, inclusive) of the symbol text, or a refusal.
+pub fn symbol_text(
+    text: &str,
+    language: Lang,
+    encoding: &str,
+    range: Range,
+    selection: Range,
+    name: &str,
+) -> Result<(usize, usize), String> {
+    let raw = split_lines(text);
+    let count = raw.len();
+    let inside = |pos: Position| position_byte(text, &raw, pos, encoding).is_some();
+    if !inside(range.start)
+        || !inside(range.end)
+        || !inside(selection.start)
+        || !inside(selection.end)
+    {
+        return Err(disagree(name));
+    }
+    if pos_cmp(range.start, range.end) == std::cmp::Ordering::Greater
+        || pos_cmp(selection.start, range.start) == std::cmp::Ordering::Less
+        || pos_cmp(selection.end, range.end) == std::cmp::Ordering::Greater
+        || pos_cmp(selection.start, selection.end) == std::cmp::Ordering::Greater
+    {
+        return Err(disagree(name));
+    }
+    let start_byte =
+        position_byte(text, &raw, selection.start, encoding).ok_or_else(|| disagree(name))?;
+    let end_byte =
+        position_byte(text, &raw, selection.end, encoding).ok_or_else(|| disagree(name))?;
+    let slice = text
+        .get(start_byte..end_byte)
+        .ok_or_else(|| disagree(name))?;
+    let token = name_token(name);
+    if token.is_empty() || !slice.contains(token) {
+        return Err(disagree(name));
+    }
+    if range.start.line as usize >= count {
+        return Err(disagree(name));
+    }
+    let start_line = range.start.line as usize;
+    let (last_line, end_character, whole_last) =
+        if range.end.line as usize == count && range.end.character == 0 {
+            if count == 0 {
+                return Err(disagree(name));
+            }
+            (count - 1, 0, true)
+        } else if range.end.character == 0 && range.end.line as usize > start_line {
+            (range.end.line as usize - 1, 0, true)
+        } else {
+            (range.end.line as usize, range.end.character, false)
+        };
+    if last_line < start_line || last_line >= count {
+        return Err(disagree(name));
+    }
+    let first_row = raw.get(start_line).ok_or_else(|| disagree(name))?;
+    let last_row = raw.get(last_line).ok_or_else(|| disagree(name))?;
+    let first_text = content(text, first_row);
+    let last_text = content(text, last_row);
+    let start_off =
+        char_offset(first_text, range.start.character, encoding).ok_or_else(|| disagree(name))?;
+    let prefix = first_text.get(..start_off).ok_or_else(|| disagree(name))?;
+    if !prefix_ok(prefix, language) {
+        return Err(shares(name));
+    }
+    let suffix = if whole_last {
+        ""
+    } else {
+        let end_off =
+            char_offset(last_text, end_character, encoding).ok_or_else(|| disagree(name))?;
+        last_text.get(end_off..).ok_or_else(|| disagree(name))?
+    };
+    if !suffix_ok(suffix, language) {
+        return Err(shares(name));
+    }
+    let owned: Vec<String> = raw
+        .iter()
+        .map(|line| content(text, line).to_string())
+        .collect();
+    let borrowed: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let top = attach_above(&borrowed, start_line, language);
+    Ok((top, last_line))
+}
+
+pub fn dominant_ending(text: &str) -> &'static str {
+    let mut crlf = 0usize;
+    let mut lf = 0usize;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'\r') && bytes.get(i + 1) == Some(&b'\n') {
+            crlf += 1;
+            i += 2;
+        } else if bytes.get(i) == Some(&b'\n') {
+            lf += 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if crlf > lf { "\r\n" } else { "\n" }
+}
+
+pub fn prepare_text(text: &str, ending: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push_str(ending);
+        } else if ch == '\n' {
+            out.push_str(ending);
+        } else {
+            out.push(ch);
+        }
+    }
+    if let Some(stripped) = out.strip_suffix(ending) {
+        stripped.to_string()
+    } else {
+        out
+    }
+}
+
+pub fn rebase_indent(text: &str, target: &str) -> (String, Rebase) {
+    let lines = split_lines(text);
+    let Some(first) = lines.first() else {
+        return (text.to_string(), Rebase::Unchanged);
+    };
+    let prefix = leading_ws(content(text, first));
+    let uniform = lines.iter().all(|line| {
+        let row = content(text, line);
+        is_blank(row) || row.starts_with(prefix)
+    });
+    if !uniform {
+        return (text.to_string(), Rebase::Unchanged);
+    }
+    let mut out = String::with_capacity(
+        text.len()
+            .saturating_add(target.len().saturating_mul(lines.len())),
+    );
+    for line in &lines {
+        let row = content(text, line);
+        let brk = text.get(line.content_end..line.end).unwrap_or("");
+        if is_blank(row) {
+            out.push_str(row);
+        } else {
+            out.push_str(target);
+            out.push_str(row.get(prefix.len()..).unwrap_or(""));
+        }
+        out.push_str(brk);
+    }
+    (out, Rebase::Applied)
+}
+
+pub fn replace_lines(file: &str, first: usize, last: usize, prepared: &str) -> String {
+    let lines = split_lines(file);
+    let Some(head) = lines.get(first) else {
+        return file.to_string();
+    };
+    let Some(tail) = lines.get(last) else {
+        return file.to_string();
+    };
+    if first > last {
+        return file.to_string();
+    }
+    let prefix = file.get(..head.start).unwrap_or("");
+    let brk = file.get(tail.content_end..tail.end).unwrap_or("");
+    let suffix = file.get(tail.end..).unwrap_or("");
+    let mut out = String::with_capacity(file.len().saturating_add(prepared.len()));
+    out.push_str(prefix);
+    out.push_str(prepared);
+    out.push_str(brk);
+    out.push_str(suffix);
+    out
+}
+
+pub fn insert_lines(file: &str, first: usize, last: usize, place: Place, prepared: &str) -> String {
+    let lines = split_lines(file);
+    if lines.is_empty() || first > last || lines.get(first).is_none() || lines.get(last).is_none() {
+        return file.to_string();
+    }
+    let ending = dominant_ending(file);
+    let multi = last > first;
+    match place {
+        Place::Before => insert_before(file, &lines, first, multi, ending, prepared),
+        Place::After => insert_after(file, &lines, last, multi, ending, prepared),
+    }
+}
+
+fn insert_before(
+    file: &str,
+    lines: &[Line],
+    first: usize,
+    multi: bool,
+    ending: &str,
+    prepared: &str,
+) -> String {
+    let mut index = first;
+    let mut extra_blank = multi;
+    if multi
+        && first > 0
+        && lines
+            .get(first - 1)
+            .is_some_and(|line| is_blank(content(file, line)))
+    {
+        index = first - 1;
+        extra_blank = false;
+    }
+    let Some(line) = lines.get(index) else {
+        return file.to_string();
+    };
+    let prefix = file.get(..line.start).unwrap_or("");
+    let suffix = file.get(line.start..).unwrap_or("");
+    let mut out =
+        String::with_capacity(file.len().saturating_add(prepared.len()).saturating_add(8));
+    out.push_str(prefix);
+    out.push_str(prepared);
+    out.push_str(ending);
+    if extra_blank {
+        out.push_str(ending);
+    }
+    out.push_str(suffix);
+    out
+}
+
+fn insert_after(
+    file: &str,
+    lines: &[Line],
+    last: usize,
+    multi: bool,
+    ending: &str,
+    prepared: &str,
+) -> String {
+    let mut index = last;
+    let mut extra_blank = multi;
+    if multi
+        && lines
+            .get(last + 1)
+            .is_some_and(|line| is_blank(content(file, line)))
+    {
+        index = last + 1;
+        extra_blank = false;
+    }
+    let Some(line) = lines.get(index) else {
+        return file.to_string();
+    };
+    let head = file.get(..line.content_end).unwrap_or("");
+    let existing = file.get(line.content_end..line.end).unwrap_or("");
+    let tail = file.get(line.end..).unwrap_or("");
+    let mut out =
+        String::with_capacity(file.len().saturating_add(prepared.len()).saturating_add(8));
+    out.push_str(head);
+    if existing.is_empty() {
+        out.push_str(ending);
+    } else {
+        out.push_str(existing);
+    }
+    if extra_blank {
+        out.push_str(ending);
+    }
+    out.push_str(prepared);
+    if tail.is_empty() {
+        if !existing.is_empty() {
+            out.push_str(ending);
+        }
+    } else {
+        out.push_str(ending);
+        out.push_str(tail);
+    }
+    out
+}
+
+pub fn read_source(path: &Path) -> Result<(bool, String), String> {
+    let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
+    let (bom, rest) = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        (true, bytes.get(3..).unwrap_or(&[]))
+    } else {
+        (false, bytes.as_slice())
+    };
+    match String::from_utf8(rest.to_vec()) {
+        Ok(text) => Ok((bom, text)),
+        Err(_) => Err(format!(
+            "{} is not valid UTF-8; nothing was changed",
+            path.display()
+        )),
+    }
+}
+
+pub fn fingerprint(path: &Path) -> Result<Fingerprint, String> {
+    let path = canonical_path(path)?;
+    fingerprint_of(&path)
+}
+
+fn fingerprint_of(path: &Path) -> Result<Fingerprint, String> {
+    let meta = std::fs::metadata(path).map_err(|err| err.to_string())?;
+    let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
+    let modified = meta.modified().map_err(|err| err.to_string())?;
+    Ok(Fingerprint {
+        size: meta.len(),
+        modified,
+        hash: hash_bytes(&bytes),
+    })
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn canonical_path(path: &Path) -> Result<PathBuf, String> {
+    let resolved = path.canonicalize().map_err(|err| err.to_string())?;
+    #[cfg(windows)]
+    {
+        let text = resolved.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return Ok(PathBuf::from(format!(r"\\{rest}")));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return Ok(PathBuf::from(rest.to_string()));
+        }
+    }
+    Ok(resolved)
+}
+
+fn remove_stale(dir: &Path, file_name: &str) {
+    let prefix = format!(".{file_name}.tocapu-");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(&prefix) && name.ends_with(".tmp") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn rename_over(tmp: &Path, dest: &Path) -> bool {
+    let started = Instant::now();
+    let mut pause = 50u64;
+    loop {
+        if std::fs::rename(tmp, dest).is_ok() {
+            return true;
+        }
+        if started.elapsed() >= Duration::from_secs(2) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(pause));
+        if started.elapsed() >= Duration::from_secs(2) {
+            return false;
+        }
+        pause = pause.saturating_mul(2).min(800);
+    }
+}
+
+pub fn write_atomic(
+    path: &Path,
+    had_bom: bool,
+    text: &str,
+    expected: &Fingerprint,
+) -> Result<(), WriteError> {
+    let target = canonical_path(path).map_err(WriteError::Failed)?;
+    let meta = std::fs::metadata(&target).map_err(|err| WriteError::Failed(err.to_string()))?;
+    if meta.permissions().readonly() {
+        return Err(WriteError::Failed(format!(
+            "{} is read-only; nothing was changed",
+            path.display()
+        )));
+    }
+    let Some(file_name) = target.file_name().and_then(|name| name.to_str()) else {
+        return Err(WriteError::Failed(format!(
+            "{} is not valid UTF-8; nothing was changed",
+            path.display()
+        )));
+    };
+    let Some(dir) = target.parent() else {
+        return Err(WriteError::Failed(format!(
+            "{} is locked by another program; nothing was changed",
+            path.display()
+        )));
+    };
+    remove_stale(dir, file_name);
+    let tmp = dir.join(format!(
+        ".{file_name}.tocapu-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let write_result = (|| -> Result<(), String> {
+        let mut file = File::create(&tmp).map_err(|err| err.to_string())?;
+        if had_bom {
+            file.write_all(&[0xEF, 0xBB, 0xBF])
+                .map_err(|err| err.to_string())?;
+        }
+        file.write_all(text.as_bytes())
+            .map_err(|err| err.to_string())?;
+        file.sync_all().map_err(|err| err.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    })();
+    if let Err(message) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(WriteError::Failed(message));
+    }
+    let current = match fingerprint_of(&target) {
+        Ok(value) => value,
+        Err(message) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(WriteError::Failed(message));
+        }
+    };
+    if current != *expected {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(WriteError::Changed);
+    }
+    if !rename_over(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(WriteError::Failed(format!(
+            "{} is locked by another program; nothing was changed",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn pos(line: u64, character: u64) -> Position {
+        Position { line, character }
+    }
+
+    fn range(start: Position, end: Position) -> Range {
+        Range { start, end }
+    }
+
+    fn col(line: &str, byte: usize, encoding: &str) -> u64 {
+        let mut units = 0u64;
+        for (index, ch) in line.char_indices() {
+            if index >= byte {
+                break;
+            }
+            units += unit_width(ch, encoding);
+        }
+        units
+    }
+
+    fn at(text: &str, line: usize, needle: &str, encoding: &str) -> (u64, u64) {
+        let rows = line_contents(text);
+        let row = rows.get(line).expect("line");
+        let byte = row.find(needle).expect("needle");
+        let start = col(row, byte, encoding);
+        let end = col(row, byte + needle.len(), encoding);
+        (start, end)
+    }
+
+    fn ok_lines(
+        text: &str,
+        language: Lang,
+        encoding: &str,
+        symbol: Range,
+        selection: Range,
+        name: &str,
+    ) -> (usize, usize) {
+        symbol_text(text, language, encoding, symbol, selection, name).expect("symbol")
+    }
+
+    #[test]
+    fn rust_doc_attribute_and_field_comma() {
+        let text = "/// doc\n#[derive(Debug)]\nfn foo() {}\n";
+        let (start, end) = at(text, 2, "foo", "utf-8");
+        let lines = ok_lines(
+            text,
+            Lang::Rust,
+            "utf-8",
+            range(
+                pos(2, 0),
+                pos(2, col(line_contents(text).get(2).unwrap(), 11, "utf-8")),
+            ),
+            range(pos(2, start), pos(2, end)),
+            "foo",
+        );
+        assert_eq!(lines, (0, 2));
+
+        let field = "struct S {\n    a: i32,\n}\n";
+        let (start, _) = at(field, 1, "a", "utf-8");
+        let row = line_contents(field).into_iter().nth(1).unwrap();
+        let end = col(&row, row.find(',').unwrap(), "utf-8");
+        assert_eq!(
+            ok_lines(
+                field,
+                Lang::Rust,
+                "utf-8",
+                range(pos(1, start), pos(1, end)),
+                range(pos(1, start), pos(1, start + 1)),
+                "a",
+            ),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn rust_enum_variant_shares_its_line() {
+        let text = "enum E { A, B }\n";
+        let (start, end) = at(text, 0, "A", "utf-8");
+        let err = symbol_text(
+            text,
+            Lang::Rust,
+            "utf-8",
+            range(pos(0, start), pos(0, end)),
+            range(pos(0, start), pos(0, end)),
+            "A",
+        )
+        .unwrap_err();
+        assert_eq!(err, "A shares its line with other code; edit it as text");
+    }
+
+    #[test]
+    fn go_type_var_and_doc_comment() {
+        let typed = "type X struct {\n    A int\n}\n";
+        let (start, end) = at(typed, 0, "X", "utf-8");
+        assert_eq!(
+            ok_lines(
+                typed,
+                Lang::Go,
+                "utf-8",
+                range(pos(0, start), pos(2, 1)),
+                range(pos(0, start), pos(0, end)),
+                "X",
+            ),
+            (0, 2)
+        );
+        let var_line = "var x = 1\n";
+        let (start, end) = at(var_line, 0, "x", "utf-8");
+        let last = col(
+            line_contents(var_line).first().unwrap(),
+            var_line.trim_end().len(),
+            "utf-8",
+        );
+        assert_eq!(
+            ok_lines(
+                var_line,
+                Lang::Go,
+                "utf-8",
+                range(pos(0, start), pos(0, last)),
+                range(pos(0, start), pos(0, end)),
+                "x",
+            ),
+            (0, 0)
+        );
+        let func = "// Doc.\nfunc F() {}\n";
+        let (start, end) = at(func, 1, "F", "utf-8");
+        assert_eq!(
+            ok_lines(
+                func,
+                Lang::Go,
+                "utf-8",
+                range(
+                    pos(1, 0),
+                    pos(1, col(line_contents(func).get(1).unwrap(), 11, "utf-8"))
+                ),
+                range(pos(1, start), pos(1, end)),
+                "F",
+            ),
+            (0, 1)
+        );
+        let method = "func (s *Server) Start() {}\n";
+        let (start, end) = at(method, 0, "Start", "utf-8");
+        let full = col(
+            line_contents(method).first().unwrap(),
+            method.trim_end().len(),
+            "utf-8",
+        );
+        for name in ["Server/Start", "(*Server).Start"] {
+            assert_eq!(
+                ok_lines(
+                    method,
+                    Lang::Go,
+                    "utf-8",
+                    range(pos(0, 0), pos(0, full)),
+                    range(pos(0, start), pos(0, end)),
+                    name,
+                ),
+                (0, 0)
+            );
+        }
+    }
+
+    #[test]
+    fn typescript_export_const_jsdoc_decorator_and_shared_const() {
+        let arrow = "export const a = () => { return 1 };\n";
+        let (name_at, name_end) = at(arrow, 0, "a", "utf-8");
+        let row = line_contents(arrow).into_iter().next().unwrap();
+        let body_end = col(&row, row.rfind(';').unwrap(), "utf-8");
+        assert_eq!(
+            ok_lines(
+                arrow,
+                Lang::TypeScript,
+                "utf-8",
+                range(pos(0, name_at), pos(0, body_end)),
+                range(pos(0, name_at), pos(0, name_end)),
+                "a",
+            ),
+            (0, 0)
+        );
+
+        let method = "class C {\n  /**\n   * doc\n   */\n  @dec\n  m() {}\n}\n";
+        let (start, end) = at(method, 5, "m", "utf-8");
+        let sig = line_contents(method).into_iter().nth(5).unwrap();
+        let sig_end = col(&sig, sig.len(), "utf-8");
+        assert_eq!(
+            ok_lines(
+                method,
+                Lang::TypeScript,
+                "utf-8",
+                range(pos(5, 0), pos(5, sig_end)),
+                range(pos(5, start), pos(5, end)),
+                "m",
+            ),
+            (1, 5)
+        );
+
+        let shared = "const a = 1, b = 2;\n";
+        let (start, end) = at(shared, 0, "a = 1", "utf-8");
+        let err = symbol_text(
+            shared,
+            Lang::TypeScript,
+            "utf-8",
+            range(pos(0, start), pos(0, end)),
+            range(pos(0, start), pos(0, start + 1)),
+            "a",
+        )
+        .unwrap_err();
+        assert_eq!(err, "a shares its line with other code; edit it as text");
+    }
+
+    #[test]
+    fn python_decorators_and_hash_comment() {
+        let text = "# note\n@a\n@b\ndef f():\n    pass\n";
+        let (start, end) = at(text, 3, "f", "utf-8");
+        assert_eq!(
+            ok_lines(
+                text,
+                Lang::Python,
+                "utf-8",
+                range(pos(3, 0), pos(4, col("    pass", 8, "utf-8"))),
+                range(pos(3, start), pos(3, end)),
+                "f",
+            ),
+            (0, 4)
+        );
+    }
+
+    #[test]
+    fn end_of_file_crlf_and_accented_name() {
+        let text = "fn foo() {}\n";
+        let (start, end) = at(text, 0, "foo", "utf-8");
+        assert_eq!(
+            ok_lines(
+                text,
+                Lang::Rust,
+                "utf-8",
+                range(pos(0, 0), pos(1, 0)),
+                range(pos(0, start), pos(0, end)),
+                "foo",
+            ),
+            (0, 0)
+        );
+        let crlf = "/// doc\r\nfn foo() {}\r\n";
+        let (start, end) = at(crlf, 1, "foo", "utf-8");
+        assert_eq!(
+            ok_lines(
+                crlf,
+                Lang::Rust,
+                "utf-8",
+                range(pos(1, 0), pos(1, 11)),
+                range(pos(1, start), pos(1, end)),
+                "foo",
+            ),
+            (0, 1)
+        );
+        let marked = "éfoo\n";
+        for encoding in ["utf-8", "utf-16"] {
+            let (start, end) = at(marked, 0, "foo", encoding);
+            let line_end = col(
+                line_contents(marked).first().unwrap(),
+                "éfoo".len(),
+                encoding,
+            );
+            assert_eq!(
+                ok_lines(
+                    marked,
+                    Lang::Rust,
+                    encoding,
+                    range(pos(0, 0), pos(0, line_end)),
+                    range(pos(0, start), pos(0, end)),
+                    "foo",
+                ),
+                (0, 0),
+                "{encoding}"
+            );
+        }
+    }
+
+    #[test]
+    fn selection_outside_range_disagrees() {
+        let text = "fn foo() {}\n";
+        let err = symbol_text(
+            text,
+            Lang::Rust,
+            "utf-8",
+            range(pos(0, 3), pos(0, 6)),
+            range(pos(0, 0), pos(0, 2)),
+            "foo",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "the language server and the file disagree about foo; nothing was changed"
+        );
+    }
+
+    fn round_trip(file: &str, first: usize, last: usize, own: &str) {
+        let ending = dominant_ending(file);
+        let prepared = prepare_text(own, ending);
+        assert_eq!(
+            replace_lines(file, first, last, &prepared),
+            file,
+            "{file:?}"
+        );
+    }
+
+    #[test]
+    fn replace_round_trip_endings() {
+        round_trip("fn a() {}\nfn b() {}\n", 0, 0, "fn a() {}\n");
+        round_trip("fn a() {}\nfn b() {}\n", 1, 1, "fn b() {}\n");
+        round_trip("fn a() {}\nfn b() {}", 0, 0, "fn a() {}\n");
+        round_trip("fn a() {}\nfn b() {}", 1, 1, "fn b() {}");
+        round_trip("fn a() {\r\n}\r\nfn b() {}\r\n", 0, 1, "fn a() {\r\n}\r\n");
+        round_trip("fn a() {\r\n}\r\nfn b() {}", 0, 1, "fn a() {\r\n}\r\n");
+        round_trip("fn a() {\r\n}\r\n", 0, 1, "fn a() {\r\n}\r\n");
+        round_trip("fn a() {}\nfn b() {}\r\n", 0, 0, "fn a() {}\n");
+        round_trip("fn a() {}\nfn b() {}\r\n", 1, 1, "fn b() {}\r\n");
+        round_trip(
+            "fn a() {\n    x\n}\nfn b() {}\r\n",
+            0,
+            2,
+            "fn a() {\n    x\n}\n",
+        );
+        let lone = "a\rb\rc";
+        assert_eq!(dominant_ending(lone), "\n");
+        assert_eq!(replace_lines(lone, 0, 0, "a"), lone);
+        assert_eq!(replace_lines(lone, 2, 2, "c"), lone);
+    }
+
+    #[test]
+    fn rebase_uniform_and_short_line() {
+        let (out, how) = rebase_indent("fn a() {\n    x\n}\n", "    ");
+        assert_eq!(how, Rebase::Applied);
+        assert_eq!(out, "    fn a() {\n        x\n    }\n");
+        let text = "    fn a() {\nx\n    }\n";
+        let (out, how) = rebase_indent(text, "x");
+        assert_eq!(how, Rebase::Unchanged);
+        assert_eq!(out, text);
+        assert_eq!(prepare_text("a\r\nb\n", "\r\n"), "a\r\nb");
+        assert_eq!(prepare_text("a\nb", "\n"), "a\nb");
+    }
+
+    #[test]
+    fn insert_blank_lines_and_final_newline() {
+        let multi = "fn a() {\n}\nfn b() {\n}\n";
+        let inserted = "fn c() {\n}";
+        assert_eq!(
+            insert_lines(multi, 0, 1, Place::After, inserted),
+            "fn a() {\n}\n\nfn c() {\n}\nfn b() {\n}\n"
+        );
+        assert_eq!(
+            insert_lines(multi, 2, 3, Place::Before, inserted),
+            "fn a() {\n}\nfn c() {\n}\n\nfn b() {\n}\n"
+        );
+        let separated = "fn a() {\n}\n\nfn b() {\n}\n";
+        assert_eq!(
+            insert_lines(separated, 0, 1, Place::After, inserted),
+            "fn a() {\n}\n\nfn c() {\n}\nfn b() {\n}\n"
+        );
+        assert_eq!(
+            insert_lines(separated, 3, 4, Place::Before, inserted),
+            "fn a() {\n}\nfn c() {\n}\n\nfn b() {\n}\n"
+        );
+        let single = "fn a() {}\nfn b() {}\n";
+        assert_eq!(
+            insert_lines(single, 0, 0, Place::After, "fn c() {}"),
+            "fn a() {}\nfn c() {}\nfn b() {}\n"
+        );
+        assert_eq!(
+            insert_lines(single, 1, 1, Place::Before, "fn c() {}"),
+            "fn a() {}\nfn c() {}\nfn b() {}\n"
+        );
+        assert_eq!(
+            insert_lines("fn a() {}", 0, 0, Place::After, "fn b() {}"),
+            "fn a() {}\nfn b() {}"
+        );
+        let lone = "a\rb";
+        assert_eq!(insert_lines(lone, 1, 1, Place::After, "c"), "a\rb\nc");
+        assert_eq!(insert_lines(lone, 0, 0, Place::Before, "z"), "z\na\rb");
+    }
+
+    struct Tmp(PathBuf);
+
+    impl Tmp {
+        fn new() -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("test-tmp")
+                .join(format!(
+                    "edit-{}-{}",
+                    std::process::id(),
+                    N.fetch_add(1, Ordering::Relaxed)
+                ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            if let Ok(entries) = std::fs::read_dir(&self.0) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if let Ok(meta) = std::fs::metadata(&path) {
+                        let mut perms = meta.permissions();
+                        if perms.readonly() {
+                            #[allow(clippy::permissions_set_readonly_false)] // test cleanup
+                            perms.set_readonly(false);
+                            let _ = std::fs::set_permissions(&path, perms);
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn atomic_round_trip_refusals_and_cleanup() {
+        let tmp = Tmp::new();
+        let plain = tmp.0.join("plain.rs");
+        std::fs::write(&plain, b"fn a() {}\n").unwrap();
+        let (bom, text) = read_source(&plain).unwrap();
+        assert!(!bom);
+        let fp = fingerprint(&plain).unwrap();
+        write_atomic(&plain, false, &text, &fp).unwrap();
+        assert_eq!(std::fs::read(&plain).unwrap(), b"fn a() {}\n");
+
+        let marked = tmp.0.join("marked.rs");
+        std::fs::write(&marked, b"\xEF\xBB\xBFfn a() {}\n").unwrap();
+        let (bom, text) = read_source(&marked).unwrap();
+        assert!(bom);
+        assert_eq!(text, "fn a() {}\n");
+        let fp = fingerprint(&marked).unwrap();
+        std::fs::write(tmp.0.join(".marked.rs.tocapu-stale.tmp"), b"old").unwrap();
+        write_atomic(&marked, true, &text, &fp).unwrap();
+        assert_eq!(std::fs::read(&marked).unwrap(), b"\xEF\xBB\xBFfn a() {}\n");
+        assert!(
+            std::fs::read_dir(&tmp.0)
+                .unwrap()
+                .flatten()
+                .all(|entry| !entry.file_name().to_string_lossy().contains(".tmp"))
+        );
+
+        let bad = tmp.0.join("bad.rs");
+        std::fs::write(&bad, [0xFF, 0xFE, 0x00]).unwrap();
+        let err = read_source(&bad).unwrap_err();
+        assert!(err.contains("is not valid UTF-8"));
+        assert!(err.contains("nothing was changed"));
+        assert_eq!(std::fs::read(&bad).unwrap(), [0xFF, 0xFE, 0x00]);
+
+        let frozen = tmp.0.join("frozen.rs");
+        std::fs::write(&frozen, b"keep").unwrap();
+        let mut perms = std::fs::metadata(&frozen).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&frozen, perms).unwrap();
+        let fp = fingerprint(&frozen).unwrap();
+        match write_atomic(&frozen, false, "nope", &fp) {
+            Err(WriteError::Failed(message)) => {
+                assert!(message.contains("is read-only"));
+                assert!(message.contains("nothing was changed"));
+            }
+            other => panic!("expected read-only, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&frozen).unwrap(), b"keep");
+
+        let live = tmp.0.join("live.rs");
+        std::fs::write(&live, b"one").unwrap();
+        let fp = fingerprint(&live).unwrap();
+        std::fs::write(&live, b"two").unwrap();
+        assert_eq!(
+            write_atomic(&live, false, "one", &fp).unwrap_err(),
+            WriteError::Changed
+        );
+        assert_eq!(std::fs::read(&live).unwrap(), b"two");
+    }
+}

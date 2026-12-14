@@ -339,6 +339,7 @@ impl Tools {
                 limited |= language
                     .limit()
                     .is_some_and(|n| workspace.as_array().is_some_and(|a| a.len() >= n));
+                let encoding = lock(&client.encoding).clone();
                 for (_, path) in workspace_files(root, &file, &workspace, language) {
                     if Instant::now() >= deadline {
                         return Err(Error::Timeout.to_string());
@@ -351,7 +352,7 @@ impl Tools {
                             client.open(&actual, &text).ok()?;
                             let tree = client.symbols(&actual, deadline).ok()?;
                             tree.as_array()?;
-                            Some((normalize_symbols(tree, language), text))
+                            Some((normalize_symbols(tree, language), text, encoding.clone()))
                         });
                     trees.insert(path, entry);
                 }
@@ -375,6 +376,7 @@ impl Tools {
             client.symbols(&file, deadline).map_err(|e| e.to_string())?,
             language,
         );
+        let encoding = lock(&client.encoding).clone();
         let mut found = Vec::new();
         find_in_tree(
             tree.as_array().unwrap_or(&[]),
@@ -383,6 +385,8 @@ impl Tools {
             substring,
             filter,
             &mut found,
+            language,
+            &encoding,
         );
         Ok(format_found(
             &relative(root, &file),
@@ -482,6 +486,7 @@ impl Tools {
             client.symbols(&file, deadline).map_err(|e| e.to_string())?,
             language,
         );
+        let encoding = lock(&client.encoding).clone();
         let mut found = Vec::new();
         find_in_tree(
             tree.as_array().unwrap_or(&[]),
@@ -490,6 +495,8 @@ impl Tools {
             false,
             None,
             &mut found,
+            language,
+            &encoding,
         );
         let selected = select_candidate(&found, name, raw, line)?;
         client.wait_loaded(deadline)?;
@@ -686,7 +693,7 @@ fn normalize_symbols(mut tree: Value, language: Lang) -> Value {
 #[allow(clippy::too_many_arguments)]
 fn format_directory_trees(
     root: &Path,
-    trees: &BTreeMap<PathBuf, Option<(Value, String)>>,
+    trees: &BTreeMap<PathBuf, Option<(Value, String, String)>>,
     name: &str,
     substring: bool,
     filter: Option<&str>,
@@ -697,7 +704,7 @@ fn format_directory_trees(
     let mut matches = Vec::new();
     let mut skipped = 0;
     for (path, entry) in trees {
-        let Some((tree, text)) = entry else {
+        let Some((tree, text, encoding)) = entry else {
             skipped += 1;
             continue;
         };
@@ -709,6 +716,8 @@ fn format_directory_trees(
             substring,
             filter,
             &mut found,
+            Lang::from_path(path).unwrap_or(Lang::Rust),
+            encoding,
         );
         for item in found {
             matches.push((relative(root, path), text, item));
@@ -776,7 +785,7 @@ fn format_directory(
     root: &Path,
     directory: &Path,
     workspace: &Value,
-    trees: &BTreeMap<PathBuf, Option<(Value, String)>>,
+    trees: &BTreeMap<PathBuf, Option<(Value, String, String)>>,
     name: &str,
     substring: bool,
     filter: Option<&str>,
@@ -786,7 +795,7 @@ fn format_directory(
     let mut matches = Vec::new();
     let mut skipped = 0;
     for (rel, path) in workspace_files(root, directory, workspace, Lang::Rust) {
-        let Some(Some((tree, text))) = trees.get(&path) else {
+        let Some(Some((tree, text, encoding))) = trees.get(&path) else {
             skipped += 1;
             continue;
         };
@@ -798,6 +807,8 @@ fn format_directory(
             substring,
             filter,
             &mut found,
+            Lang::Rust,
+            encoding,
         );
         for item in found {
             matches.push((rel.clone(), text, item));
@@ -1111,6 +1122,11 @@ fn positive_arg(args: Option<&Value>, key: &str, default: usize) -> Result<usize
     }
 }
 #[derive(Debug)]
+struct SymbolSpan {
+    range: crate::edit::Range,
+    selection: crate::edit::Range,
+}
+#[derive(Debug)]
 struct Found {
     path: String,
     kind: &'static str,
@@ -1118,6 +1134,23 @@ struct Found {
     last: u64,
     name_line: u64,
     position: Value,
+    own_name: String,
+    language: Lang,
+    encoding: String,
+    span: Option<SymbolSpan>,
+}
+fn lsp_position(value: &Value) -> Option<crate::edit::Position> {
+    value.get("character")?;
+    Some(crate::edit::Position {
+        line: number(value.get("line")),
+        character: number(value.get("character")),
+    })
+}
+fn lsp_range(value: &Value) -> Option<crate::edit::Range> {
+    Some(crate::edit::Range {
+        start: lsp_position(value.get("start")?)?,
+        end: lsp_position(value.get("end")?)?,
+    })
 }
 fn select_candidate<'a>(
     found: &'a [Found],
@@ -1166,6 +1199,10 @@ mod references_tests {
             last,
             name_line: first,
             position: Value::Null,
+            own_name: path.into(),
+            language: Lang::Rust,
+            encoding: "utf-16".into(),
+            span: None,
         }
     }
     #[test]
@@ -1422,6 +1459,7 @@ fn format_references(
     }
     lines.join("\n")
 }
+#[allow(clippy::too_many_arguments)]
 fn find_in_tree<'a>(
     symbols: &'a [Value],
     path: &mut Vec<&'a str>,
@@ -1429,6 +1467,8 @@ fn find_in_tree<'a>(
     substring: bool,
     filter: Option<&str>,
     out: &mut Vec<Found>,
+    language: Lang,
+    encoding: &str,
 ) {
     for symbol in symbols {
         let Some(name) = symbol.str_at("name") else {
@@ -1454,6 +1494,11 @@ fn find_in_tree<'a>(
                 .and_then(|v| v.get("start"))
                 .and_then(|v| v.get("line"))
                 .map_or(first, |v| number(Some(v)).saturating_add(1));
+            let span = symbol
+                .get("range")
+                .and_then(lsp_range)
+                .zip(symbol.get("selectionRange").and_then(lsp_range))
+                .map(|(range, selection)| SymbolSpan { range, selection });
             out.push(Found {
                 path: path.join("/"),
                 kind: k,
@@ -1465,10 +1510,16 @@ fn find_in_tree<'a>(
                     .and_then(|v| v.get("start"))
                     .cloned()
                     .unwrap_or(Value::Null),
+                own_name: name.to_string(),
+                language,
+                encoding: encoding.to_string(),
+                span,
             });
         }
         if let Some(children) = symbol.get("children").and_then(Value::as_array) {
-            find_in_tree(children, path, pattern, substring, filter, out);
+            find_in_tree(
+                children, path, pattern, substring, filter, out, language, encoding,
+            );
         }
         for _ in components {
             path.pop();
@@ -1488,22 +1539,53 @@ fn format_found(path: &str, text: &str, found: &[Found], max: usize, body: bool)
             } else {
                 format!("{} {}", item.kind, item.path)
             };
-            let range = if item.first == item.last {
-                item.first.to_string()
-            } else {
-                format!("{}-{}", item.first, item.last)
-            };
-            lines.push(format!("{path}:{} {label} {range}", item.name_line));
-            if with_body {
-                // step 4 replaces this with the symbol text of §3.2
-                lines.push("<<<".into());
-                lines.extend(
-                    text.lines()
+            let (shown_first, shown_last, body) = if with_body {
+                if let Some(span) = &item.span {
+                    match crate::edit::symbol_text(
+                        text,
+                        item.language,
+                        &item.encoding,
+                        span.range,
+                        span.selection,
+                        &item.own_name,
+                    ) {
+                        Ok((first, last)) => {
+                            let rows = crate::edit::line_contents(text);
+                            let taken = rows
+                                .get(first..=last)
+                                .map(|slice| slice.to_vec())
+                                .unwrap_or_default();
+                            (first as u64 + 1, last as u64 + 1, Some(Ok(taken)))
+                        }
+                        Err(message) => (item.first, item.last, Some(Err(message))),
+                    }
+                } else {
+                    let taken: Vec<String> = text
+                        .lines()
                         .skip(item.first.saturating_sub(1) as usize)
                         .take(item.last.saturating_sub(item.first).saturating_add(1) as usize)
-                        .map(str::to_owned),
-                );
-                lines.push(">>>".into());
+                        .map(str::to_owned)
+                        .collect();
+                    (item.first, item.last, Some(Ok(taken)))
+                }
+            } else {
+                (item.first, item.last, None)
+            };
+            let range = if shown_first == shown_last {
+                shown_first.to_string()
+            } else {
+                format!("{shown_first}-{shown_last}")
+            };
+            lines.push(format!("{path}:{} {label} {range}", item.name_line));
+            if let Some(body) = body {
+                match body {
+                    Ok(rows) => {
+                        lines.push("<<<".into());
+                        lines.extend(rows);
+                        lines.push(">>>".into());
+                    }
+                    Err(message) => lines.push(format!("  (no body: {message})")),
+                }
             }
         }
         if found.len() > max {
@@ -1812,8 +1894,14 @@ mod tests {
         let tree =
             parse(r#"[{"name":"foo","kind":12,"range":{"start":{"line":0},"end":{"line":0}}}]"#);
         let mut trees = BTreeMap::new();
-        trees.insert(a.clone(), Some((tree.clone(), "fn foo() {}".into())));
-        trees.insert(b.clone(), Some((tree, "fn foo() {}".into())));
+        trees.insert(
+            a.clone(),
+            Some((tree.clone(), "fn foo() {}".into(), "utf-16".into())),
+        );
+        trees.insert(
+            b.clone(),
+            Some((tree, "fn foo() {}".into(), "utf-16".into())),
+        );
         let output = format_directory(root, &dir, &workspace, &trees, "foo", false, None, 1, true);
         assert!(output.starts_with("2 matches\nsrc/a.rs:1 function foo 1\n<<<"));
         assert!(output.contains("… 1 more matches not shown"));
@@ -2033,6 +2121,8 @@ mod tests {
             false,
             None,
             &mut found,
+            Lang::Rust,
+            "utf-16",
         );
         assert_eq!(
             format_found("a.rs", "fn foo() {}", &found, 20, true),
@@ -2040,6 +2130,51 @@ mod tests {
         );
         let large = "x".repeat(20_001);
         assert!(format_found("a.rs", &large, &found, 20, true).contains("bodies left out:"));
+    }
+
+    #[test]
+    fn find_symbol_body_uses_symbol_text() {
+        let text = "/// doc\nfn foo() {}\n";
+        let tree = parse(
+            r#"[{"name":"foo","kind":12,"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":11}},"selectionRange":{"start":{"line":1,"character":3},"end":{"line":1,"character":6}}}]"#,
+        );
+        let mut found = Vec::new();
+        find_in_tree(
+            tree.as_array().unwrap(),
+            &mut Vec::new(),
+            "foo",
+            false,
+            None,
+            &mut found,
+            Lang::Rust,
+            "utf-8",
+        );
+        assert_eq!(
+            format_found("a.rs", text, &found, 20, true),
+            "1 match\na.rs:2 function foo 1-2\n<<<\n/// doc\nfn foo() {}\n>>>"
+        );
+        assert_eq!(
+            format_found("a.rs", text, &found, 20, false),
+            "1 match\na.rs:2 function foo 2"
+        );
+        let outside = parse(
+            r#"[{"name":"foo","kind":12,"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":11}},"selectionRange":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}}}]"#,
+        );
+        found.clear();
+        find_in_tree(
+            outside.as_array().unwrap(),
+            &mut Vec::new(),
+            "foo",
+            false,
+            None,
+            &mut found,
+            Lang::Rust,
+            "utf-8",
+        );
+        assert_eq!(
+            format_found("a.rs", text, &found, 20, true),
+            "1 match\na.rs:1 function foo 2\n  (no body: the language server and the file disagree about foo; nothing was changed)"
+        );
     }
 
     #[test]
@@ -2191,6 +2326,8 @@ mod tests {
                 false,
                 None,
                 &mut found,
+                Lang::Go,
+                "utf-16",
             );
         }
         assert_eq!(found.len(), 3);
