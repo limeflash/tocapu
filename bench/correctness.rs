@@ -506,7 +506,11 @@ pub fn c5(o: &Options) -> Result<(), String> {
         });
         times.push(t);
         let got = match result {
-            Ok(x) => x,
+            // the oracle read only the files under the repo's root: lines elsewhere cannot be judged
+            Ok(x) => x
+                .into_iter()
+                .filter(|(f, _)| sources.contains_key(f))
+                .collect(),
             Err(e) => {
                 refusals.push(format!(
                     "{file}\t{path}\treferences\t{}",

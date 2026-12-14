@@ -1,5 +1,6 @@
 use crate::{
     json::Value,
+    lang::Lang,
     lsp::{Client, Error},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -142,7 +143,7 @@ fn checked_entry(root: &Path, raw: &str) -> Result<PathBuf, String> {
     }
     Ok(file)
 }
-pub fn server_root(file: &Path, session: &Path) -> (PathBuf, bool) {
+pub fn server_root(file: &Path, session: &Path, language: Lang) -> (PathBuf, bool) {
     let mut dir = if file.is_dir() {
         file
     } else {
@@ -157,14 +158,18 @@ pub fn server_root(file: &Path, session: &Path) -> (PathBuf, bool) {
         .map(Path::to_path_buf);
     let stop = git_above.as_deref().unwrap_or(session);
     loop {
-        let cargo = dir.join("Cargo.toml");
-        if cargo.is_file() {
+        let markers = language.markers();
+        if markers.iter().any(|m| dir.join(m).is_file()) {
             if nearest.is_none() {
                 nearest = Some(dir.to_path_buf());
             }
-            if std::fs::read_to_string(&cargo)
-                .is_ok_and(|s| s.lines().any(|l| l.trim().starts_with("[workspace")))
-            {
+            let outer = match language {
+                Lang::Rust => std::fs::read_to_string(dir.join("Cargo.toml"))
+                    .is_ok_and(|s| s.lines().any(|l| l.trim().starts_with("[workspace"))),
+                Lang::Go => dir.join("go.work").is_file(),
+                _ => true,
+            };
+            if outer {
                 workspace = Some(dir.to_path_buf());
             }
         }
@@ -184,7 +189,7 @@ pub fn server_root(file: &Path, session: &Path) -> (PathBuf, bool) {
 pub struct Tools {
     root: Result<PathBuf, String>,
     home: PathBuf,
-    servers: Mutex<HashMap<PathBuf, Arc<Client>>>,
+    servers: Mutex<HashMap<(PathBuf, Lang), Arc<Client>>>,
 }
 impl Tools {
     pub fn new(project: Option<PathBuf>, home: PathBuf) -> Self {
@@ -194,16 +199,17 @@ impl Tools {
             servers: Mutex::new(HashMap::new()),
         }
     }
-    fn client(&self, root: &Path, deadline: Instant) -> Result<Arc<Client>, Error> {
+    fn client(&self, root: &Path, language: Lang, deadline: Instant) -> Result<Arc<Client>, Error> {
         let mut map = lock(&self.servers);
-        if let Some(c) = map.get(root)
+        let key = (root.to_path_buf(), language);
+        if let Some(c) = map.get(&key)
             && c.alive()
         {
             return Ok(c.clone());
         }
-        map.remove(root);
-        let c = Client::start(root, &self.home, deadline)?;
-        map.insert(root.to_path_buf(), c.clone());
+        map.remove(&key);
+        let c = Client::start(root, &self.home, language, deadline)?;
+        map.insert(key, c.clone());
         Ok(c)
     }
     pub fn symbols(&self, args: Option<&Value>) -> Result<String, String> {
@@ -221,23 +227,25 @@ impl Tools {
         };
         let root = self.root.as_ref().map_err(Clone::clone)?;
         let file = checked_path(root, raw)?;
-        if file.extension().and_then(|x| x.to_str()) != Some("rs") {
-            return Err("tocapu symbols: only Rust files in this build".into());
-        }
+        let language = file_language(&file)?;
         let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
         let text = String::from_utf8(bytes).map_err(|_| format!("{raw} is not UTF-8"))?;
-        let (server, missing) = server_root(&file, root);
-        let client = self.client(&server, deadline).map_err(|e| match e {
-            Error::Timeout => format!(
-                "rust-analyzer is still starting (starting, {} s so far); call again",
-                started.elapsed().as_secs()
-            ),
-            _ => e.to_string(),
-        })?;
+        let (server, missing) = server_root(&file, root, language);
+        let client = self
+            .client(&server, language, deadline)
+            .map_err(|e| match e {
+                Error::Timeout => format!(
+                    "{} is still starting (starting, {} s so far); call again",
+                    language.display(),
+                    started.elapsed().as_secs()
+                ),
+                _ => e.to_string(),
+            })?;
         client.open(&file, &text).map_err(|e| e.to_string())?;
         let result = client.symbols(&file, deadline).map_err(|e| match e {
             Error::Timeout => format!(
-                "rust-analyzer is still starting ({}, {} s so far); call again",
+                "{} is still starting ({}, {} s so far); call again",
+                language.display(),
                 client.status_text(),
                 started.elapsed().as_secs()
             ),
@@ -247,8 +255,9 @@ impl Tools {
             &relative(root, &file),
             text.lines().count(),
             missing,
-            &result,
+            &normalize_symbols(result, language),
             depth,
+            language,
         ))
     }
     pub fn find_symbol(&self, args: Option<&Value>) -> Result<String, String> {
@@ -276,69 +285,96 @@ impl Tools {
             None => root.clone(),
         };
         if file.is_dir() {
-            let (server, _) = server_root(&file, root);
-            let client = self.client(&server, deadline).map_err(|e| e.to_string())?;
-            client.wait_loaded(deadline)?;
-            client.sync_open().map_err(|e| e.to_string())?;
-            let query = name
-                .trim_start_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or("");
-            let workspace = client
-                .request(
-                    "workspace/symbol",
-                    crate::lsp::obj(vec![("query", crate::lsp::s(query))]),
-                    deadline.saturating_duration_since(Instant::now()),
-                )
-                .map_err(|e| e.to_string())?;
             let mut trees = BTreeMap::new();
-            for (_, path) in workspace_files(root, &file, &workspace) {
-                if Instant::now() >= deadline {
-                    return Err(Error::Timeout.to_string());
-                }
-                let Ok(actual) = canonical(&path) else {
-                    trees.insert(path, None);
-                    continue;
-                };
-                if !contains(root, &actual) || !contains(&file, &actual) {
-                    trees.insert(path, Some((Value::Arr(Vec::new()), String::new())));
+            let mut notices = Vec::new();
+            let mut limited = false;
+            for language in Lang::ALL {
+                if scan_sources(&file, language).is_empty() {
                     continue;
                 }
-                let request_tree = || {
-                    client.symbols(&actual, deadline).and_then(|tree| {
-                        if tree.as_array().is_some() {
-                            Ok(tree)
-                        } else {
-                            Err(Error::Other("invalid documentSymbol response".into()))
-                        }
-                    })
+                let (server, missing) = server_root(&file, root, language);
+                if missing {
+                    continue;
+                }
+                let client = match self.client(&server, language, deadline) {
+                    Ok(c) => c,
+                    Err(Error::Other(message))
+                        if message.contains(" was not found. Install it with:") =>
+                    {
+                        notices.push(format!(
+                            "{} was not found: {} files were not searched",
+                            language.display(),
+                            match language {
+                                Lang::Rust => "Rust",
+                                Lang::Go => "Go",
+                                Lang::TypeScript => "TypeScript/JavaScript",
+                                Lang::Python => "Python",
+                            }
+                        ));
+                        continue;
+                    }
+                    Err(e) => return Err(e.to_string()),
                 };
-                let result = request_tree().or_else(|_| {
-                    let text = std::fs::read_to_string(&actual)
-                        .map_err(|e| Error::Other(e.to_string()))?;
-                    client.open(&actual, &text)?;
-                    request_tree()
-                });
-                let entry = result.ok().and_then(|tree| {
-                    std::fs::read_to_string(&actual)
+                client.wait_loaded(deadline)?;
+                client.sync_open().map_err(|e| e.to_string())?;
+                if language == Lang::TypeScript
+                    && !client.has_open_documents()
+                    && let Some(source) = scan_sources(&server, language).first()
+                    && let Ok(text) = std::fs::read_to_string(source)
+                {
+                    client.open(source, &text).map_err(|e| e.to_string())?;
+                }
+                let query = name
+                    .trim_start_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("");
+                let workspace = client
+                    .request(
+                        "workspace/symbol",
+                        crate::lsp::obj(vec![("query", crate::lsp::s(query))]),
+                        deadline.saturating_duration_since(Instant::now()),
+                    )
+                    .map_err(|e| e.to_string())?;
+                limited |= language
+                    .limit()
+                    .is_some_and(|n| workspace.as_array().is_some_and(|a| a.len() >= n));
+                for (_, path) in workspace_files(root, &file, &workspace, language) {
+                    if Instant::now() >= deadline {
+                        return Err(Error::Timeout.to_string());
+                    }
+                    let entry = canonical(&path)
                         .ok()
-                        .map(|text| (tree, text))
-                });
-                trees.insert(path, entry);
+                        .filter(|p| contains(root, p) && contains(&file, p))
+                        .and_then(|actual| {
+                            let text = std::fs::read_to_string(&actual).ok()?;
+                            client.open(&actual, &text).ok()?;
+                            let tree = client.symbols(&actual, deadline).ok()?;
+                            tree.as_array()?;
+                            Some((normalize_symbols(tree, language), text))
+                        });
+                    trees.insert(path, entry);
+                }
             }
-            return Ok(format_directory(
-                root, &file, &workspace, &trees, name, substring, filter, max, body,
-            ));
+            let mut output =
+                format_directory_trees(root, &trees, name, substring, filter, max, body, limited);
+            for notice in notices {
+                output.push('\n');
+                output.push_str(&notice);
+            }
+            return Ok(output);
         }
-        if file.extension().and_then(|x| x.to_str()) != Some("rs") {
-            return Err("tocapu find_symbol: only Rust files in this build".into());
-        }
+        let language = file_language(&file)?;
         let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
-        let (server, _) = server_root(&file, root);
-        let client = self.client(&server, deadline).map_err(|e| e.to_string())?;
+        let (server, _) = server_root(&file, root, language);
+        let client = self
+            .client(&server, language, deadline)
+            .map_err(|e| e.to_string())?;
         client.open(&file, &text).map_err(|e| e.to_string())?;
-        let tree = client.symbols(&file, deadline).map_err(|e| e.to_string())?;
+        let tree = normalize_symbols(
+            client.symbols(&file, deadline).map_err(|e| e.to_string())?,
+            language,
+        );
         let mut found = Vec::new();
         find_in_tree(
             tree.as_array().unwrap_or(&[]),
@@ -364,8 +400,13 @@ impl Tools {
         let errors_only = bool_arg(args, "errors_only")?;
         let root = self.root.as_ref().map_err(Clone::clone)?;
         let file = checked_path(root, raw)?;
-        let (server, _) = server_root(&file, root);
-        let client = self.client(&server, deadline).map_err(|e| e.to_string())?;
+        if Lang::from_path(&file) != Some(Lang::Rust) {
+            return Err("tocapu diagnostics: only Rust files in this build".into());
+        }
+        let (server, _) = server_root(&file, root, Lang::Rust);
+        let client = self
+            .client(&server, Lang::Rust, deadline)
+            .map_err(|e| e.to_string())?;
         client.wait_loaded(deadline)?;
         client.sync_open().map_err(|e| e.to_string())?;
         let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
@@ -435,11 +476,17 @@ impl Tools {
         let max = positive_arg(args, "max", 100)?;
         let root = self.root.as_ref().map_err(Clone::clone)?;
         let file = checked_path(root, raw)?;
+        let language = file_language(&file)?;
         let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
-        let (server, _) = server_root(&file, root);
-        let client = self.client(&server, deadline).map_err(|e| e.to_string())?;
+        let (server, _) = server_root(&file, root, language);
+        let client = self
+            .client(&server, language, deadline)
+            .map_err(|e| e.to_string())?;
         client.open(&file, &text).map_err(|e| e.to_string())?;
-        let tree = client.symbols(&file, deadline).map_err(|e| e.to_string())?;
+        let tree = normalize_symbols(
+            client.symbols(&file, deadline).map_err(|e| e.to_string())?,
+            language,
+        );
         let mut found = Vec::new();
         find_in_tree(
             tree.as_array().unwrap_or(&[]),
@@ -499,7 +546,19 @@ impl Tools {
         for (path, lines) in inside {
             let absolute = root.join(&path);
             let text = std::fs::read_to_string(&absolute).unwrap_or_default();
-            let tree = client.symbols(&absolute, deadline).unwrap_or(Value::Null);
+            let tree = if Lang::from_path(&absolute) == Some(language) {
+                let (ref_root, _) = server_root(&absolute, root, language);
+                self.client(&ref_root, language, deadline)
+                    .ok()
+                    .and_then(|c| {
+                        c.open(&absolute, &text).ok()?;
+                        c.symbols(&absolute, deadline).ok()
+                    })
+                    .map(|t| normalize_symbols(t, language))
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
             let source: Vec<_> = text.lines().collect();
             for line in lines {
                 refs.push(Reference {
@@ -539,7 +598,165 @@ const FILTER_KINDS: [&str; 10] = [
     "field",
     "module",
 ];
-fn workspace_files(root: &Path, directory: &Path, workspace: &Value) -> BTreeMap<String, PathBuf> {
+fn file_language(file: &Path) -> Result<Lang, String> {
+    Lang::from_path(file).ok_or_else(|| {
+        format!(
+            "no language server is configured for .{} files",
+            file.extension().and_then(|e| e.to_str()).unwrap_or("")
+        )
+    })
+}
+fn scan_sources(dir: &Path, language: Lang) -> Vec<PathBuf> {
+    fn visit(dir: &Path, language: Lang, depth: usize, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_file() && Lang::from_path(&path) == Some(language) {
+                out.push(path);
+            } else if kind.is_dir()
+                && depth < 3
+                && ![
+                    ".git",
+                    "node_modules",
+                    "target",
+                    "vendor",
+                    ".venv",
+                    "venv",
+                    "__pycache__",
+                    "dist",
+                    "build",
+                ]
+                .contains(&entry.file_name().to_string_lossy().as_ref())
+            {
+                visit(&path, language, depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(dir, language, 1, &mut out);
+    out.sort();
+    out
+}
+fn normalize_symbols(mut tree: Value, language: Lang) -> Value {
+    fn visit(items: &mut Vec<Value>, language: Lang, top: bool) {
+        if language == Lang::TypeScript {
+            items.sort_by_key(|v| {
+                let start = v.get("range").and_then(|r| r.get("start"));
+                (
+                    number(start.and_then(|s| s.get("line"))),
+                    number(start.and_then(|s| s.get("character"))),
+                )
+            });
+        }
+        for item in items {
+            let parent_kind = number(item.get("kind"));
+            if let Value::Obj(fields) = item {
+                if top
+                    && language == Lang::Go
+                    && let Some((_, Value::Str(name))) =
+                        fields.iter_mut().find(|(k, _)| k == "name")
+                    && let Some((receiver, method)) =
+                        name.strip_prefix('(').and_then(|n| n.split_once(")."))
+                {
+                    let receiver = receiver
+                        .trim_start_matches('*')
+                        .split('[')
+                        .next()
+                        .unwrap_or("");
+                    if !receiver.is_empty() && !method.is_empty() {
+                        *name = format!("{receiver}/{method}");
+                    }
+                }
+                if let Some((_, Value::Arr(children))) =
+                    fields.iter_mut().find(|(k, _)| k == "children")
+                {
+                    if language == Lang::Python && matches!(parent_kind, 6 | 9 | 12) {
+                        children.retain(|c| number(c.get("kind")) != 13);
+                    }
+                    visit(children, language, false);
+                }
+            }
+        }
+    }
+    if let Value::Arr(items) = &mut tree {
+        visit(items, language, true);
+    }
+    tree
+}
+#[allow(clippy::too_many_arguments)]
+fn format_directory_trees(
+    root: &Path,
+    trees: &BTreeMap<PathBuf, Option<(Value, String)>>,
+    name: &str,
+    substring: bool,
+    filter: Option<&str>,
+    max: usize,
+    body: bool,
+    limited: bool,
+) -> String {
+    let mut matches = Vec::new();
+    let mut skipped = 0;
+    for (path, entry) in trees {
+        let Some((tree, text)) = entry else {
+            skipped += 1;
+            continue;
+        };
+        let mut found = Vec::new();
+        find_in_tree(
+            tree.as_array().unwrap_or(&[]),
+            &mut Vec::new(),
+            name,
+            substring,
+            filter,
+            &mut found,
+        );
+        for item in found {
+            matches.push((relative(root, path), text, item));
+        }
+    }
+    matches.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut lines = vec![format!(
+        "{} {}",
+        matches.len(),
+        if matches.len() == 1 {
+            "match"
+        } else {
+            "matches"
+        }
+    )];
+    for (path, text, item) in matches.iter().take(max) {
+        lines.extend(
+            format_found(path, text, std::slice::from_ref(item), 1, body)
+                .lines()
+                .skip(1)
+                .map(str::to_owned),
+        );
+    }
+    if matches.len() > max {
+        lines.push(format!(
+            "… {} more matches not shown; narrow with path or kind",
+            matches.len() - max
+        ));
+    }
+    if skipped > 0 {
+        lines.push(format!("{skipped} files could not be read from the server"));
+    }
+    if limited {
+        lines.push("the server's limit was reached; narrow with path".into());
+    }
+    lines.join("\n")
+}
+fn workspace_files(
+    root: &Path,
+    directory: &Path,
+    workspace: &Value,
+    language: Lang,
+) -> BTreeMap<String, PathBuf> {
     let mut files = BTreeMap::new();
     for symbol in workspace.as_array().unwrap_or(&[]) {
         let Some(path) = symbol
@@ -549,9 +766,7 @@ fn workspace_files(root: &Path, directory: &Path, workspace: &Value) -> BTreeMap
         else {
             continue;
         };
-        if path.extension().and_then(|x| x.to_str()) != Some("rs")
-            || inside_root(directory, &path).is_none()
-        {
+        if Lang::from_path(&path) != Some(language) || inside_root(directory, &path).is_none() {
             continue;
         }
         if let Some(rel) = inside_root(root, &path) {
@@ -561,6 +776,7 @@ fn workspace_files(root: &Path, directory: &Path, workspace: &Value) -> BTreeMap
     files
 }
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn format_directory(
     root: &Path,
     directory: &Path,
@@ -574,7 +790,7 @@ fn format_directory(
 ) -> String {
     let mut matches = Vec::new();
     let mut skipped = 0;
-    for (rel, path) in workspace_files(root, directory, workspace) {
+    for (rel, path) in workspace_files(root, directory, workspace, Lang::Rust) {
         let Some(Some((tree, text))) = trees.get(&path) else {
             skipped += 1;
             continue;
@@ -1071,7 +1287,8 @@ fn find_in_tree<'a>(
         let Some(name) = symbol.str_at("name") else {
             continue;
         };
-        path.push(name);
+        let components: Vec<_> = name.split('/').collect();
+        path.extend(components.iter().copied());
         let k = kind(number(symbol.get("kind")));
         let range = symbol
             .get("range")
@@ -1106,7 +1323,9 @@ fn find_in_tree<'a>(
         if let Some(children) = symbol.get("children").and_then(Value::as_array) {
             find_in_tree(children, path, pattern, substring, filter, out);
         }
-        path.pop();
+        for _ in components {
+            path.pop();
+        }
     }
 }
 fn format_found(path: &str, text: &str, found: &[Found], max: usize, body: bool) -> String {
@@ -1297,14 +1516,19 @@ pub fn format_symbols(
     missing: bool,
     symbols: &Value,
     depth: usize,
+    language: Lang,
 ) -> String {
+    let note = if missing {
+        format!(
+            " \u{b7} no {} found",
+            language.markers().first().unwrap_or(&"")
+        )
+    } else {
+        String::new()
+    };
     let mut all = vec![format!(
-        "{path} · rust · {lines} lines{}",
-        if missing {
-            " · no Cargo.toml found"
-        } else {
-            ""
-        }
+        "{path} \u{b7} {} \u{b7} {lines} lines{note}",
+        language.name()
     )];
     collect_symbols(symbols.as_array().unwrap_or(&[]), 1, depth, &mut all);
     let total = all.len();
@@ -1347,9 +1571,14 @@ pub fn probe(file: &str, project: Option<PathBuf>, home: PathBuf) -> Result<(), 
         return Err("tocapu symbols: only Rust files in this build".into());
     }
     let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
-    let (server, _) = server_root(&file, &root);
-    let client = Client::start(&server, &home, Instant::now() + Duration::from_secs(45))
-        .map_err(|e| e.to_string())?;
+    let (server, _) = server_root(&file, &root, Lang::Rust);
+    let client = Client::start(
+        &server,
+        &home,
+        Lang::Rust,
+        Instant::now() + Duration::from_secs(45),
+    )
+    .map_err(|e| e.to_string())?;
     println!(
         "initialize_seconds = {:.3}",
         lock(&client.initialized).as_secs_f64()
@@ -1555,11 +1784,11 @@ mod tests {
             r#"[{"name":"outer","kind":2,"range":{"start":{"line":0},"end":{"line":10}},"children":[{"name":"impl Foo","kind":19,"range":{"start":{"line":2},"end":{"line":8}},"children":[{"name":"one","kind":12,"range":{"start":{"line":4},"end":{"line":4}}},{"name":"two","kind":12,"range":{"start":{"line":5},"end":{"line":5}}}]}]}]"#,
         );
         assert_eq!(
-            format_symbols("a.rs", 11, false, &symbols, 3),
+            format_symbols("a.rs", 11, false, &symbols, 3, Lang::Rust),
             "a.rs · rust · 11 lines\nmodule outer 1-11\n  impl Foo 3-9\n    function one 5\n    function two 6"
         );
         assert_eq!(
-            format_symbols("a.rs", 11, false, &symbols, 2),
+            format_symbols("a.rs", 11, false, &symbols, 2, Lang::Rust),
             "a.rs · rust · 11 lines\nmodule outer 1-11\n  impl Foo 3-9 (+2 inside)"
         );
     }
@@ -1570,7 +1799,7 @@ mod tests {
             r#"[{"name":"foo","kind":12,"location":{"uri":"file:///a.rs","range":{"start":{"line":1},"end":{"line":1}}}},{"name":"Bar","kind":23,"location":{"range":{"start":{"line":2},"end":{"line":4}}}}]"#,
         );
         assert_eq!(
-            format_symbols("a.rs", 5, true, &symbols, 2),
+            format_symbols("a.rs", 5, true, &symbols, 2, Lang::Rust),
             "a.rs · rust · 5 lines · no Cargo.toml found\nfunction foo 2\nstruct Bar 3-5"
         );
     }
@@ -1580,7 +1809,14 @@ mod tests {
         let symbol = parse(
             r#"{"name":"abcdefghijklmnopqrstuvwxyz","kind":12,"range":{"start":{"line":0},"end":{"line":0}}}"#,
         );
-        let result = format_symbols("a.rs", 1, false, &Value::Arr(vec![symbol; 1000]), 2);
+        let result = format_symbols(
+            "a.rs",
+            1,
+            false,
+            &Value::Arr(vec![symbol; 1000]),
+            2,
+            Lang::Rust,
+        );
         assert!(result.chars().count() <= 20_000);
         let lines: Vec<_> = result.lines().collect();
         let omitted = 1001 - (lines.len() - 1);
@@ -1641,15 +1877,86 @@ mod tests {
     }
 
     #[test]
+    fn language_roots_and_scan() {
+        let t = Temp::new();
+        let inner = t.0.join("inner");
+        std::fs::create_dir_all(inner.join("src")).unwrap();
+        let file = inner.join("src/a.go");
+        std::fs::write(&file, "").unwrap();
+        std::fs::write(inner.join("go.mod"), "").unwrap();
+        assert_eq!(server_root(&file, &t.0, Lang::Go), (inner.clone(), false));
+        std::fs::write(t.0.join("go.work"), "").unwrap();
+        assert_eq!(server_root(&file, &t.0, Lang::Go), (t.0.clone(), false));
+        for (language, marker) in [
+            (Lang::TypeScript, "package.json"),
+            (Lang::Python, "pyproject.toml"),
+        ] {
+            std::fs::write(inner.join(marker), "").unwrap();
+            std::fs::write(t.0.join(marker), "").unwrap();
+            assert_eq!(server_root(&file, &t.0, language), (t.0.clone(), false));
+        }
+        std::fs::create_dir_all(t.0.join("node_modules")).unwrap();
+        std::fs::write(t.0.join("node_modules/a.py"), "").unwrap();
+        assert!(scan_sources(&t.0, Lang::Python).is_empty());
+        assert_eq!(scan_sources(&t.0, Lang::Go), vec![file]);
+    }
+
+    #[test]
+    fn language_symbol_normalization() {
+        let ts = parse(
+            r#"[{"name":"z","range":{"start":{"line":4,"character":0}}},{"name":"a","range":{"start":{"line":1,"character":0}},"children":[{"name":"b","range":{"start":{"line":3}}},{"name":"a","range":{"start":{"line":2}}}]}]"#,
+        );
+        let ts = normalize_symbols(ts, Lang::TypeScript);
+        assert_eq!(ts.as_array().unwrap()[0].str_at("name"), Some("a"));
+        assert_eq!(
+            ts.as_array().unwrap()[0]
+                .get("children")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .str_at("name"),
+            Some("a")
+        );
+        let go = normalize_symbols(parse(r#"[{"name":"(*List[T]).Push","kind":6}]"#), Lang::Go);
+        let mut found = Vec::new();
+        for pattern in ["Push", "List/Push", "/List/Push"] {
+            find_in_tree(
+                go.as_array().unwrap(),
+                &mut Vec::new(),
+                pattern,
+                false,
+                None,
+                &mut found,
+            );
+        }
+        assert_eq!(found.len(), 3);
+        let py = normalize_symbols(
+            parse(
+                r#"[{"name":"f","kind":12,"children":[{"name":"x","kind":13},{"name":"inner","kind":12}]}]"#,
+            ),
+            Lang::Python,
+        );
+        assert_eq!(
+            py.as_array().unwrap()[0]
+                .get("children")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn server_root_workspace_and_crate() {
         let t = Temp::new();
         let krate = t.0.join("crate");
         std::fs::create_dir_all(krate.join("src")).unwrap();
         let file = krate.join("src/lib.rs");
         std::fs::write(krate.join("Cargo.toml"), "[package]\nname = 'x'\n").unwrap();
-        assert_eq!(server_root(&file, &t.0), (krate.clone(), false));
+        assert_eq!(server_root(&file, &t.0, Lang::Rust), (krate.clone(), false));
         std::fs::write(t.0.join("Cargo.toml"), "[workspace]\n").unwrap();
-        assert_eq!(server_root(&file, &t.0), (t.0.clone(), false));
+        assert_eq!(server_root(&file, &t.0, Lang::Rust), (t.0.clone(), false));
     }
 
     #[test]
@@ -1658,10 +1965,10 @@ mod tests {
         let worktree = t.0.join("worktree");
         std::fs::create_dir_all(worktree.join("src")).unwrap();
         let file = worktree.join("src/lib.rs");
-        assert_eq!(server_root(&file, &t.0), (t.0.clone(), true));
+        assert_eq!(server_root(&file, &t.0, Lang::Rust), (t.0.clone(), true));
         std::fs::write(t.0.join("Cargo.toml"), "[workspace]\n").unwrap();
         std::fs::write(worktree.join(".git"), "gitdir: elsewhere\n").unwrap();
-        assert_eq!(server_root(&file, &t.0), (worktree, true));
+        assert_eq!(server_root(&file, &t.0, Lang::Rust), (worktree, true));
     }
 
     #[test]

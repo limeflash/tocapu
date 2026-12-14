@@ -1,0 +1,2 @@
+failed	command.go	/tmplFunc	missing: cobra.go:85: func AddTemplateFunc(name string, tmplFunc interface{}) { ; cobra.go:86:  templateFuncs[name] = tmplFunc	extra: 
+failed	shell_completions.go	/MarkFlagCustom	missing: bash_completions_test.go:107:  assertNoErr(t, rootCmd.MarkFlagCustom("custom", "__complete_custom")) ; shell_completions.go:54: func (c *Command) MarkFlagCustom(name string, f string) error {	extra: 

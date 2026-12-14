@@ -264,6 +264,9 @@ pub fn tocapu_overview(text: &str) -> Result<Vec<Symbol>, String> {
     let mut out = Vec::new();
     let mut parents: Vec<String> = Vec::new();
     for line in text.lines().skip(1) {
+        if line.starts_with('…') {
+            break; // the outline was cut at the ceiling
+        }
         let indent = line.len() - line.trim_start_matches(' ').len();
         if indent % 2 != 0 || indent / 2 > parents.len() {
             return Err("invalid outline indentation".into());

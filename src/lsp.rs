@@ -112,7 +112,7 @@ fn flycheck_transition(state: Flycheck, params: &Value, tokens: &mut BTreeSet<St
         _ => state,
     }
 }
-fn loading_message(state: &State, elapsed: Duration) -> String {
+fn loading_message(language: lang::Lang, state: &State, elapsed: Duration) -> String {
     let detail = if !state.message.is_empty() {
         &state.message
     } else if !state.progress.is_empty() {
@@ -121,7 +121,8 @@ fn loading_message(state: &State, elapsed: Duration) -> String {
         "no status yet"
     };
     format!(
-        "rust-analyzer is still loading ({detail}, {} s so far); call again",
+        "{} is still loading ({detail}, {} s so far); call again",
+        language.display(),
         elapsed.as_secs()
     )
 }
@@ -159,6 +160,7 @@ pub fn decode_file_uri(uri: &str) -> Option<PathBuf> {
 }
 type Pending = HashMap<u64, mpsc::Sender<Value>>;
 pub struct Client {
+    language: lang::Lang,
     child: Mutex<Child>,
     out: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<Pending>>,
@@ -232,7 +234,12 @@ fn folder(root: &Path) -> Value {
         ),
     ])
 }
-fn server_reply(method: &str, params: Option<&Value>, root: &Path) -> Result<Value, ()> {
+fn server_reply(
+    _language: lang::Lang,
+    method: &str,
+    params: Option<&Value>,
+    root: &Path,
+) -> Result<Value, ()> {
     match method {
         "workspace/configuration" => Ok(array(
             params
@@ -240,7 +247,13 @@ fn server_reply(method: &str, params: Option<&Value>, root: &Path) -> Result<Val
                 .and_then(Value::as_array)
                 .unwrap_or(&[])
                 .iter()
-                .map(|_| Value::Null)
+                .map(|item| {
+                    if item.str_at("section") == Some("gopls") {
+                        obj(vec![("symbolScope", s("workspace"))])
+                    } else {
+                        Value::Null
+                    }
+                })
                 .collect(),
         )),
         "workspace/applyEdit" => Ok(obj(vec![("applied", Value::Bool(false))])),
@@ -260,13 +273,14 @@ fn reader(
     state: Arc<Mutex<State>>,
     dead: Arc<AtomicBool>,
     root: PathBuf,
+    language: lang::Lang,
 ) {
     let mut reader = BufReader::new(stdout);
     while let Ok(Some(msg)) = read_message(&mut reader) {
         if let Some(method) = msg.str_at("method") {
             if let Some(id) = msg.get("id") {
                 lock(&state).requests.insert(method.to_string());
-                let answer = match server_reply(method, msg.get("params"), &root) {
+                let answer = match server_reply(language, method, msg.get("params"), &root) {
                     Ok(v) => obj(vec![
                         ("jsonrpc", s("2.0")),
                         ("id", id.clone()),
@@ -288,6 +302,15 @@ fn reader(
             } else if let Some(params) = msg.get("params") {
                 let mut st = lock(&state);
                 match method {
+                    // basedpyright says "Found 83 source files" once its file list exists;
+                    // before that workspace/symbol answers an empty list (probed 2026-12-14)
+                    "window/logMessage"
+                        if params
+                            .str_at("message")
+                            .is_some_and(|m| m.contains("ource file")) =>
+                    {
+                        st.quiescent = true;
+                    }
                     "experimental/serverStatus" => {
                         st.quiescent = matches!(params.get("quiescent"), Some(Value::Bool(true)));
                         st.health = params.str_at("health").unwrap_or("").into();
@@ -331,8 +354,13 @@ fn reader(
     lock(&pending).clear();
 }
 impl Client {
-    pub fn start(root: &Path, home: &Path, deadline: Instant) -> Result<Arc<Self>, Error> {
-        let exe = lang::rust_analyzer(root).map_err(Error::Other)?;
+    pub fn start(
+        root: &Path,
+        home: &Path,
+        language: lang::Lang,
+        deadline: Instant,
+    ) -> Result<Arc<Self>, Error> {
+        let command = lang::locate(language, root, home).map_err(Error::Other)?;
         let mut hash = 0xcbf29ce484222325u64;
         for b in root.to_string_lossy().bytes() {
             hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
@@ -341,9 +369,13 @@ impl Client {
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(home.join("logs").join(format!("rust-{hash:016x}.log")))
+            .open(
+                home.join("logs")
+                    .join(format!("{}-{hash:016x}.log", language.name())),
+            )
             .map_err(|e| Error::Other(e.to_string()))?;
-        let mut cmd = Command::new(exe);
+        let mut cmd = Command::new(&command.program);
+        cmd.args(&command.args);
         cmd.current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -371,9 +403,10 @@ impl Client {
                 dead.clone(),
                 root.to_path_buf(),
             );
-            std::thread::spawn(move || reader(stdout, o, p, s, d, r));
+            std::thread::spawn(move || reader(stdout, o, p, s, d, r, language));
         }
         let c = Arc::new(Self {
+            language,
             child: Mutex::new(child),
             out,
             pending,
@@ -445,18 +478,32 @@ impl Client {
             ),
             (
                 "initializationOptions",
-                obj(vec![
-                    ("files", obj(vec![("watcher", s("server"))])),
-                    (
-                        "workspace",
-                        obj(vec![(
-                            "symbol",
-                            obj(vec![("search", obj(vec![("kind", s("all_symbols"))]))]),
-                        )]),
-                    ),
-                    ("checkOnSave", bool_true()),
-                    ("cachePriming", obj(vec![("enable", Value::Bool(false))])),
-                ]),
+                match language {
+                    lang::Lang::Rust => obj(vec![
+                        ("files", obj(vec![("watcher", s("server"))])),
+                        (
+                            "workspace",
+                            obj(vec![(
+                                "symbol",
+                                obj(vec![("search", obj(vec![("kind", s("all_symbols"))]))]),
+                            )]),
+                        ),
+                        ("checkOnSave", bool_true()),
+                        ("cachePriming", obj(vec![("enable", Value::Bool(false))])),
+                    ]),
+                    lang::Lang::Go => obj(vec![("symbolScope", s("workspace"))]),
+                    lang::Lang::TypeScript => {
+                        let mut ts = vec![("useSyntaxServer", s("never"))];
+                        if let Some(path) = &command.tsserver {
+                            ts.push(("path", s(&path.to_string_lossy())));
+                        }
+                        obj(vec![
+                            ("tsserver", obj(ts)),
+                            ("disableAutomaticTypingAcquisition", Value::Bool(true)),
+                        ])
+                    }
+                    lang::Lang::Python => Value::Null,
+                },
             ),
         ]);
         let timeout = deadline
@@ -570,7 +617,7 @@ impl Client {
                     "textDocument",
                     obj(vec![
                         ("uri", uri),
-                        ("languageId", s("rust")),
+                        ("languageId", s(self.language.language_id(path))),
                         ("version", number(1)),
                         ("text", s(text)),
                     ]),
@@ -580,14 +627,24 @@ impl Client {
         }
         Ok(())
     }
+    pub fn has_open_documents(&self) -> bool {
+        !lock(&self.docs).is_empty()
+    }
     pub fn wait_loaded(&self, deadline: Instant) -> Result<(), String> {
+        let python = self.language == lang::Lang::Python;
+        if self.language != lang::Lang::Rust && !python {
+            return Ok(());
+        }
         loop {
             let st = lock(&self.state);
-            if st.quiescent && st.health != "error" {
+            // ponytail: Python falls back to 5 s after start if the log line never comes
+            if st.quiescent && st.health != "error"
+                || python && self.spawned.elapsed() > Duration::from_secs(5)
+            {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err(loading_message(&st, self.spawned.elapsed()));
+                return Err(loading_message(self.language, &st, self.spawned.elapsed()));
             }
             drop(st);
             if !self.alive() {
@@ -739,6 +796,23 @@ impl Drop for Client {
 mod tests {
     use super::*;
     #[test]
+    fn configuration_reply() {
+        let params = json::parse(r#"{"items":[{"section":"gopls"},{"section":"other"}]}"#).unwrap();
+        let result = server_reply(
+            lang::Lang::Go,
+            "workspace/configuration",
+            Some(&params),
+            Path::new("."),
+        );
+        assert_eq!(
+            result,
+            Ok(array(vec![
+                obj(vec![("symbolScope", s("workspace"))]),
+                Value::Null
+            ]))
+        );
+    }
+    #[test]
     fn flycheck_progress() {
         let mut tokens = BTreeSet::new();
         let parse = |s| json::parse(s).unwrap();
@@ -772,13 +846,15 @@ mod tests {
     fn loading_text() {
         let mut state = State::default();
         assert_eq!(
-            loading_message(&state, Duration::from_secs(8)),
+            loading_message(lang::Lang::Rust, &state, Duration::from_secs(8)),
             "rust-analyzer is still loading (no status yet, 8 s so far); call again"
         );
         state.progress = "indexing".into();
-        assert!(loading_message(&state, Duration::ZERO).contains("indexing"));
+        assert!(loading_message(lang::Lang::Rust, &state, Duration::ZERO).contains("indexing"));
         state.message = "loading crates".into();
-        assert!(loading_message(&state, Duration::ZERO).contains("loading crates"));
+        assert!(
+            loading_message(lang::Lang::Rust, &state, Duration::ZERO).contains("loading crates")
+        );
     }
     #[test]
     fn decode_uris() {

@@ -20,7 +20,7 @@ struct Repo {
     file: &'static str,
     symbol: &'static str,
 }
-const REPOS: [Repo; 3] = [
+const REPOS: [Repo; 5] = [
     Repo {
         name: "quipu",
         url: "local",
@@ -50,6 +50,26 @@ const REPOS: [Repo; 3] = [
         ext: "ts",
         file: "packages/zod/src/v4/core/util.ts",
         symbol: "joinValues",
+    },
+    Repo {
+        name: "cobra",
+        url: "https://github.com/spf13/cobra",
+        commit: "27be41434d8149d6d08273b751ec070ad9bf6479",
+        lang: "go",
+        root: ".",
+        ext: "go",
+        file: "args.go",
+        symbol: "OnlyValidArgs",
+    },
+    Repo {
+        name: "flask",
+        url: "https://github.com/pallets/flask",
+        commit: "49943b5a94413a530761350f04e896f76e8d620e",
+        lang: "python",
+        root: "src/flask",
+        ext: "py",
+        file: "src/flask/helpers.py",
+        symbol: "get_flashed_messages",
     },
 ];
 struct Options {
