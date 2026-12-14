@@ -69,6 +69,48 @@ pub struct State {
     pub message: String,
     pub progress: String,
     pub requests: BTreeSet<String>,
+    pub diagnostics: HashMap<PathBuf, Vec<Value>>,
+    pub flycheck: Flycheck,
+    flycheck_tokens: BTreeSet<String>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Flycheck {
+    #[default]
+    NotRun,
+    Running,
+    Finished,
+}
+
+fn flycheck_transition(state: Flycheck, params: &Value, tokens: &mut BTreeSet<String>) -> Flycheck {
+    let Some(token) = params.str_at("token") else {
+        return state;
+    };
+    let Some(value) = params.get("value") else {
+        return state;
+    };
+    let title = value.str_at("title").unwrap_or("");
+    let relevant = token.contains("flycheck")
+        || title.starts_with("cargo check")
+        || title.starts_with("cargo clippy")
+        || tokens.contains(token);
+    if !relevant {
+        return state;
+    }
+    match value.str_at("kind") {
+        Some("begin") => {
+            tokens.insert(token.to_owned());
+            Flycheck::Running
+        }
+        Some("end") => {
+            tokens.remove(token);
+            if tokens.is_empty() {
+                Flycheck::Finished
+            } else {
+                Flycheck::Running
+            }
+        }
+        _ => state,
+    }
 }
 fn loading_message(state: &State, elapsed: Duration) -> String {
     let detail = if !state.message.is_empty() {
@@ -252,6 +294,8 @@ fn reader(
                         st.message = params.str_at("message").unwrap_or("").into();
                     }
                     "$/progress" => {
+                        let old = st.flycheck;
+                        st.flycheck = flycheck_transition(old, params, &mut st.flycheck_tokens);
                         if let Some(v) = params.get("value") {
                             let title = v.str_at("title").unwrap_or("");
                             let message = v.str_at("message").unwrap_or("");
@@ -262,6 +306,16 @@ fn reader(
                                     .collect::<Vec<_>>()
                                     .join(": ");
                             }
+                        }
+                    }
+                    "textDocument/publishDiagnostics" => {
+                        if let Some(path) = params
+                            .str_at("uri")
+                            .and_then(decode_file_uri)
+                            .and_then(|p| crate::tools::canonical(&p).ok())
+                            && let Some(items) = params.get("diagnostics").and_then(Value::as_array)
+                        {
+                            st.diagnostics.insert(path, items.to_vec());
                         }
                     }
                     _ => (),
@@ -684,6 +738,36 @@ impl Drop for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flycheck_progress() {
+        let mut tokens = BTreeSet::new();
+        let parse = |s| json::parse(s).unwrap();
+        let mut state = Flycheck::NotRun;
+        state = flycheck_transition(
+            state,
+            &parse(r#"{"token":"other","value":{"kind":"begin","title":"index"}}"#),
+            &mut tokens,
+        );
+        assert_eq!(state, Flycheck::NotRun);
+        state = flycheck_transition(
+            state,
+            &parse(r#"{"token":"a","value":{"kind":"begin","title":"cargo check workspace"}}"#),
+            &mut tokens,
+        );
+        assert_eq!(state, Flycheck::Running);
+        state = flycheck_transition(
+            state,
+            &parse(r#"{"token":"a","value":{"kind":"end"}}"#),
+            &mut tokens,
+        );
+        assert_eq!(state, Flycheck::Finished);
+        state = flycheck_transition(
+            state,
+            &parse(r#"{"token":"flycheck-1","value":{"kind":"begin"}}"#),
+            &mut tokens,
+        );
+        assert_eq!(state, Flycheck::Running);
+    }
     #[test]
     fn loading_text() {
         let mut state = State::default();

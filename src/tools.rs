@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
-fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn canonical(path: &Path) -> std::io::Result<PathBuf> {
     let p = path.canonicalize()?;
     #[cfg(windows)]
     {
@@ -111,6 +111,16 @@ pub fn session_root(project: Option<PathBuf>) -> Result<PathBuf, String> {
     Ok(root)
 }
 pub fn checked_path(root: &Path, raw: &str) -> Result<PathBuf, String> {
+    let file = checked_entry(root, raw)?;
+    if !file.is_file() {
+        return Err(format!(
+            "{raw} is outside the project root {}; nothing was read",
+            root.display()
+        ));
+    }
+    Ok(file)
+}
+fn checked_entry(root: &Path, raw: &str) -> Result<PathBuf, String> {
     let normalized = raw.replace(['\\', '/'], std::path::MAIN_SEPARATOR_STR);
     let path = Path::new(&normalized);
     let joined = if path.is_absolute() {
@@ -124,7 +134,7 @@ pub fn checked_path(root: &Path, raw: &str) -> Result<PathBuf, String> {
             root.display()
         )
     })?;
-    if !contains(root, &file) || !file.is_file() {
+    if !contains(root, &file) || !(file.is_file() || file.is_dir()) {
         return Err(format!(
             "{raw} is outside the project root {}; nothing was read",
             root.display()
@@ -133,7 +143,11 @@ pub fn checked_path(root: &Path, raw: &str) -> Result<PathBuf, String> {
     Ok(file)
 }
 pub fn server_root(file: &Path, session: &Path) -> (PathBuf, bool) {
-    let mut dir = file.parent().unwrap_or(session);
+    let mut dir = if file.is_dir() {
+        file
+    } else {
+        file.parent().unwrap_or(session)
+    };
     let mut nearest = None;
     let mut workspace = None;
     let git_above = dir
@@ -243,9 +257,11 @@ impl Tools {
         let name = args
             .and_then(|v| v.str_at("name"))
             .ok_or("name must be a string")?;
-        let raw = args
-            .and_then(|v| v.str_at("path"))
-            .ok_or("directory and project search are not implemented yet; specify a file")?;
+        let raw = match args.and_then(|v| v.get("path")) {
+            None => None,
+            Some(Value::Str(s)) => Some(s.as_str()),
+            _ => return Err("path must be a string".into()),
+        };
         let substring = bool_arg(args, "substring")?;
         let body = bool_arg(args, "body")?;
         let max = positive_arg(args, "max", 20)?;
@@ -255,7 +271,66 @@ impl Tools {
             _ => return Err(format!("kind must be one of: {}", FILTER_KINDS.join(", "))),
         };
         let root = self.root.as_ref().map_err(Clone::clone)?;
-        let file = checked_path(root, raw)?;
+        let file = match raw {
+            Some(raw) => checked_entry(root, raw)?,
+            None => root.clone(),
+        };
+        if file.is_dir() {
+            let (server, _) = server_root(&file, root);
+            let client = self.client(&server, deadline).map_err(|e| e.to_string())?;
+            client.wait_loaded(deadline)?;
+            client.sync_open().map_err(|e| e.to_string())?;
+            let query = name
+                .trim_start_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or("");
+            let workspace = client
+                .request(
+                    "workspace/symbol",
+                    crate::lsp::obj(vec![("query", crate::lsp::s(query))]),
+                    deadline.saturating_duration_since(Instant::now()),
+                )
+                .map_err(|e| e.to_string())?;
+            let mut trees = BTreeMap::new();
+            for (_, path) in workspace_files(root, &file, &workspace) {
+                if Instant::now() >= deadline {
+                    return Err(Error::Timeout.to_string());
+                }
+                let Ok(actual) = canonical(&path) else {
+                    trees.insert(path, None);
+                    continue;
+                };
+                if !contains(root, &actual) || !contains(&file, &actual) {
+                    trees.insert(path, Some((Value::Arr(Vec::new()), String::new())));
+                    continue;
+                }
+                let request_tree = || {
+                    client.symbols(&actual, deadline).and_then(|tree| {
+                        if tree.as_array().is_some() {
+                            Ok(tree)
+                        } else {
+                            Err(Error::Other("invalid documentSymbol response".into()))
+                        }
+                    })
+                };
+                let result = request_tree().or_else(|_| {
+                    let text = std::fs::read_to_string(&actual)
+                        .map_err(|e| Error::Other(e.to_string()))?;
+                    client.open(&actual, &text)?;
+                    request_tree()
+                });
+                let entry = result.ok().and_then(|tree| {
+                    std::fs::read_to_string(&actual)
+                        .ok()
+                        .map(|text| (tree, text))
+                });
+                trees.insert(path, entry);
+            }
+            return Ok(format_directory(
+                root, &file, &workspace, &trees, name, substring, filter, max, body,
+            ));
+        }
         if file.extension().and_then(|x| x.to_str()) != Some("rs") {
             return Err("tocapu find_symbol: only Rust files in this build".into());
         }
@@ -279,6 +354,69 @@ impl Tools {
             &found,
             max,
             body,
+        ))
+    }
+    pub fn diagnostics(&self, args: Option<&Value>) -> Result<String, String> {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let raw = args
+            .and_then(|v| v.str_at("path"))
+            .ok_or("path must be a string")?;
+        let errors_only = bool_arg(args, "errors_only")?;
+        let root = self.root.as_ref().map_err(Clone::clone)?;
+        let file = checked_path(root, raw)?;
+        let (server, _) = server_root(&file, root);
+        let client = self.client(&server, deadline).map_err(|e| e.to_string())?;
+        client.wait_loaded(deadline)?;
+        client.sync_open().map_err(|e| e.to_string())?;
+        let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+        client.open(&file, &text).map_err(|e| e.to_string())?;
+        let pull_deadline = (Instant::now() + Duration::from_secs(4)).min(deadline);
+        let mut result = Err(Error::Timeout);
+        for attempt in 0..=3 {
+            let remaining = pull_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            result = client.request(
+                "textDocument/diagnostic",
+                crate::lsp::obj(vec![(
+                    "textDocument",
+                    crate::lsp::obj(vec![("uri", crate::lsp::s(&crate::lsp::uri(&file)))]),
+                )]),
+                remaining,
+            );
+            if matches!(result, Err(Error::Rpc(-32801 | -32802, _))) && attempt < 3 {
+                let pause = Duration::from_millis(200);
+                if pull_deadline.saturating_duration_since(Instant::now()) < pause {
+                    result = Err(Error::Timeout);
+                    break;
+                }
+                std::thread::sleep(pause);
+            } else {
+                break;
+            }
+        }
+        let report = result.map_err(|e| format!("diagnostics not ready: {e}; call again"))?;
+        let items = if report.str_at("kind") == Some("full") {
+            report.get("items").and_then(Value::as_array)
+        } else {
+            None
+        }
+        .ok_or("diagnostics not ready: invalid full report; call again")?;
+        let state = lock(&client.state);
+        let pushed = state
+            .diagnostics
+            .get(&file)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        Ok(format_diagnostics(
+            &relative(root, &file),
+            &text,
+            &lock(&client.encoding),
+            items,
+            pushed,
+            errors_only,
+            state.flycheck,
         ))
     }
     pub fn references(&self, args: Option<&Value>) -> Result<String, String> {
@@ -401,6 +539,196 @@ const FILTER_KINDS: [&str; 10] = [
     "field",
     "module",
 ];
+fn workspace_files(root: &Path, directory: &Path, workspace: &Value) -> BTreeMap<String, PathBuf> {
+    let mut files = BTreeMap::new();
+    for symbol in workspace.as_array().unwrap_or(&[]) {
+        let Some(path) = symbol
+            .get("location")
+            .and_then(|l| l.str_at("uri"))
+            .and_then(crate::lsp::decode_file_uri)
+        else {
+            continue;
+        };
+        if path.extension().and_then(|x| x.to_str()) != Some("rs")
+            || inside_root(directory, &path).is_none()
+        {
+            continue;
+        }
+        if let Some(rel) = inside_root(root, &path) {
+            files.insert(rel, path);
+        }
+    }
+    files
+}
+#[allow(clippy::too_many_arguments)]
+fn format_directory(
+    root: &Path,
+    directory: &Path,
+    workspace: &Value,
+    trees: &BTreeMap<PathBuf, Option<(Value, String)>>,
+    name: &str,
+    substring: bool,
+    filter: Option<&str>,
+    max: usize,
+    body: bool,
+) -> String {
+    let mut matches = Vec::new();
+    let mut skipped = 0;
+    for (rel, path) in workspace_files(root, directory, workspace) {
+        let Some(Some((tree, text))) = trees.get(&path) else {
+            skipped += 1;
+            continue;
+        };
+        let mut found = Vec::new();
+        find_in_tree(
+            tree.as_array().unwrap_or(&[]),
+            &mut Vec::new(),
+            name,
+            substring,
+            filter,
+            &mut found,
+        );
+        for item in found {
+            matches.push((rel.clone(), text, item));
+        }
+    }
+    let mut lines = vec![format!(
+        "{} {}",
+        matches.len(),
+        if matches.len() == 1 {
+            "match"
+        } else {
+            "matches"
+        }
+    )];
+    for (path, text, item) in matches.iter().take(max) {
+        let formatted = format_found(path, text, std::slice::from_ref(item), 1, body);
+        lines.extend(formatted.lines().skip(1).map(str::to_owned));
+    }
+    if matches.len() > max {
+        lines.push(format!(
+            "… {} more matches not shown; narrow with path or kind",
+            matches.len() - max
+        ));
+    }
+    if skipped > 0 {
+        lines.push(format!("{skipped} files could not be read from the server"));
+    }
+    if workspace.as_array().is_some_and(|a| a.len() == 128) {
+        lines.push("the server's limit was reached; narrow with path".into());
+    }
+    lines.join("\n")
+}
+
+fn character_column(line: &str, position: u64, encoding: &str) -> usize {
+    let mut units = 0u64;
+    let mut count = 0usize;
+    for c in line.chars() {
+        let width = if encoding == "utf-8" {
+            c.len_utf8()
+        } else {
+            c.len_utf16()
+        } as u64;
+        if units.saturating_add(width) > position {
+            break;
+        }
+        units += width;
+        count += 1;
+    }
+    count + 1
+}
+#[allow(clippy::too_many_arguments)]
+fn format_diagnostics(
+    path: &str,
+    text: &str,
+    encoding: &str,
+    pulled: &[Value],
+    pushed: &[Value],
+    errors_only: bool,
+    flycheck: crate::lsp::Flycheck,
+) -> String {
+    let mut seen = BTreeSet::new();
+    let mut entries = Vec::new();
+    for item in pulled.iter().chain(pushed) {
+        let severity = number(item.get("severity"));
+        if severity != 1 && (severity != 2 || errors_only) {
+            continue;
+        }
+        let Some(message) = item.str_at("message") else {
+            continue;
+        };
+        let Some(start) = item.get("range").and_then(|r| r.get("start")) else {
+            continue;
+        };
+        let line = number(start.get("line"));
+        let character = number(start.get("character"));
+        if !seen.insert((line, character, severity, message.to_owned())) {
+            continue;
+        }
+        let code = match item.get("code") {
+            Some(Value::Str(s)) => Some(s.clone()),
+            Some(Value::Num(n)) => Some(n.to_string()),
+            _ => None,
+        };
+        entries.push((line, character, severity, message, code));
+    }
+    entries.sort_by_key(|e| (e.0, e.1));
+    let errors = entries.iter().filter(|e| e.2 == 1).count();
+    let warnings = entries.len() - errors;
+    let count =
+        |n, singular: &str, plural: &str| format!("{n} {}", if n == 1 { singular } else { plural });
+    let counts = if errors_only {
+        if errors == 0 {
+            "no errors".into()
+        } else {
+            count(errors, "error", "errors")
+        }
+    } else if entries.is_empty() {
+        "no errors or warnings".into()
+    } else {
+        format!(
+            "{}, {}",
+            count(errors, "error", "errors"),
+            count(warnings, "warning", "warnings")
+        )
+    };
+    let status = match flycheck {
+        crate::lsp::Flycheck::Finished => "finished",
+        crate::lsp::Flycheck::Running => "still running",
+        crate::lsp::Flycheck::NotRun => "not run",
+    };
+    let mut output = vec![format!(
+        "{path}: {counts} (rust-analyzer; cargo check {status})"
+    )];
+    let lines: Vec<_> = text.lines().collect();
+    for (line, character, severity, message, code) in entries.iter().take(200) {
+        let source = usize::try_from(*line)
+            .ok()
+            .and_then(|n| lines.get(n))
+            .copied()
+            .unwrap_or("");
+        let column = character_column(source, *character, encoding);
+        let message: String = message
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(300)
+            .collect();
+        let code = code
+            .as_ref()
+            .map_or_else(String::new, |c| format!(" [{c}]"));
+        output.push(format!(
+            "  {} {}:{column} {message}{code}",
+            if *severity == 1 { 'E' } else { 'W' },
+            line.saturating_add(1)
+        ));
+    }
+    if entries.len() > 200 {
+        output.push(format!("… {} more not shown", entries.len() - 200));
+    }
+    output.join("\n")
+}
 fn bool_arg(args: Option<&Value>, key: &str) -> Result<bool, String> {
     match args.and_then(|v| v.get(key)) {
         None => Ok(false),
@@ -1085,6 +1413,100 @@ mod tests {
 
     fn parse(s: &str) -> Value {
         crate::json::parse(s).unwrap()
+    }
+
+    #[test]
+    fn directory_merge_and_limits() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = root.join("src");
+        let a = dir.join("a.rs");
+        let b = dir.join("b.rs");
+        let other = root.join("else.rs");
+        let outside = root.parent().unwrap().join("outside.rs");
+        let locations: Vec<_> = [&b, &a, &other, &outside, &dir.join("x.txt")]
+            .iter()
+            .map(|p| {
+                crate::lsp::obj(vec![(
+                    "location",
+                    crate::lsp::obj(vec![("uri", crate::lsp::s(&crate::lsp::uri(p)))]),
+                )])
+            })
+            .collect();
+        let workspace = Value::Arr(locations.clone());
+        let tree =
+            parse(r#"[{"name":"foo","kind":12,"range":{"start":{"line":0},"end":{"line":0}}}]"#);
+        let mut trees = BTreeMap::new();
+        trees.insert(a.clone(), Some((tree.clone(), "fn foo() {}".into())));
+        trees.insert(b.clone(), Some((tree, "fn foo() {}".into())));
+        let output = format_directory(root, &dir, &workspace, &trees, "foo", false, None, 1, true);
+        assert!(output.starts_with("2 matches\nsrc/a.rs:1 function foo 1\n<<<"));
+        assert!(output.contains("… 1 more matches not shown"));
+        trees.insert(b, None);
+        let output = format_directory(
+            root,
+            &dir,
+            &Value::Arr(vec![locations[0].clone(); 128]),
+            &trees,
+            "foo",
+            false,
+            None,
+            20,
+            false,
+        );
+        assert!(output.contains("1 files could not be read from the server"));
+        assert!(output.ends_with("the server's limit was reached; narrow with path"));
+    }
+
+    #[test]
+    fn diagnostic_rendering() {
+        use crate::lsp::Flycheck;
+        assert_eq!(character_column("aé𝄞z", 7, "utf-8"), 4);
+        assert_eq!(character_column("aé𝄞z", 4, "utf-16"), 4);
+        assert_eq!(character_column("aé𝄞z", 999, "utf-8"), 5);
+        let error = parse(
+            r#"{"range":{"start":{"line":1,"character":0}},"severity":1,"message":"bad\nmore","code":"E0308"}"#,
+        );
+        let warning = parse(
+            r#"{"range":{"start":{"line":0,"character":7}},"severity":2,"message":"warning","code":42}"#,
+        );
+        let hint =
+            parse(r#"{"range":{"start":{"line":0,"character":0}},"severity":3,"message":"hint"}"#);
+        let output = format_diagnostics(
+            "a.rs",
+            "aé𝄞z\nx",
+            "utf-8",
+            &[error.clone(), warning.clone(), hint],
+            std::slice::from_ref(&error),
+            false,
+            Flycheck::Finished,
+        );
+        assert_eq!(
+            output,
+            "a.rs: 1 error, 1 warning (rust-analyzer; cargo check finished)\n  W 1:4 warning [42]\n  E 2:1 bad [E0308]"
+        );
+        let output = format_diagnostics(
+            "a.rs",
+            "",
+            "utf-16",
+            &[warning, error],
+            &[],
+            true,
+            Flycheck::Running,
+        );
+        assert!(output.starts_with("a.rs: 1 error (rust-analyzer; cargo check still running)"));
+        assert_eq!(
+            format_diagnostics("a.rs", "", "utf-16", &[], &[], false, Flycheck::NotRun),
+            "a.rs: no errors or warnings (rust-analyzer; cargo check not run)"
+        );
+        assert!(
+            format_diagnostics("a.rs", "", "utf-16", &[], &[], true, Flycheck::NotRun)
+                .contains("no errors (")
+        );
+        let many: Vec<_> = (0..201).map(|n| parse(&format!(r#"{{"range":{{"start":{{"line":{n},"character":0}}}},"severity":1,"message":"bad"}}"#))).collect();
+        assert!(
+            format_diagnostics("a", "", "utf-8", &many, &[], false, Flycheck::NotRun)
+                .ends_with("… 1 more not shown")
+        );
     }
 
     #[test]
