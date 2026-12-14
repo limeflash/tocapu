@@ -426,7 +426,7 @@ pub fn run(o: &Options) -> Result<(), String> {
     let started = Instant::now();
     restore(o)?;
     let _guard = Restore(o);
-    let baseline = if ["c2", "c3"].contains(&o.command.as_str()) {
+    let baseline = if ["c2", "c3", "c4"].contains(&o.command.as_str()) {
         build(o)?
     } else {
         None
@@ -448,6 +448,7 @@ pub fn run(o: &Options) -> Result<(), String> {
                 }
             }
         }
+        "c4" => rename_roundtrips(&mut c, o, &mut r, baseline.as_ref())?,
         "c4b" => diagnostic_edits(&mut c, o, &mut r)?,
         "c3" => {
             let all = candidates(&mut c, o, false, true)?;
@@ -549,6 +550,183 @@ pub fn run(o: &Options) -> Result<(), String> {
     }
     r.print(o, started)?;
     tasks::finish(&mut c);
+    Ok(())
+}
+
+fn identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+fn fresh_name(name: &str, lang: &str, n: usize) -> String {
+    if matches!(lang, "go" | "typescript") {
+        format!("{name}Tocapu{n}")
+    } else {
+        format!("{name}_tocapu{n}")
+    }
+}
+fn renamed_path(path: &str, fresh: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((parent, _)) => format!("{parent}/{fresh}"),
+        None => fresh.to_owned(),
+    }
+}
+fn status(o: &Options) -> Result<Vec<String>, String> {
+    let output = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&o.dir)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err("git status failed".into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| {
+            !line
+                .get(3..)
+                .unwrap_or("")
+                .trim_matches('"')
+                .replace('\\', "/")
+                .starts_with(".serena/")
+        })
+        .map(str::to_owned)
+        .collect())
+}
+fn rename_roundtrips(
+    c: &mut Client,
+    o: &Options,
+    r: &mut Report,
+    baseline: Option<&(Option<i32>, usize, String)>,
+) -> Result<(), String> {
+    let mut all = Vec::new();
+    for file in correctness::files(o)? {
+        let symbols = serena::tocapu_overview(&call(c, "symbols", &file, "", "", None)?)?;
+        for symbol in symbols {
+            if [
+                "Function",
+                "Method",
+                "Struct",
+                "Class",
+                "Interface",
+                "Enum",
+                "Field",
+                "Property",
+            ]
+            .contains(&symbol.kind.as_str())
+            {
+                all.push((file.clone(), symbol));
+            }
+        }
+    }
+    let mut done = 0;
+    let mut build_fail = 0;
+    let mut round_fail = 0;
+    let mut largest = (0usize, 0usize);
+    for index in order(all.len(), o.count) {
+        if done >= o.count {
+            break;
+        }
+        let (file, symbol) = &all[index];
+        let old = symbol.path.rsplit('/').next().unwrap_or("");
+        if !identifier(old)
+            || old.starts_with("__")
+            || old.starts_with("test")
+            || old.starts_with("Test")
+            || symbol.path.contains(" for ")
+            || [
+                "main", "new", "init", "default", "fmt", "drop", "next", "String", "Error",
+            ]
+            .contains(&old)
+        {
+            r.skipped += 1;
+            continue;
+        }
+        let path = format!("/{}", symbol.path);
+        let f = match call(c, "find", file, &path, "", None).and_then(|s| found(&s)) {
+            Ok(f) => f,
+            Err(_) => {
+                r.skipped += 1;
+                continue;
+            }
+        };
+        done += 1;
+        let fresh = fresh_name(old, o.repo.lang, done);
+        let (answer, elapsed) =
+            tasks::timed(|| call(c, "rename", file, &path, &fresh, Some(f.name_line)));
+        r.times.push(elapsed);
+        let answer = match answer {
+            Ok(a) => a,
+            Err(e) if e.starts_with("not renamed") => {
+                r.refusals.push(format!("{file}\t{path}\t{e}"));
+                continue;
+            }
+            Err(e) => {
+                r.failures.push(format!("{file}\t{path}\t{e}"));
+                restore(o)?;
+                continue;
+            }
+        };
+        let words: Vec<_> = answer
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect();
+        if let Some(i) = words.iter().position(|w| *w == "edits")
+            && i > 0
+            && i + 2 < words.len()
+            && let (Ok(edits), Ok(files)) =
+                (words[i - 1].parse::<usize>(), words[i + 2].parse::<usize>())
+            && edits > largest.0
+        {
+            largest = (edits, files);
+        }
+        let built = build(o)?;
+        let same = match (baseline, built.as_ref()) {
+            (Some(a), Some(b)) => (a.0, a.1) == (b.0, b.1),
+            (None, None) => true,
+            _ => false,
+        };
+        let mut problems = Vec::new();
+        if !same {
+            build_fail += 1;
+            problems.push(format!(
+                "build differs: {}",
+                built
+                    .as_ref()
+                    .map(|b| b.2.lines().take(10).collect::<Vec<_>>().join(" | "))
+                    .unwrap_or_default()
+            ));
+        }
+        let back = renamed_path(&path, &fresh);
+        let (back_result, elapsed) = tasks::timed(|| call(c, "rename", file, &back, old, None));
+        r.times.push(elapsed);
+        let dirty = status(o)?;
+        let round_ok = back_result.is_ok() && dirty.is_empty();
+        if !round_ok {
+            round_fail += 1;
+            problems.push(format!(
+                "round trip: {}",
+                back_result
+                    .err()
+                    .unwrap_or_else(|| dirty.first().cloned().unwrap_or_default())
+            ));
+            restore(o)?;
+        }
+        if same && round_ok {
+            r.passed += 1;
+        } else {
+            r.failures
+                .push(format!("{file}\t{path}\t{}", problems.join("; ")));
+        }
+    }
+    println!(
+        "Build failures: {build_fail}; round trip failures: {round_fail}; largest rename: {} edits in {} files",
+        largest.0, largest.1
+    );
     Ok(())
 }
 
@@ -795,7 +973,7 @@ fn fidelity(c: &mut Client, o: &Options, r: &mut Report) -> Result<(), String> {
     Ok(())
 }
 fn stale(c: &mut Client, o: &Options, r: &mut Report) -> Result<(), String> {
-    let mut counts = [[0usize; 2]; 4];
+    let mut counts = [[0usize; 2]; 5];
     let path = o.dir.join(&o.file);
     for round in 0..o.runs {
         restore(o)?;
@@ -947,25 +1125,82 @@ fn stale(c: &mut Client, o: &Options, r: &mut Report) -> Result<(), String> {
                 ));
             }
         }
+        if let Some((other, _)) = refs.iter().find(|(file, _)| file != &o.file) {
+            restore(o)?;
+            let _ = call(c, "symbols", &o.file, "", "", None)?;
+            let _ = call(c, "find", &o.file, &o.symbol, "", None)?;
+            let _ = call(c, "references", &o.file, &o.symbol, "", None)?;
+            let p = o.dir.join(other);
+            let bytes = std::fs::read(&p).map_err(|e| e.to_string())?;
+            let mut changed = Vec::new();
+            for _ in 0..3 {
+                changed.extend_from_slice(marker.as_bytes());
+                changed.push(b'\n');
+            }
+            changed.extend_from_slice(&bytes);
+            std::fs::write(&p, &changed).map_err(|e| e.to_string())?;
+            let old = o.symbol.rsplit('/').next().unwrap_or(&o.symbol);
+            let fresh = fresh_name(old, o.repo.lang, round + 1);
+            let first = call(c, "rename", &o.file, &o.symbol, &fresh, None);
+            let second = if first.is_ok() {
+                call(
+                    c,
+                    "rename",
+                    &o.file,
+                    &renamed_path(&o.symbol, &fresh),
+                    old,
+                    None,
+                )
+            } else {
+                Err("first rename failed".into())
+            };
+            let dirty = status(o)?;
+            let ok = first.is_ok()
+                && second.is_ok()
+                && std::fs::read(&p).is_ok_and(|b| b == changed)
+                && dirty.iter().all(|line| {
+                    line.get(3..)
+                        .unwrap_or("")
+                        .trim_matches('"')
+                        .replace('\\', "/")
+                        == *other
+                });
+            counts[4][usize::from(!ok)] += 1;
+            if !ok {
+                r.failures.push(format!(
+                    "{other}\t{}\trename round trip: {first:?}; {second:?}; {dirty:?}",
+                    o.symbol
+                ));
+            }
+        }
     }
-    for (i, name) in ["outline", "references", "replace", "closed"]
+    for (i, name) in ["outline", "references", "replace", "closed", "rename"]
         .iter()
         .enumerate()
     {
-        if i == 3 && counts[i] == [0, 0] {
-            println!("closed file: not run")
+        if i >= 3 && counts[i] == [0, 0] {
+            println!("{name}: not run")
         } else {
             println!("{name}: passed {}, failed {}", counts[i][0], counts[i][1]);
         }
         r.passed += counts[i][0];
     }
-    println!("rename within the same second: not run (rename is step 5)");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rename_helpers() {
+        assert!(identifier("Name_12"));
+        assert!(!identifier("1name"));
+        assert!(!identifier("na-me"));
+        assert_eq!(fresh_name("Name", "rust", 2), "Name_tocapu2");
+        assert_eq!(fresh_name("Name", "go", 2), "NameTocapu2");
+        assert_eq!(renamed_path("/A/old", "new"), "/A/new");
+        assert_eq!(renamed_path("old", "new"), "new");
+    }
     #[test]
     fn parse_found() {
         let f = found("1 match\na.rs:3 function f 2-4\n<<<\nfn f() {\n}\n>>>").unwrap();

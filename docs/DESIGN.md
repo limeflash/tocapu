@@ -891,6 +891,8 @@ Stated plainly, so that nobody builds on them as facts. Each has the step of §9
 
 **Settled at step 4b (`bench/results/2026-12-14-windows/step4b.md`):** `replace_symbol` and `insert` report new errors as §3.6 says; `c4b` passes on the five repositories and C1 to C3 still pass. gopls pushes are matched by version (late pushes for older versions exist); of errors with the same text, those inside the edited lines are the new ones. Reading typescript-language-server's pushes cost 1.6 to 3.7 s an edit (no version, no end mark, nothing published for a clean file), so diagnostics for TypeScript are asked from tsserver through `typescript.tsserverRequest` (0.06 to 0.19 s), which replaces the push row of the table in §3.6. **Open:** errors an edit causes in other files.
 
+**Settled at step 5 (`bench/results/2026-12-14-windows/step5.md`):** `rename` exists; C4 passes for 145 of 150 symbols on five repositories, with 3 refusals by the servers and 2 failures where tsserver renamed an override of a built-in member (`toString`, `message`) and the tool reported the new errors; the rename half of C6 passes. The dependency-directory check applies to the path below the session root only.
+
 **Not run at all**
 1. **Python.** No Python language server was probed. All of §4.4, the Python rows of §1.5, §3.5 and §3.6, and the claim that pyright waits for the `workspace/configuration` answer are from reading source. (Step 3.)
 2. **macOS.** Every measurement and probe was on Windows 11. The daemon start through `setsid`, the socket path and peer check, the environment of a Dock-started agent, quarantine and signing of the binary are from documentation and general knowledge. (Steps 0, 6, 7.)

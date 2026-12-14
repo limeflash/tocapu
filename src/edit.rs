@@ -172,6 +172,43 @@ fn position_byte(text: &str, lines: &[Line], pos: Position, encoding: &str) -> O
     Some(line.start + offset)
 }
 
+#[derive(Clone, Debug)]
+pub struct TextEdit {
+    pub range: Range,
+    pub new_text: String,
+}
+
+pub fn range_bytes(text: &str, range: Range, encoding: &str) -> Result<(usize, usize), String> {
+    let lines = split_lines(text);
+    let start =
+        position_byte(text, &lines, range.start, encoding).ok_or("position outside file")?;
+    let end = position_byte(text, &lines, range.end, encoding).ok_or("position outside file")?;
+    if start > end {
+        return Err("invalid range".into());
+    }
+    Ok((start, end))
+}
+
+pub fn apply_text_edits(text: &str, edits: &[TextEdit], encoding: &str) -> Result<String, String> {
+    let mut ranges = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let (start, end) = range_bytes(text, edit.range, encoding)?;
+        ranges.push((start, end, &edit.new_text));
+    }
+    ranges.sort_by_key(|(start, end, _)| (*start, *end));
+    if ranges
+        .windows(2)
+        .any(|w| w[0].1 > w[1].0 || w[0].0 == w[1].0)
+    {
+        return Err("overlapping edits".into());
+    }
+    let mut result = text.to_owned();
+    for (start, end, replacement) in ranges.into_iter().rev() {
+        result.replace_range(start..end, replacement);
+    }
+    Ok(result)
+}
+
 fn pos_cmp(a: Position, b: Position) -> std::cmp::Ordering {
     (a.line, a.character).cmp(&(b.line, b.character))
 }
@@ -975,6 +1012,37 @@ fn inserted_span(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_edits_encoding_overlap_and_endings() {
+        let edit = |start, end, replacement: &str| TextEdit {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: start,
+                },
+                end: Position {
+                    line: 0,
+                    character: end,
+                },
+            },
+            new_text: replacement.into(),
+        };
+        let input = "é😀 foo foo\r\nsecond\r\n";
+        let edits = [edit(4, 7, "bar"), edit(8, 11, "baz")];
+        assert_eq!(
+            apply_text_edits(input, &edits, "utf-16").unwrap(),
+            "é😀 bar baz\r\nsecond\r\n"
+        );
+        let edits = [edit(7, 10, "bar"), edit(11, 14, "baz")];
+        assert_eq!(
+            apply_text_edits(input, &edits, "utf-8").unwrap(),
+            "é😀 bar baz\r\nsecond\r\n"
+        );
+        assert!(apply_text_edits(input, &[edit(4, 8, "x"), edit(7, 11, "y")], "utf-16").is_err());
+        assert!(range_bytes(input, edits[0].range, "utf-16").is_ok());
+        assert!(range_bytes(input, edit(2, 3, "x").range, "utf-16").is_err());
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn pos(line: u64, character: u64) -> Position {

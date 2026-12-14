@@ -587,6 +587,30 @@ impl Client {
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Stopped),
         }
     }
+    pub fn rename_request(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, Error> {
+        for attempt in 0..=3 {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            if timeout.is_zero() {
+                return Err(Error::Timeout);
+            }
+            let result = self.request(method, params.clone(), timeout);
+            if matches!(result, Err(Error::Rpc(-32801 | -32802, _))) && attempt < 3 {
+                let pause = Duration::from_millis(200);
+                if deadline.saturating_duration_since(Instant::now()) < pause {
+                    return Err(Error::Timeout);
+                }
+                std::thread::sleep(pause);
+            } else {
+                return result;
+            }
+        }
+        Err(Error::Timeout)
+    }
     pub fn open(&self, path: &Path, text: &str) -> Result<bool, Error> {
         let mut docs = lock(&self.docs);
         let uri = s(&uri(path));

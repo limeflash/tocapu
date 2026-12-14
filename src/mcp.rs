@@ -280,6 +280,10 @@ fn handle_with(line: &str, tools: Option<&crate::tools::Tools>) -> Option<String
                 tools
                     .map(|t| t.replace_symbol(params.and_then(|p| p.get("arguments"))))
                     .unwrap_or_else(|| Err(String::new()))
+            } else if name == "rename" && tools.is_some() {
+                tools
+                    .map(|t| t.rename(params.and_then(|p| p.get("arguments"))))
+                    .unwrap_or_else(|| Err(String::new()))
             } else if name == "insert" && tools.is_some() {
                 tools
                     .map(|t| t.insert(params.and_then(|p| p.get("arguments"))))

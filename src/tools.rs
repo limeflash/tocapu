@@ -584,6 +584,206 @@ impl Tools {
             max,
         ))
     }
+    pub fn rename(&self, args: Option<&Value>) -> Result<String, String> {
+        let name = args
+            .and_then(|v| v.str_at("name"))
+            .ok_or("name must be a string")?;
+        let raw = args
+            .and_then(|v| v.str_at("path"))
+            .ok_or("path must be a string")?;
+        let new_name = args
+            .and_then(|v| v.str_at("new_name"))
+            .ok_or("new_name must be a string")?;
+        if new_name.is_empty() || new_name.chars().any(char::is_whitespace) {
+            return Err("new_name must be non-empty and contain no whitespace".into());
+        }
+        let line = if args.and_then(|v| v.get("line")).is_some() {
+            Some(positive_arg(args, "line", 1)? as u64)
+        } else {
+            None
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let _guard = lock(&self.writes);
+        let root = self.root.as_ref().map_err(Clone::clone)?;
+        let file = checked_path(root, raw)?;
+        let language = file_language(&file)?;
+        let (_, text) = crate::edit::read_source(&file)?;
+        let (server, _) = server_root(&file, root, language);
+        let client = self
+            .client(&server, language, deadline)
+            .map_err(|e| e.to_string())?;
+        client.open(&file, &text).map_err(|e| e.to_string())?;
+        let tree = normalize_symbols(
+            client.symbols(&file, deadline).map_err(|e| e.to_string())?,
+            language,
+        );
+        let encoding = lock(&client.encoding).clone();
+        let mut found = Vec::new();
+        find_in_tree(
+            tree.as_array().unwrap_or(&[]),
+            &mut Vec::new(),
+            name,
+            false,
+            None,
+            &mut found,
+            language,
+            &encoding,
+        );
+        let selected = select_candidate(&found, name, raw, line)?;
+        client.wait_loaded(deadline)?;
+        client.sync_open().map_err(|e| e.to_string())?;
+        let (_, text) = crate::edit::read_source(&file)?;
+        client.open(&file, &text).map_err(|e| e.to_string())?;
+        let selection = selected
+            .span
+            .as_ref()
+            .ok_or("not renamed: no selection range")?
+            .selection;
+        let (start, end) = crate::edit::range_bytes(&text, selection, &encoding)?;
+        let old_name = &text[start..end];
+        if old_name.is_empty() {
+            return Err("not renamed: empty selection".into());
+        }
+        let params = crate::lsp::obj(vec![
+            (
+                "textDocument",
+                crate::lsp::obj(vec![("uri", crate::lsp::s(&crate::lsp::uri(&file)))]),
+            ),
+            ("position", selected.position.clone()),
+        ]);
+        match client.rename_request("textDocument/prepareRename", params.clone(), deadline) {
+            Ok(Value::Null) => {
+                return Err("not renamed: the language server refuses to rename this".into());
+            }
+            Err(Error::Rpc(-32601, _)) | Ok(_) => {}
+            Err(Error::Rpc(_, message)) => return Err(format!("not renamed: {message}")),
+            Err(e) => return Err(format!("not renamed: {e}")),
+        }
+        let mut rename_params = match params {
+            Value::Obj(v) => v,
+            _ => unreachable!(),
+        };
+        rename_params.push(("newName".into(), crate::lsp::s(new_name)));
+        let rename_params = Value::Obj(rename_params);
+        let mut retry = false;
+        let mut files = loop {
+            let result = client
+                .rename_request("textDocument/rename", rename_params.clone(), deadline)
+                .map_err(|e| format!("not renamed: {e}"))?;
+            let files = rename_files(root, &client, &result, &encoding)?;
+            let mismatch = files.iter().find_map(|f| {
+                f.edits.iter().find_map(|e| {
+                    let (a, b) = crate::edit::range_bytes(&f.text, e.range, &encoding).ok()?;
+                    let actual = &f.text[a..b];
+                    if actual == old_name
+                        || (actual.contains(old_name)
+                            && actual.replace(old_name, new_name) == e.new_text)
+                    {
+                        None
+                    } else {
+                        Some((f, e))
+                    }
+                })
+            });
+            if let Some((f, e)) = mismatch {
+                if retry {
+                    return Err(format!(
+                        "not renamed: the language server's edit does not match {}:{}; nothing was changed",
+                        f.rel,
+                        e.range.start.line + 1
+                    ));
+                }
+                for f in &files {
+                    client
+                        .open(&f.file, &f.text)
+                        .map_err(|e| format!("not renamed: {e}"))?;
+                }
+                retry = true;
+            } else {
+                break files;
+            }
+        };
+        let mut before = Vec::new();
+        for f in files.iter().take(20) {
+            let pushes = push_count(&client, &f.file);
+            let sent = client
+                .open(&f.file, &f.text)
+                .map_err(|e| format!("not renamed: {e}"))?;
+            before.push(current_diagnostics(
+                &client, &f.file, language, sent, pushes, deadline,
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err("not renamed: deadline exceeded; nothing was changed".into());
+        }
+        let mut written = Vec::new();
+        for f in &files {
+            if let Err(e) = crate::edit::write_atomic(&f.file, f.bom, &f.new_text, &f.fingerprint) {
+                let mut restored = Vec::new();
+                let mut failed = Vec::new();
+                for previous in written.iter().rev() {
+                    let previous: &&RenameFile = previous;
+                    let result = crate::edit::fingerprint(&previous.file).and_then(|fp| {
+                        crate::edit::write_atomic(&previous.file, previous.bom, &previous.text, &fp)
+                            .map_err(|e| format!("{e:?}"))
+                    });
+                    if result.is_ok() {
+                        restored.push(previous.rel.clone());
+                    } else {
+                        failed.push(previous.rel.clone());
+                    }
+                }
+                let suffix = if failed.is_empty() {
+                    String::new()
+                } else {
+                    format!("; could not restore: {}", failed.join(", "))
+                };
+                return Err(format!(
+                    "not renamed: {}: {e:?}; restored: {}{suffix}",
+                    f.rel,
+                    restored.join(", ")
+                ));
+            }
+            written.push(f);
+        }
+        let mut after = Vec::new();
+        for (i, f) in files.iter_mut().enumerate() {
+            let pushes = push_count(&client, &f.file);
+            let sent = client.open(&f.file, &f.new_text).unwrap_or(false);
+            let _ = client.notify(
+                "textDocument/didSave",
+                crate::lsp::obj(vec![(
+                    "textDocument",
+                    crate::lsp::obj(vec![("uri", crate::lsp::s(&crate::lsp::uri(&f.file)))]),
+                )]),
+            );
+            if i < 20 {
+                after.push(current_diagnostics(
+                    &client, &f.file, language, sent, pushes, deadline,
+                ));
+            }
+        }
+        let count: usize = files.iter().map(|f| f.edits.len()).sum();
+        let mut listing = files
+            .iter()
+            .take(8)
+            .map(|f| format!("{} {}", f.rel, f.edits.len()))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if files.len() > 8 {
+            listing.push_str(&format!(" · … {} more", files.len() - 8));
+        }
+        let diagnostics = rename_diagnostics(language, &files, &before, &after);
+        Ok(format!(
+            "renamed {} → {}: {} edits in {} files\n  {}\n{}",
+            selected.path,
+            new_name,
+            count,
+            files.len(),
+            listing,
+            diagnostics
+        ))
+    }
     pub fn replace_symbol(&self, args: Option<&Value>) -> Result<String, String> {
         self.edit(args, false)
     }
@@ -1878,6 +2078,223 @@ fn positive_arg(args: Option<&Value>, key: &str, default: usize) -> Result<usize
         _ => Err(format!("{key} must be an integer of at least 1")),
     }
 }
+struct RenameFile {
+    file: PathBuf,
+    rel: String,
+    bom: bool,
+    text: String,
+    new_text: String,
+    fingerprint: crate::edit::Fingerprint,
+    edits: Vec<crate::edit::TextEdit>,
+}
+
+fn rename_files(
+    root: &Path,
+    client: &Client,
+    result: &Value,
+    encoding: &str,
+) -> Result<Vec<RenameFile>, String> {
+    let mut entries: Vec<(&str, Option<u64>, &[Value])> = Vec::new();
+    if let Some(changes) = result.get("documentChanges").and_then(Value::as_array) {
+        for change in changes {
+            if change.get("kind").is_some() {
+                return Err("not renamed: resource operation; nothing was changed".into());
+            }
+            let doc = change
+                .get("textDocument")
+                .ok_or("not renamed: invalid document edit; nothing was changed")?;
+            let uri = doc
+                .str_at("uri")
+                .ok_or("not renamed: missing URI; nothing was changed")?;
+            let version = match doc.get("version") {
+                Some(Value::Num(n)) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
+                Some(Value::Null) | None => None,
+                _ => {
+                    return Err(format!(
+                        "not renamed: {uri}: invalid version; nothing was changed"
+                    ));
+                }
+            };
+            let edits = change
+                .get("edits")
+                .and_then(Value::as_array)
+                .ok_or("not renamed: invalid edits; nothing was changed")?;
+            entries.push((uri, version, edits));
+        }
+    } else if let Some(Value::Obj(changes)) = result.get("changes") {
+        for (uri, edits) in changes {
+            entries.push((
+                uri,
+                None,
+                edits
+                    .as_array()
+                    .ok_or("not renamed: invalid edits; nothing was changed")?,
+            ));
+        }
+    }
+    if entries.is_empty() || entries.iter().all(|(_, _, edits)| edits.is_empty()) {
+        return Err("not renamed: the language server returned no edits".into());
+    }
+    let mut grouped: BTreeMap<PathBuf, RenameFile> = BTreeMap::new();
+    for (uri, version, edits) in entries {
+        let path = crate::lsp::decode_file_uri(uri)
+            .ok_or_else(|| format!("not renamed: {uri}: invalid file URI; nothing was changed"))?;
+        let fail = |reason: &str| {
+            format!(
+                "not renamed: {}: {reason}; nothing was changed",
+                path.display()
+            )
+        };
+        // Only the part below the session root counts: the project itself may live under a `target`.
+        let below = inside_root(root, &path).ok_or_else(|| fail("outside the project root"))?;
+        if below.split(['/', '\\']).any(|c| {
+            matches!(
+                c,
+                "node_modules" | "target" | "vendor" | ".venv" | "site-packages" | ".git"
+            )
+        }) {
+            return Err(fail("dependency or build directory"));
+        }
+        let file = checked_path(root, &path.to_string_lossy())
+            .map_err(|_| fail("outside the project root or inaccessible"))?;
+        let rel = relative(root, &file);
+        if let (Some(expected), Some(actual)) = (version, client.version(&file))
+            && expected != actual
+        {
+            return Err(fail("document version differs"));
+        }
+        if !grouped.contains_key(&file) {
+            if std::fs::metadata(&file)
+                .map_err(|e| fail(&e.to_string()))?
+                .permissions()
+                .readonly()
+            {
+                return Err(fail("read-only file"));
+            }
+            let fingerprint = crate::edit::fingerprint(&file).map_err(|e| fail(&e))?;
+            let (bom, text) = crate::edit::read_source(&file).map_err(|e| fail(&e))?;
+            if crate::edit::fingerprint(&file).map_err(|e| fail(&e))? != fingerprint {
+                return Err(fail("file changed while reading"));
+            }
+            grouped.insert(
+                file.clone(),
+                RenameFile {
+                    file: file.clone(),
+                    rel,
+                    bom,
+                    text,
+                    new_text: String::new(),
+                    fingerprint,
+                    edits: Vec::new(),
+                },
+            );
+        }
+        let item = grouped.get_mut(&file).expect("inserted above");
+        for edit in edits {
+            let range = edit
+                .get("range")
+                .and_then(strict_rename_range)
+                .ok_or_else(|| fail("invalid range"))?;
+            let new_text = edit
+                .str_at("newText")
+                .ok_or_else(|| fail("invalid replacement"))?
+                .to_owned();
+            item.edits.push(crate::edit::TextEdit { range, new_text });
+        }
+    }
+    let mut files = Vec::new();
+    for (_, mut f) in grouped {
+        if f.edits.is_empty() {
+            continue;
+        }
+        f.new_text = crate::edit::apply_text_edits(&f.text, &f.edits, encoding)
+            .map_err(|e| format!("not renamed: {}: {e}; nothing was changed", f.rel))?;
+        files.push(f);
+    }
+    Ok(files)
+}
+
+fn strict_rename_range(value: &Value) -> Option<crate::edit::Range> {
+    fn position(value: &Value) -> Option<crate::edit::Position> {
+        fn integer(value: Option<&Value>) -> Option<u64> {
+            match value {
+                Some(Value::Num(n))
+                    if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n < u64::MAX as f64 =>
+                {
+                    Some(*n as u64)
+                }
+                _ => None,
+            }
+        }
+        Some(crate::edit::Position {
+            line: integer(value.get("line"))?,
+            character: integer(value.get("character"))?,
+        })
+    }
+    Some(crate::edit::Range {
+        start: position(value.get("start")?)?,
+        end: position(value.get("end")?)?,
+    })
+}
+
+fn rename_diagnostics(
+    language: Lang,
+    files: &[RenameFile],
+    before: &[Option<Vec<Value>>],
+    after: &[Option<Vec<Value>>],
+) -> String {
+    if files.len() > 20 || before.iter().any(Option::is_none) {
+        return "diagnostics skipped: the state before the edit was not available in time".into();
+    }
+    if after.len() != files.len() || after.iter().any(Option::is_none) {
+        return format!(
+            "diagnostics not ready ({}); call diagnostics",
+            language.display()
+        );
+    }
+    let label = if language == Lang::Rust {
+        "rust-analyzer; cargo check not waited for"
+    } else {
+        language.display()
+    };
+    let mut lines = Vec::new();
+    for ((f, b), a) in files.iter().zip(before).zip(after) {
+        for error in new_errors(
+            b.as_deref().unwrap_or(&[]),
+            a.as_deref().unwrap_or(&[]),
+            None,
+        ) {
+            let line = number(
+                error
+                    .get("range")
+                    .and_then(|r| r.get("start"))
+                    .and_then(|s| s.get("line")),
+            ) + 1;
+            let message = error
+                .str_at("message")
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("");
+            lines.push(format!("  {}:{line}: {message}", f.rel));
+        }
+    }
+    if lines.is_empty() {
+        format!("no new errors ({label})")
+    } else {
+        format!(
+            "{} new errors ({label}):\n{}",
+            lines.len(),
+            lines
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    }
+}
+
 #[derive(Debug)]
 struct SymbolSpan {
     range: crate::edit::Range,
@@ -1948,6 +2365,27 @@ fn select_candidate<'a>(
 #[cfg(test)]
 mod references_tests {
     use super::*;
+    #[test]
+    fn rename_diagnostic_states() {
+        assert_eq!(
+            rename_diagnostics(Lang::Go, &[], &[], &[]),
+            "no new errors (gopls)"
+        );
+        assert!(rename_diagnostics(Lang::Go, &[], &[None], &[]).starts_with("diagnostics skipped"));
+    }
+    #[test]
+    fn rename_ranges_require_nonnegative_integers() {
+        let valid = crate::json::parse(
+            r#"{"start":{"line":0,"character":1},"end":{"line":0,"character":2}}"#,
+        )
+        .unwrap();
+        let invalid = crate::json::parse(
+            r#"{"start":{"line":-1,"character":1},"end":{"line":0,"character":2}}"#,
+        )
+        .unwrap();
+        assert!(strict_rename_range(&valid).is_some());
+        assert!(strict_rename_range(&invalid).is_none());
+    }
     fn found(path: &str, first: u64, last: u64) -> Found {
         Found {
             path: path.into(),
