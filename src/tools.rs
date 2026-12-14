@@ -205,6 +205,20 @@ impl Shared {
             client.stop();
         }
     }
+    pub fn status_text(&self) -> String {
+        lock(&self.servers)
+            .iter()
+            .map(|((root, lang), client)| {
+                format!(
+                    "{} {} {}",
+                    lang.display(),
+                    root.display(),
+                    client.status_text()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 pub struct Tools {
     root: Result<PathBuf, String>,

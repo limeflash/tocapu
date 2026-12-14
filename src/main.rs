@@ -16,7 +16,7 @@ fn main() {
     let Some(command) = args.next() else { usage() };
     let mut home = None;
     let mut started = None;
-    let mut life = 900;
+    let mut life = 600;
     let mut detach = false;
     let mut no_daemon = false;
     let mut project = None;
@@ -43,7 +43,7 @@ fn main() {
                         .unwrap_or_else(|_| usage()),
                 )
             }
-            Some("--life") if life == 900 => {
+            Some("--life") if life == 600 => {
                 life = args
                     .next()
                     .and_then(|s| s.to_str().and_then(|s| s.parse().ok()))
@@ -62,13 +62,13 @@ fn main() {
             std::process::exit(1)
         });
     let result = match command.to_str() {
-        Some("mcp") if started.is_none() && life == 900 && !detach => {
+        Some("mcp") if started.is_none() && life == 600 && !detach => {
             mcp::run(home, no_daemon, project)
         }
-        Some("probe") if !no_daemon && started.is_none() && life == 900 && !detach => {
+        Some("probe") if !no_daemon && started.is_none() && life == 600 && !detach => {
             tools::probe(&probe_file.unwrap_or_else(|| usage()), project, home)
         }
-        Some("daemon") if detach && started.is_none() && life == 900 => daemon::detach(&home),
+        Some("daemon") if detach && started.is_none() && life == 600 => daemon::detach(&home),
         Some("daemon")
             if !detach
                 && started
@@ -77,11 +77,11 @@ fn main() {
         {
             daemon::run(&home, started.as_deref().unwrap_or("direct"), life)
         }
-        Some("daemon-spawn") if started.is_none() && life == 900 && !detach => {
+        Some("daemon-spawn") if started.is_none() && life == 600 && !detach => {
             daemon::intermediate(&home)
         }
-        Some("status") if started.is_none() && life == 900 && !detach => daemon::status(&home),
-        Some("stop") if started.is_none() && life == 900 && !detach => daemon::stop(&home),
+        Some("status") if started.is_none() && life == 600 && !detach => daemon::status(&home),
+        Some("stop") if started.is_none() && life == 600 && !detach => daemon::stop(&home),
         _ => usage(),
     };
     if let Err(e) = result {

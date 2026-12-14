@@ -1,8 +1,13 @@
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
-    path::Path,
+    io::{self, BufReader, Write},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -23,7 +28,7 @@ pub fn log(home: &Path, file: &str, message: &str) {
         let _ = writeln!(f, "{} {message}", seconds());
     }
 }
-fn lock(home: &Path) -> io::Result<Option<File>> {
+pub fn lock(home: &Path) -> io::Result<Option<File>> {
     fs::create_dir_all(home)?;
     let f = OpenOptions::new()
         .read(true)
@@ -38,7 +43,7 @@ fn lock(home: &Path) -> io::Result<Option<File>> {
     }
 }
 pub fn run(home: &Path, started: &str, life: u64) -> Result<(), String> {
-    let Some(_lock) = lock(home).map_err(|e| e.to_string())? else {
+    let Some(lock_file) = lock(home).map_err(|e| e.to_string())? else {
         return Ok(());
     };
     fs::write(
@@ -59,60 +64,253 @@ pub fn run(home: &Path, started: &str, life: u64) -> Result<(), String> {
             std::process::id()
         ),
     );
-    let start = Instant::now();
-    loop {
-        if home.join("daemon.stop").exists() {
-            let _ = fs::remove_file(home.join("daemon.stop"));
-            log(home, "daemon.log", "stopped");
-            break;
+    let listener = crate::pipe::Listener::bind(home).map_err(|e| e.to_string())?;
+    let state = Arc::new(State {
+        home: home.to_path_buf(),
+        started: started.into(),
+        shared: Arc::new(crate::tools::Shared::new(home.to_path_buf())),
+        sessions: Mutex::new(HashMap::new()),
+        idle: Mutex::new(Instant::now()),
+        stopping: AtomicBool::new(false),
+        calls: Mutex::new(0),
+    });
+    let watcher = state.clone();
+    thread::spawn(move || {
+        while !watcher.stopping.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(100));
+            if watcher.sessions.lock().unwrap().is_empty()
+                && watcher.idle.lock().unwrap().elapsed() >= Duration::from_secs(life)
+            {
+                watcher.shutdown();
+            }
         }
-        if start.elapsed() >= Duration::from_secs(life) {
-            log(home, "daemon.log", "stub daemon life ended");
-            break;
+    });
+    while !state.stopping.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok(conn) if !state.stopping.load(Ordering::SeqCst) => {
+                let state = state.clone();
+                thread::spawn(move || serve_connection(conn, state));
+            }
+            Ok(_) => break,
+            Err(e) => log(home, "daemon.log", &format!("accept failed: {e}")),
         }
-        let tmp = home.join("daemon.heartbeat.tmp");
-        fs::write(&tmp, seconds().to_string())
-            .and_then(|_| fs::rename(&tmp, home.join("daemon.heartbeat")))
-            .map_err(|e| e.to_string())?;
-        thread::sleep(Duration::from_secs(2));
     }
+    drop(listener);
+    drop(lock_file);
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while *state.calls.lock().unwrap() != 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    state.shared.stop();
+    log(home, "daemon.log", "exit");
+    Ok(())
+}
+type Session = (Arc<crate::tools::Tools>, String);
+struct State {
+    home: PathBuf,
+    started: String,
+    shared: Arc<crate::tools::Shared>,
+    sessions: Mutex<HashMap<String, Session>>,
+    idle: Mutex<Instant>,
+    stopping: AtomicBool,
+    calls: Mutex<usize>,
+}
+impl State {
+    fn shutdown(&self) {
+        {
+            let _calls = self.calls.lock().unwrap();
+            self.stopping.store(true, Ordering::SeqCst);
+        }
+        let _ = crate::pipe::connect(&self.home, Duration::from_millis(100));
+    }
+}
+fn object(fields: Vec<(&str, crate::json::Value)>) -> crate::json::Value {
+    crate::json::Value::Obj(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
+}
+fn string(s: &str) -> crate::json::Value {
+    crate::json::Value::Str(s.into())
+}
+pub fn newer(a: &str, b: &str) -> bool {
+    let parse = |s: &str| {
+        s.split('.')
+            .map(|x| x.parse::<u64>().unwrap_or(0))
+            .collect::<Vec<_>>()
+    };
+    let mut a = parse(a);
+    let mut b = parse(b);
+    let len = a.len().max(b.len());
+    a.resize(len, 0);
+    b.resize(len, 0);
+    a > b
+}
+fn serve_connection(mut conn: crate::pipe::Conn, state: Arc<State>) {
+    use crate::{
+        json::{self, Value},
+        pipe,
+    };
+    let Ok(clone) = conn.try_clone() else { return };
+    let mut reader = BufReader::new(clone);
+    let Ok(Some(line)) = pipe::read_line(&mut reader) else {
+        return;
+    };
+    let Ok(hello) = json::parse(&line) else {
+        return;
+    };
+    let reply = |conn: &mut pipe::Conn, value: Value| {
+        let _ = pipe::send_line(conn, &json::to_string(&value));
+    };
+    if hello.get("hello") != Some(&Value::Num(1.0))
+        || newer(
+            hello.str_at("build").unwrap_or(""),
+            env!("CARGO_PKG_VERSION"),
+        )
+    {
+        log(&state.home, "daemon.log", "retire");
+        reply(
+            &mut conn,
+            object(vec![
+                ("retire", Value::Bool(true)),
+                ("build", string(env!("CARGO_PKG_VERSION"))),
+            ]),
+        );
+        state.shutdown();
+        return;
+    }
+    match hello.str_at("kind").unwrap_or("") {
+        "session" => {
+            let Some(id) = hello.str_at("session") else {
+                return;
+            };
+            let root: Result<PathBuf, String> = match hello.str_at("root") {
+                Some(root) => Ok(PathBuf::from(root)),
+                None => Err(hello
+                    .str_at("root_error")
+                    .unwrap_or("Please specify --project")
+                    .into()),
+            };
+            let description = root
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|e| e.clone());
+            let tools = Arc::new(crate::tools::Tools::for_session(root, state.shared.clone()));
+            state
+                .sessions
+                .lock()
+                .unwrap()
+                .insert(id.into(), (tools.clone(), description));
+            log(&state.home, "daemon.log", &format!("session opened {id}"));
+            reply(
+                &mut conn,
+                object(vec![
+                    ("ok", Value::Bool(true)),
+                    ("build", string(env!("CARGO_PKG_VERSION"))),
+                    ("pid", Value::Num(std::process::id() as f64)),
+                ]),
+            );
+            let _ = pipe::read_line(&mut reader);
+            let mut sessions = state.sessions.lock().unwrap();
+            if sessions
+                .get(id)
+                .is_some_and(|(current, _)| Arc::ptr_eq(current, &tools))
+            {
+                sessions.remove(id);
+            }
+            if sessions.is_empty() {
+                *state.idle.lock().unwrap() = Instant::now();
+            }
+            log(&state.home, "daemon.log", &format!("session closed {id}"));
+        }
+        "call" => {
+            let tools = state
+                .sessions
+                .lock()
+                .unwrap()
+                .get(hello.str_at("session").unwrap_or(""))
+                .map(|(tools, _)| tools.clone());
+            if let Some(tools) = tools {
+                {
+                    let mut calls = state.calls.lock().unwrap();
+                    if state.stopping.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    *calls += 1;
+                }
+                let result = tools.call(hello.str_at("tool").unwrap_or(""), hello.get("args"));
+                if result.is_err() {
+                    log(&state.home, "daemon.log", "call failed");
+                }
+                let failed = result.is_err();
+                let text = result.unwrap_or_else(|e| e);
+                reply(
+                    &mut conn,
+                    object(vec![
+                        ("text", string(&text)),
+                        ("error", Value::Bool(failed)),
+                    ]),
+                );
+                *state.calls.lock().unwrap() -= 1;
+            } else {
+                reply(
+                    &mut conn,
+                    object(vec![("unknown_session", Value::Bool(true))]),
+                );
+            }
+        }
+        "admin" => {
+            let text = if hello.str_at("cmd") == Some("stop") {
+                "daemon stopped".to_string()
+            } else {
+                let sessions = state
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(id, (_, root))| format!("{id} {root}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!(
+                    "build = {}\npid = {}\nstarted_by = {}\nsessions:\n{}\nservers:\n{}",
+                    env!("CARGO_PKG_VERSION"),
+                    std::process::id(),
+                    state.started,
+                    sessions,
+                    state.shared.status_text()
+                )
+            };
+            reply(&mut conn, object(vec![("text", string(&text))]));
+            if hello.str_at("cmd") == Some("stop") {
+                state.shutdown();
+            }
+        }
+        _ => (),
+    }
+}
+fn admin(home: &Path, cmd: &str) -> Result<(), String> {
+    use crate::{json, pipe};
+    let Ok(mut conn) = pipe::connect(home, Duration::from_millis(100)) else {
+        println!("no daemon");
+        return Ok(());
+    };
+    let mut reader = BufReader::new(conn.try_clone().map_err(|e| e.to_string())?);
+    let hello = object(vec![
+        ("hello", json::Value::Num(1.0)),
+        ("kind", string("admin")),
+        ("build", string(env!("CARGO_PKG_VERSION"))),
+        ("cmd", string(cmd)),
+    ]);
+    pipe::send_line(&mut conn, &json::to_string(&hello)).map_err(|e| e.to_string())?;
+    let line = pipe::read_line(&mut reader)
+        .map_err(|e| e.to_string())?
+        .ok_or("no daemon")?;
+    let answer = json::parse(&line).map_err(|e| e.to_string())?;
+    println!("{}", answer.str_at("text").unwrap_or("no daemon"));
     Ok(())
 }
 pub fn status(home: &Path) -> Result<(), String> {
-    let running = lock(home).map_err(|e| e.to_string())?.is_none();
-    println!(
-        "{}",
-        if running {
-            "daemon running"
-        } else {
-            "no daemon"
-        }
-    );
-    if let Ok(pid) = fs::read_to_string(home.join("daemon.pid")) {
-        print!("{pid}");
-    }
-    if let Ok(s) = fs::read_to_string(home.join("daemon.heartbeat"))
-        && let Ok(t) = s.trim().parse::<u64>()
-    {
-        println!("heartbeat age = {} seconds", seconds().saturating_sub(t));
-    }
-    if running { Ok(()) } else { Err(String::new()) }
+    admin(home, "status")
 }
 pub fn stop(home: &Path) -> Result<(), String> {
-    if lock(home).map_err(|e| e.to_string())?.is_some() {
-        println!("no daemon");
-        return Ok(());
-    }
-    fs::write(home.join("daemon.stop"), "").map_err(|e| e.to_string())?;
-    let until = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < until {
-        if lock(home).map_err(|e| e.to_string())?.is_some() {
-            println!("daemon stopped");
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    Err("daemon did not stop within 5 seconds".into())
+    admin(home, "stop")
 }
 fn spawn(home: &Path, args: &[&str]) -> io::Result<()> {
     let mut cmd = Command::new(std::env::current_exe()?);
@@ -220,5 +418,109 @@ pub fn ensure(home: &Path) {
     })();
     if let Err(e) = result {
         log(home, "front.log", &format!("daemon start failed: {e}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        json::{self, Value},
+        pipe,
+    };
+    #[test]
+    fn dotted_versions() {
+        assert!(newer("1.10", "1.9.9"));
+        assert!(!newer("1.0", "1.0.0"));
+        assert!(!newer("0.9", "1.0"));
+    }
+    #[test]
+    fn daemon_round_trip() {
+        let home = std::env::temp_dir().join(format!(
+            "tocapu-daemon-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&home).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let h = home.clone();
+        let daemon = thread::spawn(move || run(&h, "direct", 60).unwrap());
+        let until = Instant::now() + Duration::from_secs(5);
+        let connect = || loop {
+            if let Ok(c) = pipe::connect(&home, Duration::from_millis(50)) {
+                break c;
+            }
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(10));
+        };
+        let exchange = |conn: &mut pipe::Conn, value: Value| {
+            pipe::send_line(conn, &json::to_string(&value)).unwrap();
+            json::parse(
+                &pipe::read_line(&mut BufReader::new(conn.try_clone().unwrap()))
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let hello = |kind: &str| {
+            vec![
+                ("hello", Value::Num(1.0)),
+                ("kind", string(kind)),
+                ("build", string(env!("CARGO_PKG_VERSION"))),
+            ]
+        };
+        let mut session = connect();
+        let mut fields = hello("session");
+        fields.extend([
+            ("session", string("test")),
+            ("root", string(&home.to_string_lossy())),
+        ]);
+        assert_eq!(
+            exchange(&mut session, object(fields)).get("ok"),
+            Some(&Value::Bool(true))
+        );
+        let mut call = connect();
+        let mut fields = hello("call");
+        fields.extend([
+            ("session", string("test")),
+            ("tool", string("symbols")),
+            ("args", object(vec![])),
+        ]);
+        let answer = exchange(&mut call, object(fields));
+        assert_eq!(answer.get("error"), Some(&Value::Bool(true)));
+        assert!(answer.str_at("text").unwrap().contains("path"));
+        let mut call = connect();
+        let mut fields = hello("call");
+        fields.push(("session", string("missing")));
+        assert_eq!(
+            exchange(&mut call, object(fields)).get("unknown_session"),
+            Some(&Value::Bool(true))
+        );
+        let mut admin = connect();
+        let mut fields = hello("admin");
+        fields.push(("cmd", string("status")));
+        let answer = exchange(&mut admin, object(fields));
+        assert!(answer.str_at("text").unwrap().contains("test"));
+        assert!(answer.str_at("text").unwrap().contains("build"));
+        let mut newer = connect();
+        let fields = vec![
+            ("hello", Value::Num(1.0)),
+            ("kind", string("admin")),
+            ("build", string("999999.0.0")),
+        ];
+        assert_eq!(
+            exchange(&mut newer, object(fields)).get("retire"),
+            Some(&Value::Bool(true))
+        );
+        drop(session);
+        daemon.join().unwrap();
+        fs::remove_dir_all(home).unwrap();
     }
 }

@@ -1,12 +1,14 @@
 use crate::{
     daemon,
     json::{self, Value},
+    pipe,
 };
 use std::{
-    io::{self, BufRead, Write},
+    io::{self, BufRead, BufReader, Write},
     path::PathBuf,
     sync::{Arc, Mutex},
     thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const INSTRUCTIONS: &str = "Symbol-level reading and editing through language servers (Rust, TypeScript/JavaScript, Go, Python). Paths are relative to the project root. Read a symbol with find_symbol and body before replace_symbol. An error that says a server is still loading means: call again.";
@@ -228,9 +230,13 @@ fn error(id: Value, code: i32, message: &str) -> String {
 }
 #[cfg(test)]
 fn handle(line: &str) -> Option<String> {
-    handle_with(line, None)
+    handle_with(line, None, None)
 }
-fn handle_with(line: &str, tools: Option<&crate::tools::Tools>) -> Option<String> {
+fn handle_with(
+    line: &str,
+    tools: Option<&crate::tools::Tools>,
+    remote: Option<&Front>,
+) -> Option<String> {
     let v = match json::parse(line) {
         Ok(v) => v,
         Err(_) => return Some(error(Value::Null, -32700, "Parse error")),
@@ -262,6 +268,8 @@ fn handle_with(line: &str, tools: Option<&crate::tools::Tools>) -> Option<String
             let name = params.and_then(|p| p.str_at("name")).unwrap_or("");
             let result = if let Some(tools) = tools {
                 tools.call(name, params.and_then(|p| p.get("arguments")))
+            } else if let Some(front) = remote {
+                front.call(name, params.and_then(|p| p.get("arguments")))
             } else if TOOLS.iter().any(|t| t.name == name) {
                 Err(format!(
                     "tocapu {name}: not implemented in this build (step 1 of the plan: the front only)."
@@ -287,6 +295,121 @@ fn handle_with(line: &str, tools: Option<&crate::tools::Tools>) -> Option<String
         ("id", id),
         ("result", result),
     ])))
+}
+struct Front {
+    home: PathBuf,
+    id: String,
+    root: Result<PathBuf, String>,
+    session: Mutex<Option<pipe::Conn>>,
+}
+impl Front {
+    fn connect(&self) -> Result<pipe::Conn, String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut reason = String::from("daemon did not answer");
+        let mut started = false;
+        while Instant::now() < deadline {
+            match pipe::connect(&self.home, Duration::from_millis(20)) {
+                Ok(conn) => return Ok(conn),
+                Err(e) => reason = e.to_string(),
+            }
+            if !started
+                && daemon::lock(&self.home)
+                    .map_err(|e| {
+                        format!(
+                            "{e}; see {}; run `tocapu doctor`",
+                            self.home.join("logs/daemon.log").display()
+                        )
+                    })?
+                    .is_some()
+            {
+                started = true;
+                daemon::ensure(&self.home);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Err(format!(
+            "{reason}; see {}; run `tocapu doctor`",
+            self.home.join("logs/daemon.log").display()
+        ))
+    }
+    fn hello(&self, kind: &str) -> Vec<(&'static str, Value)> {
+        vec![
+            ("hello", Value::Num(1.0)),
+            ("kind", s(kind)),
+            ("build", s(env!("CARGO_PKG_VERSION"))),
+            ("session", s(&self.id)),
+        ]
+    }
+    fn establish(&self, force: bool) -> Result<(), String> {
+        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if session.is_some() && !force {
+            return Ok(());
+        }
+        *session = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut conn = self.connect()?;
+            let mut fields = self.hello("session");
+            match &self.root {
+                Ok(root) => fields.push(("root", s(&root.to_string_lossy()))),
+                Err(e) => fields.push(("root_error", s(e))),
+            }
+            pipe::send_line(&mut conn, &json::to_string(&obj(fields)))
+                .map_err(|e| e.to_string())?;
+            let mut reader = BufReader::new(conn.try_clone().map_err(|e| e.to_string())?);
+            let line = pipe::read_line(&mut reader)
+                .map_err(|e| e.to_string())?
+                .ok_or("daemon closed session")?;
+            let answer = json::parse(&line).map_err(|e| e.to_string())?;
+            if answer.get("retire") == Some(&Value::Bool(true))
+                && daemon::newer(
+                    answer.str_at("build").unwrap_or(""),
+                    env!("CARGO_PKG_VERSION"),
+                )
+            {
+                return Err("tocapu was updated; restart this session".into());
+            }
+            if answer.get("retire") == Some(&Value::Bool(true)) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            if answer.get("ok") != Some(&Value::Bool(true)) {
+                return Err("daemon refused session".into());
+            }
+            *session = Some(conn);
+            return Ok(());
+        }
+    }
+    fn call(&self, name: &str, args: Option<&Value>) -> Result<String, String> {
+        self.establish(false)?;
+        let read = matches!(
+            name,
+            "symbols" | "find_symbol" | "references" | "diagnostics"
+        );
+        for attempt in 0..2 {
+            let mut conn = self.connect()?;
+            let mut fields = self.hello("call");
+            fields.push(("tool", s(name)));
+            fields.push(("args", args.cloned().unwrap_or(Value::Null)));
+            let answer = (|| -> Result<Value, String> {
+                pipe::send_line(&mut conn, &json::to_string(&obj(fields)))
+                    .map_err(|e| e.to_string())?;
+                let mut reader = BufReader::new(conn.try_clone().map_err(|e| e.to_string())?);
+                let line = pipe::read_line(&mut reader)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("daemon closed connection")?;
+                json::parse(&line).map_err(|e| e.to_string())
+            })();
+            match answer {
+                Ok(v) if v.get("unknown_session") == Some(&Value::Bool(true)) || v.get("retire") == Some(&Value::Bool(true)) => { if attempt == 0 { self.establish(true)?; continue; } return Err("daemon session unavailable".into()); }
+                Ok(v) => { let text = v.str_at("text").unwrap_or("invalid daemon response").to_string(); return if v.get("error") == Some(&Value::Bool(false)) { Ok(text) } else { Err(text) }; }
+                Err(_) if read && attempt == 0 => { self.establish(true)?; }
+                Err(_) if name == "rename" => return Err("some files may be renamed and others not; look at the working tree's diff".into()),
+                Err(_) => return Err("the daemon stopped during this edit. The file is either unchanged or completely changed, never half; read the symbol again.".into()),
+            }
+        }
+        Err("daemon stopped during call; call again".into())
+    }
 }
 fn log_request(home: &std::path::Path, line: &str) -> Option<String> {
     let v = match json::parse(line) {
@@ -330,7 +453,23 @@ fn log_request(home: &std::path::Path, line: &str) -> Option<String> {
     Some(method.into())
 }
 pub fn run(home: PathBuf, no_daemon: bool, project: Option<PathBuf>) -> Result<(), String> {
-    let tools = no_daemon.then(|| Arc::new(crate::tools::Tools::new(project, home.clone())));
+    let tools =
+        no_daemon.then(|| Arc::new(crate::tools::Tools::new(project.clone(), home.clone())));
+    let front = (!no_daemon).then(|| {
+        Arc::new(Front {
+            home: home.clone(),
+            id: format!(
+                "{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+            ),
+            root: crate::tools::session_root(project),
+            session: Mutex::new(None),
+        })
+    });
     let mut names: Vec<_> = std::env::vars_os()
         .map(|(k, _)| k.to_string_lossy().into_owned())
         .collect();
@@ -382,13 +521,16 @@ pub fn run(home: PathBuf, no_daemon: bool, project: Option<PathBuf>) -> Result<(
         };
         let method = log_request(&home, &line);
         if !no_daemon && method.as_deref() == Some("initialize") {
-            let h = home.clone();
-            thread::spawn(move || daemon::ensure(&h));
+            let front = front.clone().unwrap();
+            thread::spawn(move || {
+                let _ = front.establish(false);
+            });
         }
         let write = |line: String,
                      output: Arc<Mutex<io::Stdout>>,
-                     tools: Option<Arc<crate::tools::Tools>>| {
-            if let Some(reply) = handle_with(&line, tools.as_deref()) {
+                     tools: Option<Arc<crate::tools::Tools>>,
+                     front: Option<Arc<Front>>| {
+            if let Some(reply) = handle_with(&line, tools.as_deref(), front.as_deref()) {
                 let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = writeln!(out, "{reply}");
                 let _ = out.flush();
@@ -397,9 +539,10 @@ pub fn run(home: PathBuf, no_daemon: bool, project: Option<PathBuf>) -> Result<(
         if method.as_deref() == Some("tools/call") {
             let out = output.clone();
             let t = tools.clone();
-            threads.push(thread::spawn(move || write(line, out, t)));
+            let front = front.clone();
+            threads.push(thread::spawn(move || write(line, out, t, front)));
         } else {
-            write(line, output.clone(), tools.clone());
+            write(line, output.clone(), tools.clone(), front.clone());
         }
     }
     for t in threads {
@@ -414,6 +557,101 @@ pub fn run(home: PathBuf, no_daemon: bool, project: Option<PathBuf>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retries_reads_but_not_writes() {
+        for (tool, should_retry) in [("symbols", true), ("rename", false)] {
+            let home = std::env::temp_dir().join(format!(
+                "tocapu-retry-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&home).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let listener = pipe::Listener::bind(&home).unwrap();
+            let server = thread::spawn(move || {
+                let receive = |conn: &pipe::Conn| {
+                    pipe::read_line(&mut BufReader::new(conn.try_clone().unwrap()))
+                        .unwrap()
+                        .unwrap()
+                };
+                let mut session = listener.accept().unwrap();
+                assert!(receive(&session).contains("session"));
+                pipe::send_line(&mut session, r#"{"ok":true}"#).unwrap();
+                let call = listener.accept().unwrap();
+                assert!(receive(&call).contains(tool));
+                drop(call);
+                if should_retry {
+                    let mut next_session = listener.accept().unwrap();
+                    assert!(receive(&next_session).contains("session"));
+                    pipe::send_line(&mut next_session, r#"{"ok":true}"#).unwrap();
+                    let mut next_call = listener.accept().unwrap();
+                    assert!(receive(&next_call).contains(tool));
+                    pipe::send_line(&mut next_call, r#"{"text":"retried","error":false}"#).unwrap();
+                }
+            });
+            let front = Front {
+                home: home.clone(),
+                id: "retry-test".into(),
+                root: Ok(home.clone()),
+                session: Mutex::new(None),
+            };
+            let result = front.call(tool, None);
+            if should_retry {
+                assert_eq!(result.unwrap(), "retried");
+            } else {
+                assert!(result.unwrap_err().contains("working tree's diff"));
+            }
+            drop(front);
+            server.join().unwrap();
+            std::fs::remove_dir_all(home).unwrap();
+        }
+    }
+    #[test]
+    fn front_forwards_to_daemon() {
+        let home = std::env::temp_dir().join(format!(
+            "tocapu-front-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&home).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let h = home.clone();
+        let daemon_thread = thread::spawn(move || daemon::run(&h, "direct", 60).unwrap());
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(conn) = pipe::connect(&home, Duration::from_millis(20)) {
+                drop(conn);
+                break;
+            }
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let front = Front {
+            home: home.clone(),
+            id: "front-test".into(),
+            root: Ok(home.clone()),
+            session: Mutex::new(None),
+        };
+        assert!(front.call("symbols", None).unwrap_err().contains("path"));
+        daemon::stop(&home).unwrap();
+        drop(front);
+        daemon_thread.join().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
     #[test]
     fn schema() {
         let v = list();
