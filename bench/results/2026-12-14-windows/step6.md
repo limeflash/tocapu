@@ -59,6 +59,26 @@ Hand run of lifetimes (rust-analyzer, daemon with `--idle 6 --life 8`): a killed
 seconds; call again", then the next call works; an idle server is stopped while the session stays; after the
 session closes the daemon exits with code 0 and leaves no process.
 
+## Under the agents (the real daemon, 2026-12-15)
+
+Project `target/bench/repos/quipu`, a separate home (`target/bench/agent-home`), the server given per run as in
+step 1; no global configuration of any agent was changed. One prompt: `symbols` on `src/json.rs`, then
+`references` to `/parse`.
+
+| | Claude Code 2.1.346 | Codex 0.177.4 | Mistral Vibe 3.2.1 |
+|---|---|---|---|
+| Front started, session opened in the daemon | yes | yes | yes |
+| Tool calls answered through the daemon | **not run**: the CLI answered "OAuth session expired" before the model's turn | both (77 references in 27 files) | both, the same answers |
+| The front's end seen by the daemon | session closed | session closed (step 1: no end of input seen) | session closed |
+| Daemon and rust-analyzer alive after the agent exited | no server was started, so the daemon exited with its last session, as designed | **yes** (`status`: the server, no sessions) | **yes** |
+| Daemon started by | the front, through WMI | the front, through WMI | Codex's daemon reused; in a second run started by Vibe's front through WMI |
+
+- Vibe after Codex used the daemon Codex's front had started: one rust-analyzer for two agents.
+- Vibe, one prompt with `find_symbol` then `replace_symbol` on the same symbol: both calls went through one
+  front, so the seen-check passed and the replace was made (one line added, no new errors). Step 1's finding
+  stands in part: Vibe may start one more front only to list the tools, but the calls of one prompt share a
+  front. Whether a second prompt of an interactive session keeps that front was not tested.
+
 ## Found on the way
 
 - The pipe name used the standard hasher, which is not promised to be the same in every build; a front and a
@@ -73,8 +93,7 @@ session closes the daemon exits with code 0 and leaves no process.
 ## Not verified
 
 - **macOS**: nothing of the Unix side was run. The step's condition names both systems.
-- **The daemon surviving the end of a session under each agent**: step 1 showed it for the stub daemon under
-  Claude Code, Codex and Vibe; the real daemon was started through WMI here by the harness only. OpenCode never.
+- **Claude Code with the real daemon**: the model's turn did not run (expired login of the command-line client), so no tool call and no surviving server were seen under it. OpenCode: not installed. Agents started from desktop apps, and sessions ended by closing a window: not run.
 - **A second Windows account connecting to the pipe** (the test §6.2 asks for): needs a second account on the
   machine, which was not created.
 - A language server suspended (C8e); a server or the daemon killed while a read is in flight (the kills here
@@ -82,8 +101,6 @@ session closes the daemon exits with code 0 and leaves no process.
 - The version rule (`retire`) between two real builds, the limit of 6 servers with eviction, the "broken" state
   after three failures: unit tests only. M6 (update while sessions run) belongs to step 7.
 - Whether the two `conhost.exe` under the daemon ever show a window.
-- Vibe starts a new front for every call, so under Vibe every call is a new session and the seen-check refuses
-  each replace once (known since step 1; the owner chose to leave it).
 - ripgrep was not run through C7 to C9.
 
 Codex (gpt-6.1-terra, medium) wrote it in five rounds (the first stopped after the state split; transport,
