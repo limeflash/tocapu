@@ -320,7 +320,15 @@ fn admin(home: &Path, cmd: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .ok_or("no daemon")?;
     let answer = json::parse(&line).map_err(|e| e.to_string())?;
-    println!("{}", answer.str_at("text").unwrap_or("no daemon"));
+    let retired = answer.get("retire") == Some(&json::Value::Bool(true));
+    println!(
+        "{}",
+        answer.str_at("text").unwrap_or(if retired {
+            "daemon retired"
+        } else {
+            "no daemon"
+        })
+    );
     Ok(())
 }
 pub fn status(home: &Path) -> Result<(), String> {
@@ -330,10 +338,30 @@ pub fn restart(home: &Path) -> Result<(), String> {
     admin(home, "restart")
 }
 pub fn stop(home: &Path) -> Result<(), String> {
-    admin(home, "stop")
+    admin(home, "stop")?;
+    // Back only when the daemon has let go of its lock (it first finishes the calls it has), so that
+    // an update can delete the old program file.
+    let deadline = Instant::now() + Duration::from_secs(50);
+    while matches!(lock(home), Ok(None)) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+/// The program a daemon is started from. After an update this process runs from a file renamed to
+/// `tocapu.exe.old-<n>` (install.ps1); the daemon must be the new build beside it.
+fn program() -> io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let name = exe.file_name().unwrap_or_default().to_string_lossy();
+    if let Some((current, _)) = name.split_once(".old-") {
+        let beside = exe.with_file_name(current);
+        if beside.is_file() {
+            return Ok(beside);
+        }
+    }
+    Ok(exe)
 }
 fn spawn(home: &Path, args: &[&str]) -> io::Result<()> {
-    let mut cmd = Command::new(std::env::current_exe()?);
+    let mut cmd = Command::new(program()?);
     cmd.args(args)
         .arg("--home")
         .arg(home)
@@ -369,7 +397,7 @@ pub fn detach(_: &Path) -> Result<(), String> {
 #[cfg(windows)]
 fn start(home: &Path) -> Result<&'static str, String> {
     use std::os::windows::process::CommandExt;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = program().map_err(|e| e.to_string())?;
     let command = format!(
         "\"{}\" daemon --home \"{}\" --started-by wmi",
         exe.display(),

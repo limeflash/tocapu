@@ -79,6 +79,8 @@ fn main() {
                     .unwrap_or_else(|| usage())
             }
             Some("--detach") if !detach => detach = true,
+            // The install script says `stop --retire`; a stop already lets calls in flight finish.
+            Some("--retire") if command == "stop" => {}
             _ => usage(),
         }
     }
