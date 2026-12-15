@@ -33,7 +33,11 @@ impl Client {
                 let exe = std::env::var_os("TOCAPU_BENCH_SERENA").unwrap_or_else(|| {
                     std::env::home_dir()
                         .unwrap_or_default()
-                        .join(".local/bin/serena.exe")
+                        .join(if cfg!(windows) {
+                            ".local/bin/serena.exe"
+                        } else {
+                            ".local/bin/serena"
+                        })
                         .into()
                 });
                 let mut c = Command::new(exe);
