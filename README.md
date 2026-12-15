@@ -75,7 +75,7 @@ tocapu does not ship them; it finds the ones on your machine.
 |---|---|---|
 | Rust | rust-analyzer | `rustup component add rust-analyzer` |
 | Go | gopls | `go install golang.org/x/tools/gopls@latest` |
-| TypeScript, JavaScript | typescript-language-server | `npm install -g typescript-language-server typescript` |
+| TypeScript, JavaScript | typescript-language-server | `npm install -g typescript-language-server typescript@6` |
 | Python | basedpyright or pyright | `uv tool install basedpyright` |
 | TSX, JSX (React) | typescript-language-server | as TypeScript |
 | Vue | vue-language-server, with typescript-language-server | `npm install -g @vue/language-server` |

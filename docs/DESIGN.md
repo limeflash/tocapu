@@ -559,7 +559,7 @@ The daemon is an LSP client. This is the part every language shares; a new langu
 |---|---|
 | Server | typescript-language-server, with the TypeScript installed next to it |
 | Located | the global npm package: its directory from the `config`, else found from `npm root -g` by `doctor`. It is started as `node <package>/<bin from package.json>` `--stdio`, never through the `.cmd` file npm creates on Windows (Rust starts a `.cmd` through `cmd.exe`, with its quoting rules: **docs** https://doc.rust-lang.org/std/process/struct.Command.html#method.new) |
-| Install hint | `npm install -g typescript-language-server typescript` |
+| Install hint | `npm install -g typescript-language-server typescript@6` |
 | Probed | 5.1.3 with TypeScript 5.9.3 (the copy Serena installed), Node 22.22.2, Windows 11. The current release is 6.1.0 (**not verified** against it) |
 | Files | `.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs`; `languageId` `typescriptreact` and `javascriptreact` for `.tsx` and `.jsx` (S `CHANGELOG.md:225-231`: with the wrong id, JSX ranges were cut short) |
 

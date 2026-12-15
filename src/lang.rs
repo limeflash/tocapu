@@ -211,7 +211,7 @@ pub fn locate(language: Lang, root: &Path, home: &Path) -> Result<ServerCommand,
         Lang::Go => ("gopls", "go install golang.org/x/tools/gopls@latest"),
         Lang::TypeScript => (
             "typescript_server",
-            "npm install -g typescript-language-server typescript",
+            "npm install -g typescript-language-server typescript@6",
         ),
         Lang::Vue => ("vue_server", "npm install -g @vue/language-server"),
         Lang::Python => ("python_server", "uv tool install basedpyright"),
@@ -269,7 +269,7 @@ pub fn locate(language: Lang, root: &Path, home: &Path) -> Result<ServerCommand,
             let ts = locate(Lang::TypeScript, root, home)?;
             tsserver = ts.tsserver;
             if tsserver.is_none() {
-                return Err("typescript-language-server was not found. Install it with: npm install -g typescript-language-server typescript".into());
+                return Err("TypeScript's tsserver was not found (TypeScript 7 ships none). Install it with: npm install -g typescript-language-server typescript@6".into());
             }
             let package = vue_package(home).ok_or_else(missing)?;
             args.push(
