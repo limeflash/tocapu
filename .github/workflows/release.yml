@@ -1,0 +1,76 @@
+name: Release
+
+# A tag `v*` builds the program for Windows and macOS and publishes the archives with their SHA-256 sums.
+# install.ps1 and install.sh fetch exactly these files.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            name: macos-universal
+          - os: windows-latest
+            name: windows-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - name: The tag is the version in Cargo.toml
+        shell: bash
+        run: test "v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" = "$GITHUB_REF_NAME"
+      - run: mkdir -p stage/tocapu
+        shell: bash
+      - name: Build (macOS, Apple silicon and Intel in one file)
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --bin tocapu --target aarch64-apple-darwin
+          cargo build --release --bin tocapu --target x86_64-apple-darwin
+          lipo -create -output stage/tocapu/tocapu \
+            target/aarch64-apple-darwin/release/tocapu target/x86_64-apple-darwin/release/tocapu
+          codesign --force --sign - stage/tocapu/tocapu
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo test --release
+          cargo build --release --bin tocapu
+          cp target/release/tocapu.exe stage/tocapu/
+      - name: Pack
+        shell: bash
+        run: |
+          cp README.md LICENSE-MIT LICENSE-APACHE stage/tocapu/
+          cd stage
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a "../tocapu-${{ matrix.name }}.zip" tocapu >/dev/null
+          else
+            tar -czf "../tocapu-${{ matrix.name }}.tar.gz" tocapu
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: tocapu-${{ matrix.name }}.*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: SHA-256 sums
+        run: cd out && sha256sum tocapu-* > SHA256SUMS && cat SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

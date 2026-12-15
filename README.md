@@ -1,32 +1,125 @@
-# tocapu
+<h1 align="center">tocapu</h1>
 
-A small MCP server that gives coding agents symbol-level reading and editing through language servers:
-`symbols`, `find_symbol`, `references`, `replace_symbol`, `insert`, `rename`, `diagnostics`. One binary, Rust,
-standard library only. One daemon per user keeps the language servers and shares them between every agent
-session. Working name; the design is in [docs/DESIGN.md](docs/DESIGN.md).
+<p align="center">
+  <img alt="Windows and macOS" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-0f766e?style=flat-square&labelColor=1c1917">
+  <img alt="Written in Rust 1.100" src="https://img.shields.io/badge/Rust-1.100-0f766e?style=flat-square&logo=rust&logoColor=white&labelColor=1c1917">
+  <img alt="No dependencies" src="https://img.shields.io/badge/dependencies-0-0f766e?style=flat-square&labelColor=1c1917">
+  <img alt="License: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-0f766e?style=flat-square&labelColor=1c1917">
+  <a href="https://github.com/limeflash/tocapu/actions/workflows/ci.yml"><img alt="CI status" src="https://img.shields.io/github/actions/workflow/status/limeflash/tocapu/ci.yml?style=flat-square&label=CI&labelColor=1c1917"></a>
+  <a href="https://github.com/limeflash/tocapu/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/limeflash/tocapu?style=flat-square&label=release&color=0f766e&labelColor=1c1917"></a>
+</p>
 
-Languages: Rust (rust-analyzer), Go (gopls), TypeScript and JavaScript (typescript-language-server),
-Python (basedpyright or pyright). The servers are not shipped; `tocapu doctor` says what is missing.
+<h3 align="center">Symbol-level code reading and editing for coding agents.</h3>
+
+<p align="center">
+  tocapu is an MCP server that lets Claude Code, Codex, OpenCode and Mistral Vibe read and change code by symbol
+  instead of by line, through the language servers you already have. One Rust binary, no dependencies,
+  one small daemon shared by every session.
+</p>
+
+<p align="center">
+  <a href="#install"><ins>Install</ins></a> &nbsp;·&nbsp;
+  <a href="#the-seven-tools"><ins>Tools</ins></a> &nbsp;·&nbsp;
+  <a href="#compared-with-serena-210"><ins>Numbers</ins></a> &nbsp;·&nbsp;
+  <a href="docs/DESIGN.md"><ins>Design</ins></a>
+</p>
+
+---
+
+## Why
+
+An agent that edits by line numbers and text search re-reads files, misses call sites and breaks code it did
+not look at. A language server already knows where every symbol starts, ends and is used. tocapu puts that
+behind seven small tools and keeps three promises:
+
+- **What it showed is what it replaces.** A symbol is replaced only if the session has read its current text;
+  a file that changed underneath is read again, never edited by old positions.
+- **A file is never half-written,** and its line endings, byte-order mark and indentation stay as they were.
+- **It costs almost nothing to keep around.** A session is a 1 MB process that starts in 0.01 s. The language
+  servers live in one daemon and are shared: seven sessions on one project hold one rust-analyzer, not seven.
 
 ## Install
 
+**Windows** (PowerShell):
+
 ```powershell
-$env:TOCAPU_RELEASE_URL = '<folder or URL with the release archive>'; .\install.ps1
-tocapu install     # adds the server to Claude Code, Codex, OpenCode, Mistral Vibe
-tocapu doctor
+irm https://raw.githubusercontent.com/limeflash/tocapu/main/install.ps1 | iex
 ```
 
-Running `install.ps1` again is the update; it works while sessions are open. `tocapu uninstall` removes the
-entries. macOS: `install.sh` (written, not yet run on a Mac).
+**macOS:**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/limeflash/tocapu/main/install.sh | sh
+```
+
+Then, in a new terminal:
+
+```sh
+tocapu install     # adds the server to the agents found on this machine
+tocapu doctor      # shows the language servers found, and the install command for any that is missing
+```
+
+The script downloads the latest [release](https://github.com/limeflash/tocapu/releases), checks it against
+`SHA256SUMS` and puts `tocapu` in `~/.local/bin`. Running it again is the update, and it works while agent
+sessions are open. `tocapu uninstall` removes the entries it added; nothing else in the agents' files is touched.
+With a Rust toolchain: `cargo install --git https://github.com/limeflash/tocapu`.
+
+> The macOS build is compiled, signed and tested by CI, but has not yet been used on a Mac by a person.
+> Everything measured below was measured on Windows.
+
+### Language servers
+
+tocapu does not ship them; it finds the ones on your machine.
+
+| Language | Server | Install |
+|---|---|---|
+| Rust | rust-analyzer | `rustup component add rust-analyzer` |
+| Go | gopls | `go install golang.org/x/tools/gopls@latest` |
+| TypeScript, JavaScript | typescript-language-server | `npm install -g typescript-language-server typescript` |
+| Python | basedpyright or pyright | `uv tool install basedpyright` |
+
+## The seven tools
+
+| Tool | What it does |
+|---|---|
+| `symbols` | the outline of a file: every symbol with its kind and lines |
+| `find_symbol` | a symbol by name path (`/impl Parser/next`), with its text when asked |
+| `references` | every use of a symbol across the project, grouped by file |
+| `replace_symbol` | replaces a symbol's whole text, then reports the errors the edit caused |
+| `insert` | inserts code before or after a symbol, above its comments and attributes |
+| `rename` | renames a symbol in every file that uses it |
+| `diagnostics` | the errors and warnings of a file |
+
+The whole tool list is 4,103 characters, so it costs little in every session.
+
+## How it works
+
+```
+agent session A ── stdio (MCP) ── tocapu mcp ─┐
+agent session B ── stdio (MCP) ── tocapu mcp ─┼─ pipe ── tocapu daemon ─┬─ rust-analyzer
+agent session C ── stdio (MCP) ── tocapu mcp ─┘                         ├─ gopls
+                                                                        └─ typescript-language-server
+```
+
+- The **front** (`tocapu mcp`) is what an agent starts. It answers the handshake itself and forwards tool calls.
+- The **daemon** is started by the first front and outlives the sessions. It owns the language servers, stops
+  one after 30 idle minutes, restarts one that crashed, and exits 10 minutes after the last session.
+- The daemon's pipe is created for your account only; a path outside the project is refused; nothing is written
+  into the project directory.
+
+`tocapu status` shows the daemon and its servers, `tocapu stop` and `tocapu restart` do what they say.
+The reasons for every decision are in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Compared with Serena 2.1.0
 
-Every number was taken on one machine (Windows 11, 2026-12-14 and 2026-12-15) by the harness in `bench/`,
-which drives both tools over MCP. Raw reports and what each number means: `bench/results/2026-12-14-windows/`
-(`step8.md` is the summary). Repositories, pinned by commit: Quipu and ripgrep (Rust), cobra (Go), zod
-(TypeScript), flask (Python). Nothing has been measured on macOS.
+[Serena](https://github.com/oraios/serena) is the tool this one was built to replace on the author's machine.
+Every number below was taken on that machine (Windows 11, December 2026) by the harness in `bench/`, which
+drives both tools over MCP. The raw reports are in
+[bench/results/2026-12-14-windows](bench/results/2026-12-14-windows) (`step8.md` says where each number comes
+from). Repositories, pinned by commit: Quipu and ripgrep (Rust), cobra (Go), zod (TypeScript), flask (Python).
+Serena supports many more languages than the four here.
 
-### Time and memory (Quipu, Rust)
+### Time and memory (a Rust project of about 50 files)
 
 | | Serena | tocapu |
 |---|---|---|
@@ -37,48 +130,63 @@ which drives both tools over MCP. Raw reports and what each number means: `bench
 | Seven sessions on one project, in all | 1,681 MB | 102 MB |
 | `tools/list` | 21 tools, 25,186 characters | 7 tools, 4,103 characters |
 | One call, server loaded: outline / find a symbol / references | 0.10 / 0.10-0.15 / 0.10-0.15 s | 0.003 / 0.003 / 0.011 s |
-| Update while three sessions run | not run; the recorded incident is an update that broke the installation | 2.0 s, all sessions keep working (3 runs) |
+| Update while three sessions run | not run | 2.0 s, all sessions keep working (3 runs) |
 
 ### Correctness (passed / failed / refused)
 
 | Task | Tool | Quipu | ripgrep | cobra | zod | flask |
 |---|---|---|---|---|---|---|
-| C2 replace a function body, 50 per repository | Serena | 50/0/0 | 50/0/0 | 50/0/0 | 50/0/0 | 50/0/0 |
+| Replace a function body, 50 per repository | Serena | 50/0/0 | 50/0/0 | 50/0/0 | 50/0/0 | 50/0/0 |
 | | tocapu | 50/0/0 | 50/0/0 | 50/0/0 | 50/0/0 | 50/0/0 |
-| C3 insert before and after, 100 | Serena | 100/0/0 | 100/0/0 | 81/19/0 | 94/6/0 | 94/2/4 |
+| Insert before and after a symbol, 100 | Serena | 100/0/0 | 100/0/0 | 81/19/0 | 94/6/0 | 94/2/4 |
 | | tocapu | 100/0/0 | 100/0/0 | 100/0/0 | 100/0/0 | 100/0/0 |
-| C4 rename and back, 30 | Serena | 27/2/1 | 30/0/0 | 28/0/2 | 27/2/1 | 30/0/0 |
+| Rename and rename back, 30 | Serena | 27/2/1 | 30/0/0 | 28/0/2 | 27/2/1 | 30/0/0 |
 | | tocapu | 30/0/0 | 29/0/1 | 29/0/1 | 27/2/1 | 30/0/0 |
-| C5 references against a word search, 50 | Serena | 46/4/0 | 38/12/1 | 47/3/0 | 46/4/1 | 43/7/0 |
+| References against a word search, 50 | Serena | 46/4/0 | 38/12/1 | 47/3/0 | 46/4/1 | 43/7/0 |
 | | tocapu | 49/1/0 | 45/5/1 | 48/2/0 | 47/3/4 | 40/10/0 |
-| C6 a file changed from outside, 25 checks | Serena | 12/5 | 12/5 | 20/5 | 20/5 | 20/5 |
+| A file changed by another program, 25 checks | Serena | 12/5 | 12/5 | 20/5 | 20/5 | 20/5 |
 | | tocapu | 25/0 | 25/0 | 25/0 | 25/0 | 25/0 |
-| C10 line endings, byte-order mark, tabs, non-ASCII | Serena | 10/60 | 10/60 | 9/54 | 7/54 | 10/50 |
+| Line endings, byte-order mark, tabs, non-ASCII | Serena | 10/60 | 10/60 | 9/54 | 7/54 | 10/50 |
 | | tocapu | 70/0 | 70/0 | 54/0 | 48/0 | 60/0 |
 
 What is behind the rows where the tools differ, each seen again by hand:
 
-- **C10.** On Windows Serena writes every line of an edited file with CRLF. A file that had LF endings is
-  changed on every line by one edit (Quipu `src/json.rs`: 513 LF lines before, 514 CRLF lines after one
-  `replace_symbol_body`). Only the all-CRLF variant passes.
-- **C6.** After another program changed a file, Serena's rename edited it by the old positions: with three
-  lines added on top of `src/context.rs`, renaming `text_of` turned `.read_to_end(` into `.text_of_zz_end(`,
-  and renaming back left it so. 0 of 21 such round trips passed. On the two Rust repositories 2 of 5 rounds
-  also ended in an error of the references call.
-- **C3.** Serena's `insert_before_symbol` puts the new code between a symbol and its comment in Go,
+- **Line endings.** On Windows Serena writes every line of an edited file with CRLF: a file with 513 LF lines
+  became 514 CRLF lines after one `replace_symbol_body`.
+- **A file changed by another program.** Serena's rename then edited by the old positions: with three lines
+  added on top of a file, renaming `text_of` turned `.read_to_end(` into `.text_of_zz_end(`, and renaming back
+  left it so. None of 21 such round trips passed.
+- **Insert.** Serena's `insert_before_symbol` puts the new code between a symbol and its comment in Go,
   TypeScript and Python (27 of 300).
-- **C4.** On Quipu two of Serena's renames never answered (240 s limit), and every later call of that session
-  timed out too until the server was restarted. Both tools fail the same two zod symbols (`ZodError.message`,
-  `ZodError.toString`): the TypeScript server renames unrelated built-in members.
-- **C5** is the task where tocapu is behind on one language: flask, 40 of 50 against Serena's 43. The samples
-  differ per tool, and the word-search oracle cannot pass Python fully for either.
+- **Rename.** On Quipu two of Serena's renames never answered (240 s limit), and every later call of that
+  session timed out too. Both tools fail the same two zod symbols: the TypeScript server renames unrelated
+  built-in members.
+- **References** is where tocapu is behind on one language: flask, 40 of 50 against 43. The samples differ per
+  tool, and the word-search oracle cannot pass Python fully for either.
 
-Only tocapu has these, so there is no Serena column: two sessions editing one file at the same moment (40 of
-40), killed language server and daemon (140 of 140 rounds without a half-written file), paths outside the
-project (16 of 16 refused).
+Only tocapu has a daemon, so these have no Serena column: two sessions editing one file at the same moment
+(40 of 40), a killed language server or daemon (140 of 140 rounds without a half-written file), paths outside
+the project (16 of 16 refused).
 
 ### Not measured
 
-macOS, for both tools. OpenCode. Serena through the identity task on Go and Python. Time of first cross-file
-call against completeness (P2), daemon overhead (P3), the remaining performance rows of the design (P5 to P7).
-What agents do with the tool in ordinary work (§8.4 of the design) starts being counted now.
+macOS, for both tools. OpenCode. Serena through the read-and-write-back task on Go and Python. First
+cross-file call against completeness, daemon overhead, and three more performance rows of the design.
+
+## Status
+
+Version 0.1: used on one machine, by its author. The four languages above only. Things known and not closed
+are listed at the end of each `step*.md` in the results directory and in §11 of the design.
+
+## Build
+
+```sh
+cargo build --release        # Rust 1.100, standard library only
+cargo test --release
+```
+
+`bench/` is the measurement harness (`tocapu-bench`); it needs the pinned repositories and both tools.
+
+## License
+
+MIT or Apache-2.0, at your option: [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE).

@@ -1,15 +1,19 @@
-# Install or update tocapu on Windows. Running it again is the update: it works while agents are using
-# the tool (docs/DESIGN.md 7.3).
-#   $env:TOCAPU_RELEASE_URL  where the archives are: a URL or a local folder (required until the project
-#                            has a public repository)
+# Install or update tocapu on Windows:
+#   irm https://raw.githubusercontent.com/limeflash/tocapu/main/install.ps1 | iex
+# Downloads the latest release, checks it against SHA256SUMS and puts tocapu.exe in %USERPROFILE%\.local\bin.
+# Running it again is the update: it works while agents are using the tool (docs/DESIGN.md 7.3).
+#   $env:TOCAPU_VERSION      a release to install, for example 'v0.1.0'; default the latest
 #   $env:TOCAPU_BIN_DIR      where tocapu.exe goes; default %USERPROFILE%\.local\bin
+#   $env:TOCAPU_RELEASE_URL  another place to take the archives from: a URL or a local folder
 $ErrorActionPreference = 'Stop'
 
-$base = $env:TOCAPU_RELEASE_URL
-if (-not $base) { throw 'Set TOCAPU_RELEASE_URL to the folder or URL that holds the release archives.' }
+$repo = 'limeflash/tocapu'
+$base = if ($env:TOCAPU_RELEASE_URL) { $env:TOCAPU_RELEASE_URL }
+    elseif ($env:TOCAPU_VERSION) { "https://github.com/$repo/releases/download/$($env:TOCAPU_VERSION)" }
+    else { "https://github.com/$repo/releases/latest/download" }
 $default = Join-Path $env:USERPROFILE '.local\bin'
 $binDir = if ($env:TOCAPU_BIN_DIR) { $env:TOCAPU_BIN_DIR } else { $default }
-$asset = 'tocapu-x86_64-pc-windows-msvc.zip'
+$asset = 'tocapu-windows-x64.zip'
 $sums = 'SHA256SUMS'
 
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("tocapu-" + [guid]::NewGuid())

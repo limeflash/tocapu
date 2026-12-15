@@ -1,9 +1,11 @@
 [package]
 name = "tocapu"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
+description = "Symbol-level code reading and editing for coding agents, over MCP, through language servers"
+repository = "https://github.com/limeflash/tocapu"
 publish = false
 
 [dependencies]

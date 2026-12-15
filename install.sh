@@ -1,19 +1,22 @@
 #!/bin/sh
-# Install or update tocapu on macOS. Running it again is the update (docs/DESIGN.md 7.3).
-#   TOCAPU_RELEASE_URL  where the archives are: a URL or a local folder (required until the project has a
-#                       public repository)
+# Install or update tocapu on macOS:
+#   curl -fsSL https://raw.githubusercontent.com/limeflash/tocapu/main/install.sh | sh
+# Downloads the latest release, checks it against SHA256SUMS and puts tocapu in ~/.local/bin.
+# Running it again is the update (docs/DESIGN.md 7.3).
+#   TOCAPU_VERSION      a release to install, for example v0.1.0; default the latest
 #   TOCAPU_BIN_DIR      where tocapu goes; default ~/.local/bin
-# Not run on a Mac yet.
+#   TOCAPU_RELEASE_URL  another place to take the archives from: a URL or a local folder
+# The macOS build is compiled and signed by the release workflow; it has not been used on a Mac yet.
 set -eu
 
-base=${TOCAPU_RELEASE_URL:?Set TOCAPU_RELEASE_URL to the folder or URL that holds the release archives.}
+repo=limeflash/tocapu
+if [ -n "${TOCAPU_RELEASE_URL:-}" ]; then base=$TOCAPU_RELEASE_URL
+elif [ -n "${TOCAPU_VERSION:-}" ]; then base=https://github.com/$repo/releases/download/$TOCAPU_VERSION
+else base=https://github.com/$repo/releases/latest/download
+fi
 bin_dir=${TOCAPU_BIN_DIR:-$HOME/.local/bin}
-case "$(uname -s)-$(uname -m)" in
-    Darwin-arm64) target=aarch64-apple-darwin ;;
-    Darwin-x86_64) target=x86_64-apple-darwin ;;
-    *) echo "No release for $(uname -s) $(uname -m)." >&2; exit 1 ;;
-esac
-asset=tocapu-$target.tar.gz
+if [ "$(uname -s)" != Darwin ]; then echo "No release for $(uname -s)." >&2; exit 1; fi
+asset=tocapu-macos-universal.tar.gz
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

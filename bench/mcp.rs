@@ -29,8 +29,13 @@ impl Client {
             std::fs::File::create(log).map_err(|e| format!("log {}: {e}", log.display()))?;
         let mut command = match tool {
             crate::serena::Tool::Serena => {
-                let exe = std::env::var_os("TOCAPU_BENCH_SERENA")
-                    .unwrap_or_else(|| r"C:\Users\user\.local\bin\serena.exe".into());
+                #[allow(deprecated)]
+                let exe = std::env::var_os("TOCAPU_BENCH_SERENA").unwrap_or_else(|| {
+                    std::env::home_dir()
+                        .unwrap_or_default()
+                        .join(".local/bin/serena.exe")
+                        .into()
+                });
                 let mut c = Command::new(exe);
                 c.args([
                     "start-mcp-server",
