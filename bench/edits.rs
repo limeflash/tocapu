@@ -34,6 +34,40 @@ pub(crate) fn found(s: &str) -> Result<Found, String> {
         text,
     })
 }
+fn found_for(tool: serena::Tool, s: &str) -> Result<Found, String> {
+    if matches!(tool, serena::Tool::Tocapu) {
+        return found(s);
+    }
+    let v = correctness::one(s).map_err(|e| format!("{e}: {}", s.lines().next().unwrap_or("")))?;
+    let loc = v.get("body_location").ok_or("missing body_location")?;
+    let start = loc.num_at("start_line").ok_or("missing start_line")? as usize + 1;
+    let end = loc.num_at("end_line").ok_or("missing end_line")? as usize + 1;
+    let text = v.str_at("body").ok_or("missing body")?.to_owned();
+    if end < start {
+        return Err("invalid range".into());
+    }
+    Ok(Found {
+        name_line: start,
+        start,
+        end,
+        text,
+    })
+}
+fn overview(tool: serena::Tool, s: &str) -> Result<Vec<serena::Symbol>, String> {
+    match tool {
+        serena::Tool::Tocapu => serena::tocapu_overview(s),
+        serena::Tool::Serena => serena::overview(s),
+    }
+}
+fn references(
+    tool: serena::Tool,
+    s: &str,
+) -> Result<std::collections::BTreeSet<(String, usize)>, String> {
+    match tool {
+        serena::Tool::Tocapu => serena::tocapu_references(s),
+        serena::Tool::Serena => serena::references(s),
+    }
+}
 fn statement(lang: &str, second: bool) -> &'static str {
     match (lang, second) {
         ("rust", false) => "let _tocapu_probe = 0;",
@@ -145,7 +179,12 @@ pub(crate) fn check_replace(
     }
     let previous = old.get(index.wrapping_sub(1)).ok_or("missing opener")?;
     let opener_line = f.text.lines().nth(op).ok_or("missing opener")?;
-    if previous.strip_suffix(ending(previous)).unwrap_or(previous) != opener_line.as_bytes() {
+    // Serena's symbol text starts at the name: no indent, and in TypeScript no `export const`.
+    if !previous
+        .strip_suffix(ending(previous))
+        .unwrap_or(previous)
+        .ends_with(opener_line.trim_start().as_bytes())
+    {
         return Err("opener differs".into());
     }
     let mut want = inserted.as_bytes().to_vec();
@@ -175,7 +214,12 @@ pub(crate) fn call(
     body: &str,
     line: Option<usize>,
 ) -> Result<String, String> {
-    serena::call_line(c, serena::Tool::Tocapu, op, file, name, body, 9, line)
+    let answer = serena::call_line(c, c.tool, op, file, name, body, 9, line)?;
+    if matches!(c.tool, serena::Tool::Serena) && answer.starts_with("Error") {
+        Err(answer)
+    } else {
+        Ok(answer)
+    }
 }
 fn declaration(lang: &str, n: usize) -> String {
     match lang {
@@ -290,8 +334,15 @@ pub(crate) fn candidates(
     }
     let mut out = Vec::new();
     for file in files {
-        let list =
-            call(c, "symbols", &file, "", "", None).and_then(|s| serena::tocapu_overview(&s))?;
+        let list = match call(c, "symbols", &file, "", "", None).and_then(|s| overview(o.tool, &s))
+        {
+            Ok(list) => list,
+            Err(e) if matches!(o.tool, serena::Tool::Serena) => {
+                eprintln!("{file} symbols: {}", e.lines().next().unwrap_or("error"));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         for sym in list {
             if if top {
                 !sym.path.contains('/') && sym.kind != "Variable"
@@ -333,10 +384,13 @@ fn replace_one(
 ) -> Result<bool, String> {
     let path = o.dir.join(file);
     let before = std::fs::read(&path).map_err(|e| e.to_string())?;
-    let f = match call(c, "find", file, name, "", None).and_then(|s| found(&s)) {
+    let f = match call(c, "find", file, name, "", None).and_then(|s| found_for(o.tool, &s)) {
         Ok(f) => f,
-        Err(_) => {
+        Err(e) => {
             r.skipped += 1;
+            if matches!(o.tool, serena::Tool::Serena) {
+                eprintln!("{file} {name}: {}", e.lines().next().unwrap_or("error"));
+            }
             return Ok(false);
         }
     };
@@ -348,8 +402,11 @@ fn replace_one(
     r.times.push(t);
     match result {
         Err(e) if !e.starts_with("not replaced:") => {
-            r.refusals
-                .push(format!("{file}\t{name}\t{}", e.replace('\n', " ")));
+            r.refusals.push(format!(
+                "{file}\t{name}\t{}",
+                e.lines().next().unwrap_or("error")
+            ));
+            std::fs::write(path, before).map_err(|e| e.to_string())?;
             return Ok(false);
         }
         Err(e) => {
@@ -358,14 +415,17 @@ fn replace_one(
             std::fs::write(path, before).map_err(|e| e.to_string())?;
             return Ok(false);
         }
-        Ok(_) => {
+        Ok(answer) => {
             let after = std::fs::read(&path).map_err(|e| e.to_string())?;
             match check_replace(&before, &after, &f, op, &inserted) {
                 Ok(()) => {
                     r.passed += 1;
                     return Ok(true);
                 }
-                Err(e) => r.failures.push(format!("{file}\t{name}\t{e}")),
+                Err(e) => r.failures.push(format!(
+                    "{file}\t{name}\t{e}: {}",
+                    answer.lines().next().unwrap_or("")
+                )),
             }
         }
     }
@@ -425,9 +485,6 @@ fn check_insert(
     Ok(s + 1 != f.start)
 }
 pub fn run(o: &Options) -> Result<(), String> {
-    if matches!(o.tool, serena::Tool::Serena) {
-        return Err("not implemented for Serena".into());
-    }
     let started = Instant::now();
     restore(o)?;
     let _guard = Restore(o);
@@ -468,14 +525,18 @@ pub fn run(o: &Options) -> Result<(), String> {
                 let (file, s) = &all[i];
                 let name = format!("/{}", s.path);
                 let path = o.dir.join(file);
-                let mut f =
-                    match call(&mut c, "find", file, &name, "", None).and_then(|s| found(&s)) {
-                        Ok(f) => f,
-                        Err(_) => {
-                            r.skipped += 1;
-                            continue;
+                let mut f = match call(&mut c, "find", file, &name, "", None)
+                    .and_then(|s| found_for(o.tool, &s))
+                {
+                    Ok(f) => f,
+                    Err(e) => {
+                        r.skipped += 1;
+                        if matches!(o.tool, serena::Tool::Serena) {
+                            eprintln!("{file} {name}: {}", e.lines().next().unwrap_or("error"));
                         }
-                    };
+                        continue;
+                    }
+                };
                 // A name inside a `var (`/`const (` group cannot take a declaration next to it.
                 let indented = std::fs::read(&path).is_ok_and(|b| {
                     lines(&b)
@@ -490,7 +551,7 @@ pub fn run(o: &Options) -> Result<(), String> {
                 for (before, counts) in [(true, &mut before_counts), (false, &mut after_counts)] {
                     if !before {
                         f = match call(&mut c, "find", file, &name, "", None)
-                            .and_then(|s| found(&s))
+                            .and_then(|s| found_for(o.tool, &s))
                         {
                             Ok(f) => f,
                             Err(e) => {
@@ -522,7 +583,7 @@ pub fn run(o: &Options) -> Result<(), String> {
                             counts[2] += 1;
                             r.refusals.push(format!("{file}\t{name}\t{e}"));
                         }
-                        Ok(_) => {
+                        Ok(answer) => {
                             let new = std::fs::read(&path).map_err(|e| e.to_string())?;
                             match check_insert(&old, &new, &f, &decl, before) {
                                 Ok(diff) => {
@@ -534,7 +595,10 @@ pub fn run(o: &Options) -> Result<(), String> {
                                 }
                                 Err(e) => {
                                     counts[1] += 1;
-                                    r.failures.push(format!("{file}\t{name}\t{e}"));
+                                    r.failures.push(format!(
+                                        "{file}\t{name}\t{e}: {}",
+                                        answer.lines().next().unwrap_or("")
+                                    ));
                                     std::fs::write(&path, old).map_err(|e| e.to_string())?;
                                 }
                             }
@@ -608,7 +672,18 @@ fn rename_roundtrips(
 ) -> Result<(), String> {
     let mut all = Vec::new();
     for file in correctness::files(o)? {
-        let symbols = serena::tocapu_overview(&call(c, "symbols", &file, "", "", None)?)?;
+        let symbols =
+            match call(c, "symbols", &file, "", "", None).and_then(|s| overview(o.tool, &s)) {
+                Ok(symbols) => symbols,
+                Err(e) if matches!(o.tool, serena::Tool::Serena) => {
+                    r.refusals.push(format!(
+                        "{file}\t\tsymbols: {}",
+                        e.lines().next().unwrap_or("error")
+                    ));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
         for symbol in symbols {
             if [
                 "Function",
@@ -650,10 +725,13 @@ fn rename_roundtrips(
             continue;
         }
         let path = format!("/{}", symbol.path);
-        let f = match call(c, "find", file, &path, "", None).and_then(|s| found(&s)) {
+        let f = match call(c, "find", file, &path, "", None).and_then(|s| found_for(o.tool, &s)) {
             Ok(f) => f,
-            Err(_) => {
+            Err(e) => {
                 r.skipped += 1;
+                if matches!(o.tool, serena::Tool::Serena) {
+                    eprintln!("{file} {path}: {}", e.lines().next().unwrap_or("error"));
+                }
                 continue;
             }
         };
@@ -664,7 +742,14 @@ fn rename_roundtrips(
         r.times.push(elapsed);
         let answer = match answer {
             Ok(a) => a,
-            Err(e) if e.starts_with("not renamed") => {
+            Err(e) if e.contains("timed out after") => {
+                // Serena's executor stays stuck after a hung call: every later call would time out too.
+                r.failures.push(format!("{file}\t{path}\thung: {e}"));
+                restore(o)?;
+                *c = tasks::server(o, 100 + done)?.0;
+                continue;
+            }
+            Err(e) if matches!(o.tool, serena::Tool::Serena) || e.starts_with("not renamed") => {
                 r.refusals.push(format!("{file}\t{path}\t{e}"));
                 continue;
             }
@@ -765,7 +850,8 @@ fn diagnostic_edits(c: &mut Client, o: &Options, r: &mut Report) -> Result<(), S
         }
         let (file, sym) = &all[i];
         let name = format!("/{}", sym.path);
-        let Ok(f) = call(c, "find", file, &name, "", None).and_then(|s| found(&s)) else {
+        let Ok(f) = call(c, "find", file, &name, "", None).and_then(|s| found_for(o.tool, &s))
+        else {
             r.skipped += 1;
             continue;
         };
@@ -922,8 +1008,8 @@ fn fidelity(c: &mut Client, o: &Options, r: &mut Report) -> Result<(), String> {
     let mut names = Vec::new();
     for &i in &selected {
         let (_, s) = &all[i];
-        if let Ok(f) =
-            call(c, "find", &o.file, &format!("/{}", s.path), "", None).and_then(|s| found(&s))
+        if let Ok(f) = call(c, "find", &o.file, &format!("/{}", s.path), "", None)
+            .and_then(|s| found_for(o.tool, &s))
         {
             names.push(f.name_line);
         }
@@ -981,202 +1067,262 @@ fn stale(c: &mut Client, o: &Options, r: &mut Report) -> Result<(), String> {
     let mut counts = [[0usize; 2]; 5];
     let path = o.dir.join(&o.file);
     for round in 0..o.runs {
-        restore(o)?;
-        let outline = call(c, "symbols", &o.file, "", "", None)?;
-        let outline_start = outline
-            .lines()
-            .skip(1)
-            .find_map(|l| {
-                let mut parts = l.split_whitespace();
-                let _ = parts.next()?;
-                let name = parts.next()?;
-                if name != o.symbol {
-                    return None;
+        let result = (|| -> Result<(), String> {
+            restore(o)?;
+            let outline = call(c, "symbols", &o.file, "", "", None)?;
+            let outline_start = if matches!(o.tool, serena::Tool::Serena) {
+                if !overview(o.tool, &outline)?
+                    .iter()
+                    .any(|s| s.path == o.symbol.trim_start_matches('/'))
+                {
+                    return Err("symbol not in outline".into());
                 }
-                let range = parts.next()?;
-                range.split('-').next()?.parse::<usize>().ok()
-            })
-            .ok_or("symbol not in outline")?;
-        let f = found(&call(c, "find", &o.file, &o.symbol, "", None)?)?;
-        let refs =
-            serena::tocapu_references(&call(c, "references", &o.file, &o.symbol, "", None)?)?;
-        let old = std::fs::read(&path).map_err(|e| e.to_string())?;
-        let ls = lines(&old);
-        let (edited, op, _) = add_statement(o.repo.lang, &f.text, false).ok_or("no opener")?;
-        let (second, _, _) = add_statement(o.repo.lang, &f.text, true).ok_or("no opener")?;
-        let e = ending(ls.get(f.start - 1).ok_or("range outside file")?);
-        let e = if e.is_empty() { b"\n".as_slice() } else { e };
-        let marker = if o.repo.lang == "python" {
-            "# tocapu stale probe"
-        } else {
-            "// tocapu stale probe"
-        };
-        let mut outside = ls[..f.start - 1].concat();
-        for _ in 0..3 {
-            outside.extend_from_slice(marker.as_bytes());
-            outside.extend_from_slice(e);
-        }
-        outside.extend_from_slice(e);
-        outside.extend_from_slice(
-            edited
-                .replace('\n', std::str::from_utf8(e).unwrap())
-                .as_bytes(),
-        );
-        outside.extend_from_slice(ending(ls[f.end - 1]));
-        outside.extend_from_slice(&ls[f.end..].concat());
-        std::fs::write(&path, &outside).map_err(|e| e.to_string())?;
-        let mapped = |n: usize| n + usize::from(n >= f.start) * 4 + usize::from(n > f.start + op);
-        let got = call(c, "symbols", &o.file, "", "", None)?;
-        let expected = mapped(outline_start);
-        let gotline = got.lines().skip(1).find_map(|l| {
-            let mut p = l.split_whitespace();
-            p.next()?;
-            if p.next()? != o.symbol {
-                return None;
+                found_for(o.tool, &call(c, "find", &o.file, &o.symbol, "", None)?)?.start
+            } else {
+                outline
+                    .lines()
+                    .skip(1)
+                    .find_map(|l| {
+                        let mut parts = l.split_whitespace();
+                        let _ = parts.next()?;
+                        let name = parts.next()?;
+                        if name != o.symbol {
+                            return None;
+                        }
+                        let range = parts.next()?;
+                        range.split('-').next()?.parse::<usize>().ok()
+                    })
+                    .ok_or("symbol not in outline")?
+            };
+            let f = found_for(o.tool, &call(c, "find", &o.file, &o.symbol, "", None)?)?;
+            let refs = references(
+                o.tool,
+                &call(c, "references", &o.file, &o.symbol, "", None)?,
+            )?;
+            let old = std::fs::read(&path).map_err(|e| e.to_string())?;
+            let ls = lines(&old);
+            let (edited, op, _) = add_statement(o.repo.lang, &f.text, false).ok_or("no opener")?;
+            let (second, _, _) = add_statement(
+                o.repo.lang,
+                if matches!(o.tool, serena::Tool::Serena) {
+                    &edited
+                } else {
+                    &f.text
+                },
+                true,
+            )
+            .ok_or("no opener")?;
+            let e = ending(ls.get(f.start - 1).ok_or("range outside file")?);
+            let e = if e.is_empty() { b"\n".as_slice() } else { e };
+            let marker = if o.repo.lang == "python" {
+                "# tocapu stale probe"
+            } else {
+                "// tocapu stale probe"
+            };
+            let mut outside = ls[..f.start - 1].concat();
+            for _ in 0..3 {
+                outside.extend_from_slice(marker.as_bytes());
+                outside.extend_from_slice(e);
             }
-            p.next()?.split('-').next()?.parse::<usize>().ok()
-        });
-        let ok = gotline == Some(expected);
-        counts[0][usize::from(!ok)] += 1;
-        if !ok {
+            outside.extend_from_slice(e);
+            outside.extend_from_slice(
+                edited
+                    .replace('\n', std::str::from_utf8(e).unwrap())
+                    .as_bytes(),
+            );
+            outside.extend_from_slice(ending(ls[f.end - 1]));
+            outside.extend_from_slice(&ls[f.end..].concat());
+            std::fs::write(&path, &outside).map_err(|e| e.to_string())?;
+            let mapped =
+                |n: usize| n + usize::from(n >= f.start) * 4 + usize::from(n > f.start + op);
+            let got = call(c, "symbols", &o.file, "", "", None)?;
+            let expected = mapped(outline_start);
+            let gotline = if matches!(o.tool, serena::Tool::Serena) {
+                if overview(o.tool, &got)?
+                    .iter()
+                    .any(|s| s.path == o.symbol.trim_start_matches('/'))
+                {
+                    Some(found_for(o.tool, &call(c, "find", &o.file, &o.symbol, "", None)?)?.start)
+                } else {
+                    None
+                }
+            } else {
+                got.lines().skip(1).find_map(|l| {
+                    let mut p = l.split_whitespace();
+                    p.next()?;
+                    if p.next()? != o.symbol {
+                        return None;
+                    }
+                    p.next()?.split('-').next()?.parse::<usize>().ok()
+                })
+            };
+            let ok = gotline == Some(expected);
+            counts[0][usize::from(!ok)] += 1;
+            if !ok {
+                r.failures.push(format!(
+                    "{}\t{}\toutline round {} expected {expected}, got {gotline:?}",
+                    o.file,
+                    o.symbol,
+                    round + 1
+                ));
+            }
+            let want = refs
+                .iter()
+                .map(|(file, n)| (file.clone(), if file == &o.file { mapped(*n) } else { *n }))
+                .collect();
+            let got = references(
+                o.tool,
+                &call(c, "references", &o.file, &o.symbol, "", None)?,
+            )?;
+            let ok = got == want;
+            counts[1][usize::from(!ok)] += 1;
+            if !ok {
+                r.failures.push(format!(
+                    "{}\t{}\treferences expected {want:?}, got {got:?}",
+                    o.file, o.symbol
+                ));
+            }
+            let ls2 = lines(&outside);
+            let mut expected_bytes = ls2[..f.start + 3].concat();
+            expected_bytes.extend_from_slice(
+                second
+                    .replace('\n', std::str::from_utf8(e).unwrap())
+                    .as_bytes(),
+            );
+            expected_bytes.extend_from_slice(ending(ls2[f.end + 4]));
+            expected_bytes.extend_from_slice(&ls2[f.end + 5..].concat());
+            let (answer, t) =
+                tasks::timed(|| call(c, "replace", &o.file, &o.symbol, &second, None));
+            r.times.push(t);
+            let answer_line = match &answer {
+                Ok(a) | Err(a) => a.lines().next().unwrap_or("").to_owned(),
+            };
+            let mut ok = true;
+            match answer {
+                Err(ref err) if err.starts_with("not replaced:") => {
+                    ok = std::fs::read(&path).map_err(|e| e.to_string())? == outside
+                        && err.contains(statement(o.repo.lang, false));
+                    if ok {
+                        let (a, t) =
+                            tasks::timed(|| call(c, "replace", &o.file, &o.symbol, &second, None));
+                        r.times.push(t);
+                        ok = a.is_ok();
+                    }
+                }
+                Err(_) => ok = false,
+                Ok(_) => {}
+            }
+            let actual = std::fs::read(&path).map_err(|e| e.to_string())?;
+            ok &= actual == expected_bytes;
+            counts[2][usize::from(!ok)] += 1;
+            if !ok {
+                let n = lines(&expected_bytes)
+                    .iter()
+                    .zip(lines(&actual))
+                    .position(|(a, b)| **a != *b)
+                    .unwrap_or(lines(&expected_bytes).len())
+                    + 1;
+                r.failures.push(format!(
+                    "{}\t{}\treplace expected bytes differ at line {n}: {answer_line}",
+                    o.file, o.symbol
+                ));
+            }
+            if let Some((other, _)) = refs.iter().find(|(file, _)| file != &o.file) {
+                restore(o)?;
+                let _ = call(c, "symbols", &o.file, "", "", None)?;
+                let _ = call(c, "find", &o.file, &o.symbol, "", None)?;
+                let base = references(
+                    o.tool,
+                    &call(c, "references", &o.file, &o.symbol, "", None)?,
+                )?;
+                let p = o.dir.join(other);
+                let bytes = std::fs::read(&p).map_err(|e| e.to_string())?;
+                let mut changed = Vec::new();
+                for _ in 0..3 {
+                    changed.extend_from_slice(marker.as_bytes());
+                    changed.push(b'\n');
+                }
+                changed.extend_from_slice(&bytes);
+                std::fs::write(p, changed).map_err(|e| e.to_string())?;
+                let want = base
+                    .iter()
+                    .map(|(f, n)| (f.clone(), n + if f == other { 3 } else { 0 }))
+                    .collect();
+                let got = references(
+                    o.tool,
+                    &call(c, "references", &o.file, &o.symbol, "", None)?,
+                )?;
+                let ok = got == want;
+                counts[3][usize::from(!ok)] += 1;
+                if !ok {
+                    r.failures.push(format!(
+                        "{other}\t{}\tclosed expected {want:?}, got {got:?}",
+                        o.symbol
+                    ));
+                }
+            }
+            if let Some((other, _)) = refs.iter().find(|(file, _)| file != &o.file) {
+                restore(o)?;
+                let _ = call(c, "symbols", &o.file, "", "", None)?;
+                let _ = call(c, "find", &o.file, &o.symbol, "", None)?;
+                let _ = call(c, "references", &o.file, &o.symbol, "", None)?;
+                let p = o.dir.join(other);
+                let bytes = std::fs::read(&p).map_err(|e| e.to_string())?;
+                let mut changed = Vec::new();
+                for _ in 0..3 {
+                    changed.extend_from_slice(marker.as_bytes());
+                    changed.push(b'\n');
+                }
+                changed.extend_from_slice(&bytes);
+                std::fs::write(&p, &changed).map_err(|e| e.to_string())?;
+                let old = o.symbol.rsplit('/').next().unwrap_or(&o.symbol);
+                let fresh = fresh_name(old, o.repo.lang, round + 1);
+                let first = call(c, "rename", &o.file, &o.symbol, &fresh, None);
+                let second = if first.is_ok() {
+                    call(
+                        c,
+                        "rename",
+                        &o.file,
+                        &renamed_path(&o.symbol, &fresh),
+                        old,
+                        None,
+                    )
+                } else {
+                    Err("first rename failed".into())
+                };
+                let dirty = status(o)?;
+                let ok = first.is_ok()
+                    && second.is_ok()
+                    && std::fs::read(&p).is_ok_and(|b| b == changed)
+                    && dirty.iter().all(|line| {
+                        line.get(3..)
+                            .unwrap_or("")
+                            .trim_matches('"')
+                            .replace('\\', "/")
+                            == *other
+                    });
+                counts[4][usize::from(!ok)] += 1;
+                if !ok {
+                    r.failures.push(format!(
+                        "{other}\t{}\trename round trip: {first:?}; {second:?}; {dirty:?}",
+                        o.symbol
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            if matches!(o.tool, serena::Tool::Tocapu) {
+                return Err(e);
+            }
+            counts[0][1] += 1;
             r.failures.push(format!(
-                "{}\t{}\toutline round {} expected {expected}, got {gotline:?}",
+                "{}\t{}\tround {}: {}",
                 o.file,
                 o.symbol,
-                round + 1
+                round + 1,
+                e.lines().next().unwrap_or("error")
             ));
-        }
-        let want = refs
-            .iter()
-            .map(|(file, n)| (file.clone(), if file == &o.file { mapped(*n) } else { *n }))
-            .collect();
-        let got = serena::tocapu_references(&call(c, "references", &o.file, &o.symbol, "", None)?)?;
-        let ok = got == want;
-        counts[1][usize::from(!ok)] += 1;
-        if !ok {
-            r.failures.push(format!(
-                "{}\t{}\treferences expected {want:?}, got {got:?}",
-                o.file, o.symbol
-            ));
-        }
-        let ls2 = lines(&outside);
-        let mut expected_bytes = ls2[..f.start + 3].concat();
-        expected_bytes.extend_from_slice(
-            second
-                .replace('\n', std::str::from_utf8(e).unwrap())
-                .as_bytes(),
-        );
-        expected_bytes.extend_from_slice(ending(ls2[f.end + 4]));
-        expected_bytes.extend_from_slice(&ls2[f.end + 5..].concat());
-        let (answer, t) = tasks::timed(|| call(c, "replace", &o.file, &o.symbol, &second, None));
-        r.times.push(t);
-        let mut ok = true;
-        match answer {
-            Err(ref err) if err.starts_with("not replaced:") => {
-                ok = std::fs::read(&path).map_err(|e| e.to_string())? == outside
-                    && err.contains(statement(o.repo.lang, false));
-                if ok {
-                    let (a, t) =
-                        tasks::timed(|| call(c, "replace", &o.file, &o.symbol, &second, None));
-                    r.times.push(t);
-                    ok = a.is_ok();
-                }
-            }
-            Err(_) => ok = false,
-            Ok(_) => {}
-        }
-        let actual = std::fs::read(&path).map_err(|e| e.to_string())?;
-        ok &= actual == expected_bytes;
-        counts[2][usize::from(!ok)] += 1;
-        if !ok {
-            let n = lines(&expected_bytes)
-                .iter()
-                .zip(lines(&actual))
-                .position(|(a, b)| **a != *b)
-                .unwrap_or(lines(&expected_bytes).len())
-                + 1;
-            r.failures.push(format!(
-                "{}\t{}\treplace expected bytes differ at line {n}",
-                o.file, o.symbol
-            ));
-        }
-        if let Some((other, _)) = refs.iter().find(|(file, _)| file != &o.file) {
-            restore(o)?;
-            let _ = call(c, "symbols", &o.file, "", "", None)?;
-            let _ = call(c, "find", &o.file, &o.symbol, "", None)?;
-            let base =
-                serena::tocapu_references(&call(c, "references", &o.file, &o.symbol, "", None)?)?;
-            let p = o.dir.join(other);
-            let bytes = std::fs::read(&p).map_err(|e| e.to_string())?;
-            let mut changed = Vec::new();
-            for _ in 0..3 {
-                changed.extend_from_slice(marker.as_bytes());
-                changed.push(b'\n');
-            }
-            changed.extend_from_slice(&bytes);
-            std::fs::write(p, changed).map_err(|e| e.to_string())?;
-            let want = base
-                .iter()
-                .map(|(f, n)| (f.clone(), n + if f == other { 3 } else { 0 }))
-                .collect();
-            let got =
-                serena::tocapu_references(&call(c, "references", &o.file, &o.symbol, "", None)?)?;
-            let ok = got == want;
-            counts[3][usize::from(!ok)] += 1;
-            if !ok {
-                r.failures.push(format!(
-                    "{other}\t{}\tclosed expected {want:?}, got {got:?}",
-                    o.symbol
-                ));
-            }
-        }
-        if let Some((other, _)) = refs.iter().find(|(file, _)| file != &o.file) {
-            restore(o)?;
-            let _ = call(c, "symbols", &o.file, "", "", None)?;
-            let _ = call(c, "find", &o.file, &o.symbol, "", None)?;
-            let _ = call(c, "references", &o.file, &o.symbol, "", None)?;
-            let p = o.dir.join(other);
-            let bytes = std::fs::read(&p).map_err(|e| e.to_string())?;
-            let mut changed = Vec::new();
-            for _ in 0..3 {
-                changed.extend_from_slice(marker.as_bytes());
-                changed.push(b'\n');
-            }
-            changed.extend_from_slice(&bytes);
-            std::fs::write(&p, &changed).map_err(|e| e.to_string())?;
-            let old = o.symbol.rsplit('/').next().unwrap_or(&o.symbol);
-            let fresh = fresh_name(old, o.repo.lang, round + 1);
-            let first = call(c, "rename", &o.file, &o.symbol, &fresh, None);
-            let second = if first.is_ok() {
-                call(
-                    c,
-                    "rename",
-                    &o.file,
-                    &renamed_path(&o.symbol, &fresh),
-                    old,
-                    None,
-                )
-            } else {
-                Err("first rename failed".into())
-            };
-            let dirty = status(o)?;
-            let ok = first.is_ok()
-                && second.is_ok()
-                && std::fs::read(&p).is_ok_and(|b| b == changed)
-                && dirty.iter().all(|line| {
-                    line.get(3..)
-                        .unwrap_or("")
-                        .trim_matches('"')
-                        .replace('\\', "/")
-                        == *other
-                });
-            counts[4][usize::from(!ok)] += 1;
-            if !ok {
-                r.failures.push(format!(
-                    "{other}\t{}\trename round trip: {first:?}; {second:?}; {dirty:?}",
-                    o.symbol
-                ));
-            }
         }
     }
     for (i, name) in ["outline", "references", "replace", "closed", "rename"]
@@ -1196,6 +1342,18 @@ fn stale(c: &mut Client, o: &Options, r: &mut Report) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn serena_found_body_and_range() {
+        let f = found_for(
+            serena::Tool::Serena,
+            r#"[{"body":"fn f() {\n    1;\n}","body_location":{"start_line":4,"end_line":6}}]"#,
+        )
+        .unwrap();
+        assert_eq!((f.name_line, f.start, f.end), (5, 5, 7));
+        assert_eq!(f.text, "fn f() {\n    1;\n}");
+        assert!(found_for(serena::Tool::Serena, "[]").is_err());
+        assert!(found_for(serena::Tool::Serena, r#"[{"body":"x"}]"#).is_err());
+    }
     #[test]
     fn rename_helpers() {
         assert!(identifier("Name_12"));

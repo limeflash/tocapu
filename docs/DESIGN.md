@@ -897,6 +897,8 @@ Stated plainly, so that nobody builds on them as facts. Each has the step of §9
 
 **Settled at step 7 on Windows (`bench/results/2026-12-14-windows/step7.md`):** `install`, `uninstall`, `doctor`, the install scripts; M6 passes three times (update 2.0 s with three sessions and a call in flight, every session keeps working). Corrections to §7: `install` edits `~/.claude.json` itself instead of calling the `claude` program; a front running from a renamed old file starts the daemon from the current file beside it; between the two renames there is no file at the path for 1.5 to 1.9 ms, so "at no point" in §7.3 does not hold on Windows; the scripts need `TOCAPU_RELEASE_URL` until there is a repository. **Open:** the entries inside the real agents; macOS.
 
+**Settled at step 8 on Windows (`README.md`, `bench/results/2026-12-14-windows/step8.md`):** Serena was run through C2, C3, C4, C6 and C10; the comparison is in the README as numbers. Seen in Serena 2.1.0 and absent here: every line of an edited file rewritten with CRLF, a rename by stale positions after an outside change, inserts below the comment, a rename that never answers. **Open:** macOS for both tools; P2, P3, P5 to P7; the counting of §8.4; the owner's rule files.
+
 **Not run at all**
 1. **Python.** No Python language server was probed. All of §4.4, the Python rows of §1.5, §3.5 and §3.6, and the claim that pyright waits for the `workspace/configuration` answer are from reading source. (Step 3.)
 2. **macOS.** Every measurement and probe was on Windows 11. The daemon start through `setsid`, the socket path and peer check, the environment of a Dock-started agent, quarantine and signing of the binary are from documentation and general knowledge. (Steps 0, 6, 7.)

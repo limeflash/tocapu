@@ -38,7 +38,7 @@ pub(crate) fn files(o: &Options) -> Result<Vec<String>, String> {
     out.sort();
     Ok(out)
 }
-fn one(text: &str) -> Result<crate::json::Value, String> {
+pub(crate) fn one(text: &str) -> Result<crate::json::Value, String> {
     let matches = serena::matches(text)?;
     if matches.len() != 1 {
         return Err(format!("ambiguous/not found: {} matches", matches.len()));

@@ -207,9 +207,7 @@ fn parse() -> Result<Options, String> {
     if ["c7", "c8"].contains(&command.as_str()) && !daemon {
         return Err("c7 and c8 require daemon mode".into());
     }
-    if matches!(tool, serena::Tool::Serena)
-        && ["c2", "c4", "c4b", "c3", "c6", "c10"].contains(&command.as_str())
-    {
+    if matches!(tool, serena::Tool::Serena) && command == "c4b" {
         return Err("not implemented for Serena".into());
     }
     let name = opts.get("--repo").ok_or("missing --repo")?;

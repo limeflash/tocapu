@@ -147,8 +147,12 @@ pub fn call_line(
                     ("body", mcp::s(body)),
                 ],
             ),
-            "insert" => (
-                "insert_after_symbol",
+            "insert" | "insert_before" | "insert_after" => (
+                if operation == "insert_before" {
+                    "insert_before_symbol"
+                } else {
+                    "insert_after_symbol"
+                },
                 vec![
                     ("relative_path", mcp::s(file)),
                     ("name_path", mcp::s(name)),
@@ -170,7 +174,7 @@ pub fn call_line(
             _ => return Err(format!("unknown operation {operation}")),
         },
     };
-    if let Some(line) = line {
+    if let (Tool::Tocapu, Some(line)) = (tool, line) {
         args.push(("line", Value::Num(line as f64)));
     }
     client.call(method, mcp::obj(args))
