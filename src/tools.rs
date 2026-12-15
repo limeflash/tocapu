@@ -699,6 +699,12 @@ impl Tools {
                     notices.push(notice.to_owned());
                 }
                 if missing {
+                    // Otherwise the search answers "0 matches" as if these files held nothing.
+                    notices.push(format!(
+                        "{} files have no project file above them ({}), so they were not searched by name; give path to read one file's symbols",
+                        files_word(language),
+                        language.markers().join(", ")
+                    ));
                     continue;
                 }
                 let client = match self.client(&server, language, deadline) {
@@ -709,22 +715,21 @@ impl Tools {
                         notices.push(format!(
                             "{} was not found: {} files were not searched",
                             language.display(),
-                            match language {
-                                Lang::Rust => "Rust",
-                                Lang::Go => "Go",
-                                Lang::TypeScript => "TypeScript/JavaScript",
-                                Lang::Vue => "Vue",
-                                Lang::Python => "Python",
-                                Lang::Cpp => "C/C++",
-                                Lang::Kotlin => "Kotlin",
-                                Lang::Swift => "Swift",
-                            }
+                            files_word(language)
                         ));
                         continue;
                     }
                     Err(e) => return Err(e.to_string()),
                 };
                 client.wait_loaded(deadline)?;
+                // Without a project model the workspace search answers nothing; a file's own
+                // symbols still come from its outline, so the agent is pointed at `path`.
+                if let Some(problem) = client.model_problem() {
+                    notices.push(format!(
+                        "{problem}. Its files were not searched by name; give path to read one file's symbols"
+                    ));
+                    continue;
+                }
                 client.sync_open().map_err(|e| e.to_string())?;
                 if language == Lang::TypeScript
                     && !client.has_open_documents()
@@ -946,6 +951,9 @@ impl Tools {
             .client(&server, semantic(language), deadline)
             .map_err(|e| e.to_string())?;
         client.wait_loaded(deadline)?;
+        if let Some(problem) = client.model_problem() {
+            return Err(problem);
+        }
         client.sync_open().map_err(|e| e.to_string())?;
         let current = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
         client.open(&file, &current).map_err(|e| e.to_string())?;
@@ -1079,6 +1087,9 @@ impl Tools {
             .client(&server, semantic(language), deadline)
             .map_err(|e| e.to_string())?;
         client.wait_loaded(deadline)?;
+        if let Some(problem) = client.model_problem() {
+            return Err(format!("not renamed: {problem}"));
+        }
         client.sync_open().map_err(|e| e.to_string())?;
         let (_, text) = crate::edit::read_source(&file)?;
         client.open(&file, &text).map_err(|e| e.to_string())?;
@@ -3456,6 +3467,20 @@ fn impl_target(name: &str) -> Option<String> {
             .trim()
             .to_owned(),
     )
+}
+
+/// The language as a person names its files.
+fn files_word(language: Lang) -> &'static str {
+    match language {
+        Lang::Rust => "Rust",
+        Lang::Go => "Go",
+        Lang::TypeScript => "TypeScript/JavaScript",
+        Lang::Vue => "Vue",
+        Lang::Python => "Python",
+        Lang::Cpp => "C/C++",
+        Lang::Kotlin => "Kotlin",
+        Lang::Swift => "Swift",
+    }
 }
 
 /// The text a rename's edits replace. sourcekit-lsp selects a Swift function's

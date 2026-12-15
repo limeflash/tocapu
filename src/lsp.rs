@@ -84,6 +84,10 @@ pub struct State {
     pub busy_files: std::collections::HashSet<PathBuf>,
     pub flycheck: Flycheck,
     flycheck_tokens: BTreeSet<String>,
+    /// kotlin-lsp's `intellij/workspaceImportState`: `None` until one arrives; then
+    /// `Some(None)` once every folder imported, `Some(Some(why))` when one did not.
+    pub kotlin_import: Option<Option<String>>,
+    pub kotlin_importing: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Flycheck {
@@ -124,6 +128,30 @@ fn flycheck_transition(state: Flycheck, params: &Value, tokens: &mut BTreeSet<St
         _ => state,
     }
 }
+/// `None` while kotlin-lsp is still importing; once its phase is `FINISHED`, the
+/// folders that did not import (`BLOCKED: noBuildSystemFound`, `FAILED: Gradle sync
+/// failed`), or `Some(None)` when all did. Shapes probed from kotlin-lsp 271.3588.
+fn kotlin_import_state(params: &Value) -> Option<Option<String>> {
+    if params.str_at("phase") != Some("FINISHED") {
+        return None;
+    }
+    let problems: Vec<String> = params
+        .get("folders")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|f| f.str_at("status") != Some("SUCCESS"))
+        .map(|f| {
+            let status = f.str_at("status").unwrap_or("UNKNOWN");
+            match f.str_at("message").filter(|m| !m.is_empty()) {
+                Some(message) => format!("{status}: {message}"),
+                None => status.to_owned(),
+            }
+        })
+        .collect();
+    Some((!problems.is_empty()).then(|| problems.join("; ")))
+}
+
 fn loading_message(language: lang::Lang, state: &State, elapsed: Duration) -> String {
     let detail = if !state.message.is_empty() {
         &state.message
@@ -376,6 +404,13 @@ fn reader(
                     {
                         st.quiescent = true;
                     }
+                    "intellij/workspaceImportState" => match kotlin_import_state(params) {
+                        Some(problem) => {
+                            st.kotlin_import = Some(problem);
+                            st.kotlin_importing = false;
+                        }
+                        None => st.kotlin_importing = true,
+                    },
                     "experimental/serverStatus" => {
                         st.quiescent = matches!(params.get("quiescent"), Some(Value::Bool(true)));
                         st.health = params.str_at("health").unwrap_or("").into();
@@ -669,6 +704,15 @@ impl Client {
         c.notify("initialized", obj(vec![]))?;
         Ok(c)
     }
+    /// Why a reference search on this server would miss uses: kotlin-lsp has no
+    /// project model when its build import failed or found no build system.
+    pub fn model_problem(&self) -> Option<String> {
+        let problem = lock(&self.state).kotlin_import.clone()??;
+        Some(format!(
+            "{} has no project model here ({problem}), so it would miss uses; references and rename are refused. Make the build import (a JDK the build accepts, its plugins reachable), or search the text",
+            self.language.display()
+        ))
+    }
     pub fn alive(&self) -> bool {
         !self.dead.load(Ordering::SeqCst) && lock(&self.child).try_wait().is_ok_and(|s| s.is_none())
     }
@@ -868,11 +912,23 @@ impl Client {
             self.swift_changes();
         }
         let python = self.language == lang::Lang::Python;
-        if self.language != lang::Lang::Rust && !python && !self.index_required {
+        let kotlin = self.language == lang::Lang::Kotlin;
+        if self.language != lang::Lang::Rust && !python && !kotlin && !self.index_required {
             return Ok(());
         }
         loop {
             let st = lock(&self.state);
+            // kotlin-lsp answers references with an empty list until its build import and
+            // the index after it end. A server that never sends the import state (older
+            // builds import inside `initialize`) is taken as loaded 10 s after start once
+            // no progress runs.
+            if kotlin
+                && st.progress_tokens.is_empty()
+                && !st.kotlin_importing
+                && (st.kotlin_import.is_some() || self.spawned.elapsed() >= Duration::from_secs(10))
+            {
+                return Ok(());
+            }
             if self.index_required {
                 let active = st.progress_tokens.iter().any(|token| match self.language {
                     lang::Lang::Cpp => token == "backgroundIndexProgress",
@@ -1160,6 +1216,30 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn kotlin_import_states() {
+        let state = |text: &str| kotlin_import_state(&json::parse(text).unwrap());
+        assert_eq!(state(r#"{"phase":"IMPORTING","folders":[]}"#), None);
+        assert_eq!(
+            state(
+                r#"{"phase":"FINISHED","folders":[{"folderUri":"file:///a/","tool":"gradle","status":"SUCCESS"}]}"#
+            ),
+            Some(None)
+        );
+        assert_eq!(
+            state(
+                r#"{"phase":"FINISHED","folders":[{"folderUri":"file:///a/","tool":"gradle","status":"FAILED","message":"Gradle sync failed"}]}"#
+            ),
+            Some(Some("FAILED: Gradle sync failed".into()))
+        );
+        assert_eq!(
+            state(
+                r#"{"phase":"FINISHED","folders":[{"folderUri":"file:///a/","status":"BLOCKED","message":"noBuildSystemFound"}]}"#
+            ),
+            Some(Some("BLOCKED: noBuildSystemFound".into()))
+        );
+    }
+
     #[test]
     fn vue_relay_and_project() {
         let triples = relay_triples(
