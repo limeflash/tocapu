@@ -709,13 +709,23 @@ mod tests {
             .and_then(|s| s.get("tocapu"))
             .unwrap();
         let allowed = [
-            "type", "command", "cwd", "environment", "disabled", "codemode", "timeout", "protocol",
+            "type",
+            "command",
+            "cwd",
+            "environment",
+            "disabled",
+            "codemode",
+            "timeout",
+            "protocol",
             "pool",
         ];
         match entry {
             json::Value::Obj(fields) => {
                 for (key, _) in fields {
-                    assert!(allowed.contains(&key.as_str()), "OpenCode refuses key {key}");
+                    assert!(
+                        allowed.contains(&key.as_str()),
+                        "OpenCode refuses key {key}"
+                    );
                 }
             }
             other => panic!("not an object: {other:?}"),

@@ -224,9 +224,35 @@ fn name_token(name: &str) -> &str {
             .trim_start_matches("mut ");
         return ty.rsplit("::").next().unwrap_or(ty).trim();
     }
-    match name.rfind(['/', '.']) {
+    let last = match name.rfind(['/', '.']) {
         Some(index) => name.get(index + 1..).unwrap_or(""),
         None => name,
+    };
+    swift_base(last)
+}
+
+/// sourcekit-lsp names a Swift function with its argument labels, `retry(_:after:)`
+/// or `reset()`; the source spells only the base name there. C++'s `operator()`
+/// and anything whose parentheses hold more than labels are left whole.
+fn swift_base(name: &str) -> &str {
+    let Some((base, rest)) = name.split_once('(') else {
+        return name;
+    };
+    let Some(inside) = rest.strip_suffix(')') else {
+        return name;
+    };
+    let ident = |s: &str| {
+        s.chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+            && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+    };
+    let labels = inside.is_empty()
+        || (inside.ends_with(':') && inside[..inside.len() - 1].split(':').all(ident));
+    if labels && ident(base) && base != "operator" {
+        base
+    } else {
+        name
     }
 }
 
@@ -1447,6 +1473,14 @@ mod tests {
             ("impl<'a> Lexer<'a>", "Lexer"),
             ("mod/impl Foo for &mut bar::Baz", "Baz"),
             ("Server/Start", "Start"),
+            ("LoaderRules/canRetryChunk(attempt:)", "canRetryChunk"),
+            (
+                "LoaderRules/retryAfterSeconds(_:nowEpoch:)",
+                "retryAfterSeconds",
+            ),
+            ("Room/reset()", "reset"),
+            ("Vec/operator()", "operator()"),
+            ("f(int x)", "f(int x)"),
         ] {
             assert_eq!(name_token(name), want, "{name}");
         }

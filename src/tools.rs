@@ -1088,7 +1088,7 @@ impl Tools {
             .ok_or("not renamed: no selection range")?
             .selection;
         let (start, end) = crate::edit::range_bytes(&text, selection, &encoding)?;
-        let old_name = &text[start..end];
+        let old_name = rename_target(&text[start..end], language);
         if old_name.is_empty() {
             return Err("not renamed: empty selection".into());
         }
@@ -3458,6 +3458,19 @@ fn impl_target(name: &str) -> Option<String> {
     )
 }
 
+/// The text a rename's edits replace. sourcekit-lsp selects a Swift function's
+/// whole signature, `retry(_ value: Int, after: Double)`, and edits only its base name.
+fn rename_target(selection: &str, language: Lang) -> &str {
+    if language == Lang::Swift && selection.contains('(') {
+        let end = selection
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(selection.len());
+        &selection[..end]
+    } else {
+        selection
+    }
+}
+
 fn matches_path(path: &[&str], pattern: &str, substring: bool) -> bool {
     let anchored = pattern.starts_with('/');
     let parts: Vec<_> = pattern.trim_start_matches('/').split('/').collect();
@@ -3476,7 +3489,11 @@ fn matches_path(path: &[&str], pattern: &str, substring: bool) -> bool {
             if substring {
                 name.contains(part)
             } else {
+                // sourcekit-lsp names a Swift function with its argument labels,
+                // `canRetry(attempt:)`; a bare `canRetry` names it too.
                 name == part
+                    || (!part.contains('(')
+                        && name.split_once('(').is_some_and(|(base, _)| base == *part))
             }
         } else {
             name == part || impl_target(name).as_deref() == Some(*part)
@@ -3943,6 +3960,17 @@ mod tests {
     }
 
     #[test]
+    fn swift_rename_targets_the_base_name() {
+        assert_eq!(
+            rename_target("retry(_ value: String?, nowEpoch: UInt64)", Lang::Swift),
+            "retry"
+        );
+        assert_eq!(rename_target("reset()", Lang::Swift), "reset");
+        assert_eq!(rename_target("count", Lang::Swift), "count");
+        assert_eq!(rename_target("operator()", Lang::Cpp), "operator()");
+    }
+
+    #[test]
     fn name_path_patterns() {
         assert!(matches_path(
             &["outer", "impl<T> Trait for Foo<T>", "hi"],
@@ -3958,6 +3986,12 @@ mod tests {
         assert!(matches_path(&["Foo", "hi"], "/Foo/hi", false));
         assert!(!matches_path(&["impl Foo"], "Foo", false));
         assert!(matches_path(&["Foo"], "Foo", false));
+        let swift = ["LoaderRules", "canRetry(attempt:)"];
+        assert!(matches_path(&swift, "canRetry", false));
+        assert!(matches_path(&swift, "LoaderRules/canRetry", false));
+        assert!(matches_path(&swift, "canRetry(attempt:)", false));
+        assert!(!matches_path(&swift, "canRetry(other:)", false));
+        assert!(!matches_path(&swift, "can", false));
     }
 
     #[test]
