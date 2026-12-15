@@ -541,6 +541,6 @@ mod tests {
         );
         drop(session);
         daemon.join().unwrap();
-        fs::remove_dir_all(home).unwrap();
+        let _ = fs::remove_dir_all(home); // Windows may still hold the log file
     }
 }

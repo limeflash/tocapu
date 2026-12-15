@@ -1,3 +1,4 @@
+mod agents;
 mod daemon;
 mod edit;
 #[allow(dead_code)]
@@ -13,7 +14,14 @@ use std::path::PathBuf;
 
 fn main() {
     let mut args = std::env::args_os().skip(1);
-    let Some(command) = args.next() else { usage() };
+    let first = args.next().unwrap_or_else(|| usage());
+    let mut user_home = None;
+    let command = if first == "--user-home" {
+        user_home = Some(PathBuf::from(args.next().unwrap_or_else(|| usage())));
+        args.next().unwrap_or_else(|| usage())
+    } else {
+        first
+    };
     let mut home = None;
     let mut started = None;
     let mut life = 600;
@@ -22,9 +30,23 @@ fn main() {
     let mut no_daemon = false;
     let mut project = None;
     let mut probe_file = None;
+    let mut agent = None;
+    let mut write = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--no-daemon") if !no_daemon => no_daemon = true,
+            Some("--user-home") if user_home.is_none() => {
+                user_home = Some(PathBuf::from(args.next().unwrap_or_else(|| usage())))
+            }
+            Some("--agent") if agent.is_none() => {
+                agent = Some(
+                    args.next()
+                        .unwrap_or_else(|| usage())
+                        .into_string()
+                        .unwrap_or_else(|_| usage()),
+                )
+            }
+            Some("--write") if !write => write = true,
             Some("--project") if project.is_none() => {
                 project = Some(PathBuf::from(args.next().unwrap_or_else(|| usage())))
             }
@@ -60,6 +82,15 @@ fn main() {
             _ => usage(),
         }
     }
+    let explicit_home = home.is_some() || std::env::var_os("TOCAPU_HOME").is_some();
+    #[allow(deprecated)]
+    let user_home = user_home
+        .or_else(|| std::env::var_os("TOCAPU_USER_HOME").map(PathBuf::from))
+        .or_else(std::env::home_dir)
+        .unwrap_or_else(|| {
+            eprintln!("user home unavailable");
+            std::process::exit(1)
+        });
     #[allow(deprecated)]
     let home = home
         .or_else(|| std::env::var_os("TOCAPU_HOME").map(PathBuf::from))
@@ -69,6 +100,14 @@ fn main() {
             std::process::exit(1)
         });
     let result = match command.to_str() {
+        Some("install" | "uninstall") if !write => agents::change(
+            &user_home,
+            &home,
+            explicit_home,
+            agent.as_deref(),
+            command == "install",
+        ),
+        Some("doctor") if agent.is_none() => agents::doctor(&user_home, &home, write),
         Some("mcp") if started.is_none() && life == 600 && !detach => {
             mcp::run(home, no_daemon, project)
         }
@@ -103,7 +142,7 @@ fn main() {
 }
 fn usage() -> ! {
     eprintln!(
-        "Usage: tocapu mcp [--home DIR]\n       tocapu daemon [--home DIR] [--started-by METHOD] [--life SECONDS] [--idle SECONDS]\n       tocapu status [--home DIR]\n       tocapu restart [--home DIR]\n       tocapu stop [--home DIR]\n       tocapu daemon-spawn --home DIR"
+        "Usage: tocapu install [--agent NAME] [--home DIR] [--user-home DIR]\n       tocapu uninstall [--agent NAME] [--home DIR] [--user-home DIR]\n       tocapu doctor [--write] [--home DIR] [--user-home DIR]\n       tocapu mcp [--home DIR]\n       tocapu daemon [--home DIR] [--started-by METHOD] [--life SECONDS] [--idle SECONDS]\n       tocapu status [--home DIR]\n       tocapu restart [--home DIR]\n       tocapu stop [--home DIR]\n       tocapu daemon-spawn --home DIR"
     );
     std::process::exit(2)
 }
