@@ -468,7 +468,26 @@ fn agent_entry(user: &Path, agent: &str) -> Result<Option<String>, String> {
 }
 fn version(cmd: &lang::ServerCommand, language: lang::Lang) -> String {
     use std::process::{Command, Stdio};
+    if language == lang::Lang::Kotlin {
+        return cmd
+            .program
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("version unavailable")
+            .into();
+    }
     let mut command = Command::new(&cmd.program);
+    if language == lang::Lang::Swift {
+        let swift = cmd
+            .program
+            .with_file_name(if cfg!(windows) { "swift.exe" } else { "swift" });
+        if !swift.is_file() {
+            return "version unavailable".into();
+        }
+        command = Command::new(swift);
+    }
     if language == lang::Lang::TypeScript
         && let Some(script) = cmd.args.first()
     {
@@ -543,6 +562,9 @@ pub fn doctor(user: &Path, home: &Path, write: bool) -> Result<(), String> {
                     lang::Lang::Go => "gopls",
                     lang::Lang::TypeScript => "typescript_server",
                     lang::Lang::Python => "python_server",
+                    lang::Lang::Cpp => "clangd",
+                    lang::Lang::Kotlin => "kotlin_server",
+                    lang::Lang::Swift => "sourcekit_lsp",
                 };
                 let p = if l == lang::Lang::TypeScript {
                     PathBuf::from(cmd.args.first().unwrap())

@@ -6,6 +6,7 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -168,6 +169,10 @@ pub fn server_root(file: &Path, session: &Path, language: Lang) -> (PathBuf, boo
                 Lang::Rust => std::fs::read_to_string(dir.join("Cargo.toml"))
                     .is_ok_and(|s| s.lines().any(|l| l.trim().starts_with("[workspace"))),
                 Lang::Go => dir.join("go.work").is_file(),
+                Lang::Kotlin => {
+                    dir.join("settings.gradle").is_file()
+                        || dir.join("settings.gradle.kts").is_file()
+                }
                 _ => true,
             };
             if outer {
@@ -187,11 +192,34 @@ pub fn server_root(file: &Path, session: &Path, language: Lang) -> (PathBuf, boo
     (found.unwrap_or_else(|| dir.to_path_buf()), missing)
 }
 
+fn starting_message(language: Lang, elapsed: Duration) -> String {
+    format!(
+        "{} is starting ({} s); call again",
+        language.display(),
+        elapsed.as_secs()
+    )
+}
 type ServerKey = (PathBuf, Lang);
+fn clangd_notice(language: Lang, root: &Path) -> Option<&'static str> {
+    (language == Lang::Cpp
+        && ![
+            "compile_commands.json",
+            "build/compile_commands.json",
+            "compile_flags.txt",
+        ]
+        .iter()
+        .any(|p| root.join(p).is_file()))
+    .then_some("clangd: no compile_commands.json; only open files are searched")
+}
 struct ServerEntry {
     client: Option<Arc<Client>>,
+    starting: Option<Arc<Starting>>,
     last_call: Instant,
     failures: Vec<Instant>,
+}
+struct Starting {
+    at: Instant,
+    error: Mutex<Option<Error>>,
 }
 #[derive(Debug, PartialEq, Eq)]
 enum Recovery {
@@ -227,6 +255,8 @@ pub struct Shared {
     servers: Mutex<HashMap<ServerKey, ServerEntry>>,
     writes: Mutex<()>,
     managed: bool,
+    stopping: AtomicBool,
+    starts: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 impl Shared {
     pub fn new(home: PathBuf) -> Self {
@@ -241,6 +271,8 @@ impl Shared {
             servers: Mutex::new(HashMap::new()),
             writes: Mutex::new(()),
             managed,
+            stopping: AtomicBool::new(false),
+            starts: Mutex::new(Vec::new()),
         }
     }
     fn event(&self, event: &str, key: &ServerKey) {
@@ -254,14 +286,21 @@ impl Shared {
     }
     pub fn stop(&self) {
         let mut map = lock(&self.servers);
-        for (_, entry) in map.drain() {
+        self.stopping.store(true, Ordering::SeqCst);
+        let entries: Vec<_> = map.drain().map(|(_, entry)| entry).collect();
+        drop(map);
+        for entry in entries {
             if let Some(client) = entry.client {
                 client.stop();
             }
         }
+        for start in lock(&self.starts).drain(..) {
+            let _ = start.join();
+        }
     }
     pub fn restart(&self) {
         self.stop();
+        self.stopping.store(false, Ordering::SeqCst);
         crate::daemon::log(&self.home, "daemon.log", "restart");
     }
     pub fn housekeep(&self, idle: Duration, all: bool) {
@@ -285,13 +324,18 @@ impl Shared {
                 }
             }
         }
+        map.retain(|_, e| {
+            !(e.starting.is_some() && (all || now.duration_since(e.last_call) >= idle))
+        });
+        drop(map);
         for client in stopped {
             client.stop();
         }
-        drop(map);
     }
     pub fn has_servers(&self) -> bool {
-        lock(&self.servers).values().any(|e| e.client.is_some())
+        lock(&self.servers)
+            .values()
+            .any(|e| e.client.is_some() || e.starting.is_some())
     }
     pub fn status_text(&self) -> String {
         lock(&self.servers)
@@ -330,8 +374,17 @@ impl Tools {
     }
     fn client(&self, root: &Path, language: Lang, deadline: Instant) -> Result<Arc<Client>, Error> {
         let key = (root.to_path_buf(), language);
+        let mut waiting: Option<Arc<Starting>> = None;
         loop {
             let now = Instant::now();
+            if let Some(start) = &waiting
+                && let Some(error) = lock(&start.error).clone()
+            {
+                return Err(error);
+            }
+            if self.shared.stopping.load(Ordering::SeqCst) {
+                return Err(Error::Stopped);
+            }
             let mut map = loop {
                 match self.shared.servers.try_lock() {
                     Ok(map) => break map,
@@ -349,7 +402,24 @@ impl Tools {
                     }
                 }
             };
+            if let Some(start) = &waiting
+                && let Some(error) = lock(&start.error).clone()
+            {
+                return Err(error);
+            }
             if let Some(e) = map.get_mut(&key) {
+                if let Some(start) = &e.starting {
+                    let start = start.clone();
+                    waiting = Some(start.clone());
+                    drop(map);
+                    if now >= deadline {
+                        return Err(Error::Other(starting_message(language, start.at.elapsed())));
+                    }
+                    std::thread::sleep(
+                        Duration::from_millis(20).min(deadline.saturating_duration_since(now)),
+                    );
+                    continue;
+                }
                 if let Some(c) = &e.client {
                     if c.alive() {
                         e.last_call = now;
@@ -391,7 +461,13 @@ impl Tools {
                     }
                 }
             }
-            if self.shared.managed && map.values().filter(|e| e.client.is_some()).count() >= 6 {
+            if self.shared.managed
+                && map
+                    .values()
+                    .filter(|e| e.client.is_some() || e.starting.is_some())
+                    .count()
+                    >= 6
+            {
                 let victim = map
                     .iter()
                     .filter(|(_, e)| e.client.as_ref().is_some_and(|c| Arc::strong_count(c) == 1))
@@ -400,8 +476,8 @@ impl Tools {
                 if let Some(victim) = victim {
                     let c = map.get_mut(&victim).unwrap().client.take().unwrap();
                     self.shared.event("evicted", &victim);
-                    c.stop();
                     drop(map);
+                    c.stop();
                     continue;
                 }
                 drop(map);
@@ -415,34 +491,70 @@ impl Tools {
                 );
                 continue;
             }
-            match Client::start(root, &self.shared.home, language, deadline) {
-                Ok(c) => {
-                    let e = map.entry(key.clone()).or_insert_with(|| ServerEntry {
-                        client: None,
-                        last_call: now,
-                        failures: Vec::new(),
+            let start = Arc::new(Starting {
+                at: Instant::now(),
+                error: Mutex::new(None),
+            });
+            let e = map.entry(key.clone()).or_insert_with(|| ServerEntry {
+                client: None,
+                starting: None,
+                last_call: start.at,
+                failures: Vec::new(),
+            });
+            e.starting = Some(start.clone());
+            e.last_call = start.at;
+            waiting = Some(start.clone());
+            let shared = self.shared.clone();
+            let thread_key = key.clone();
+            let handle = std::thread::spawn(move || {
+                let limit = if language == Lang::Kotlin { 180 } else { 60 };
+                let result = crate::lang::locate(language, &thread_key.0, &shared.home)
+                    .map_err(Error::Other)
+                    .and_then(|command| {
+                        Client::start(
+                            &thread_key.0,
+                            &shared.home,
+                            language,
+                            Instant::now() + Duration::from_secs(limit),
+                            command,
+                        )
                     });
-                    e.client = Some(c.clone());
-                    e.last_call = now;
-                    self.shared.event("server started", &key);
-                    return Ok(c);
-                }
-                Err(err) => {
-                    if self.shared.managed && matches!(err, Error::Stopped) {
-                        let e = map.entry(key.clone()).or_insert_with(|| ServerEntry {
-                            client: None,
-                            last_call: now,
-                            failures: Vec::new(),
-                        });
-                        e.failures.push(Instant::now());
-                        self.shared.event("crashed", &key);
-                        if matches!(recovery(&e.failures, Instant::now()), Recovery::Broken) {
-                            self.shared.event("broken", &key);
-                        }
+                let mut map = lock(&shared.servers);
+                let Some(entry) = map
+                    .get_mut(&thread_key)
+                    .filter(|e| e.starting.as_ref().is_some_and(|s| Arc::ptr_eq(s, &start)))
+                else {
+                    drop(map);
+                    if let Ok(client) = result {
+                        client.stop();
                     }
-                    return Err(err);
+                    return;
+                };
+                entry.starting = None;
+                match result {
+                    Ok(client) => {
+                        entry.client = Some(client);
+                        entry.last_call = Instant::now();
+                        shared.event("server started", &thread_key);
+                    }
+                    Err(error) => {
+                        if shared.managed && matches!(error, Error::Stopped) {
+                            entry.failures.push(Instant::now());
+                            shared.event("crashed", &thread_key);
+                            if matches!(recovery(&entry.failures, Instant::now()), Recovery::Broken)
+                            {
+                                shared.event("broken", &thread_key);
+                            }
+                        }
+                        *lock(&start.error) = Some(error);
+                    }
                 }
-            }
+            });
+            let mut starts = lock(&self.shared.starts);
+            starts.retain(|thread| !thread.is_finished());
+            starts.push(handle);
+            drop(starts);
+            drop(map);
         }
     }
     pub fn call(&self, name: &str, args: Option<&Value>) -> Result<String, String> {
@@ -538,6 +650,9 @@ impl Tools {
                     continue;
                 }
                 let (server, missing) = server_root(&file, root, language);
+                if let Some(notice) = clangd_notice(language, &server) {
+                    notices.push(notice.to_owned());
+                }
                 if missing {
                     continue;
                 }
@@ -554,6 +669,9 @@ impl Tools {
                                 Lang::Go => "Go",
                                 Lang::TypeScript => "TypeScript/JavaScript",
                                 Lang::Python => "Python",
+                                Lang::Cpp => "C/C++",
+                                Lang::Kotlin => "Kotlin",
+                                Lang::Swift => "Swift",
                             }
                         ));
                         continue;
@@ -816,13 +934,18 @@ impl Tools {
                 });
             }
         }
-        Ok(format_references(
+        let mut output = format_references(
             &selected.path,
             &refs,
             outside.len(),
             first_outside.as_deref(),
             max,
-        ))
+        );
+        if let Some(notice) = clangd_notice(language, &server) {
+            output.push('\n');
+            output.push_str(notice);
+        }
+        Ok(output)
     }
     pub fn rename(&self, args: Option<&Value>) -> Result<String, String> {
         let name = args
@@ -891,7 +1014,11 @@ impl Tools {
             ),
             ("position", selected.position.clone()),
         ]);
-        match client.rename_request("textDocument/prepareRename", params.clone(), deadline) {
+        match if language == Lang::Kotlin {
+            Ok(Value::Bool(true))
+        } else {
+            client.rename_request("textDocument/prepareRename", params.clone(), deadline)
+        } {
             Ok(Value::Null) => {
                 return Err("not renamed: the language server refuses to rename this".into());
             }
@@ -906,7 +1033,7 @@ impl Tools {
         rename_params.push(("newName".into(), crate::lsp::s(new_name)));
         let rename_params = Value::Obj(rename_params);
         let mut retry = false;
-        let mut files = loop {
+        let files = loop {
             let result = client
                 .rename_request("textDocument/rename", rename_params.clone(), deadline)
                 .map_err(|e| format!("not renamed: {e}"))?;
@@ -915,9 +1042,16 @@ impl Tools {
                 f.edits.iter().find_map(|e| {
                     let (a, b) = crate::edit::range_bytes(&f.text, e.range, &encoding).ok()?;
                     let actual = &f.text[a..b];
+                    // kotlin-lsp sends the smallest difference ("ing" → ""), not the whole name.
+                    let word = |c: char| c.is_alphanumeric() || c == '_';
+                    let left = f.text[..a].trim_end_matches(word).len();
+                    let right = b + f.text[b..].len() - f.text[b..].trim_start_matches(word).len();
                     if actual == old_name
                         || (actual.contains(old_name)
                             && actual.replace(old_name, new_name) == e.new_text)
+                        || (&f.text[left..right] == old_name
+                            && format!("{}{}{}", &f.text[left..a], e.new_text, &f.text[b..right])
+                                == new_name)
                     {
                         None
                     } else {
@@ -986,8 +1120,17 @@ impl Tools {
             }
             written.push(f);
         }
-        let mut after = Vec::new();
-        for (i, f) in files.iter_mut().enumerate() {
+        // Every file gets its new text before any is checked: one file's errors depend on the others.
+        // clangd builds a source file against the headers it holds as open text: headers go first.
+        let header = |f: &RenameFile| {
+            let ext = f.file.extension().and_then(|e| e.to_str()).unwrap_or("");
+            matches!(ext, "h" | "hpp" | "hh" | "hxx")
+        };
+        let mut order: Vec<usize> = (0..files.len()).collect();
+        order.sort_by_key(|i| !header(&files[*i]));
+        let mut sends = vec![(0, false); files.len()];
+        for i in order {
+            let f = &files[i];
             let pushes = push_count(&client, &f.file);
             let sent = client.open(&f.file, &f.new_text).unwrap_or(false);
             let _ = client.notify(
@@ -997,11 +1140,13 @@ impl Tools {
                     crate::lsp::obj(vec![("uri", crate::lsp::s(&crate::lsp::uri(&f.file)))]),
                 )]),
             );
-            if i < 20 {
-                after.push(current_diagnostics(
-                    &client, &f.file, language, sent, pushes, deadline,
-                ));
-            }
+            sends[i] = (pushes, sent);
+        }
+        let mut after = Vec::new();
+        for (f, (pushes, sent)) in files.iter().zip(sends).take(20) {
+            after.push(current_diagnostics(
+                &client, &f.file, language, sent, pushes, deadline,
+            ));
         }
         let count: usize = files.iter().map(|f| f.edits.len()).sum();
         let mut listing = files
@@ -1015,13 +1160,14 @@ impl Tools {
         }
         let diagnostics = rename_diagnostics(language, &files, &before, &after);
         Ok(format!(
-            "renamed {} → {}: {} edits in {} files\n  {}\n{}",
+            "renamed {} → {}: {} edits in {} files\n  {}\n{}{}",
             selected.path,
             new_name,
             count,
             files.len(),
             listing,
-            diagnostics
+            diagnostics,
+            clangd_notice(language, &server).map_or(String::new(), |n| format!("\n{n}"))
         ))
     }
     pub fn replace_symbol(&self, args: Option<&Value>) -> Result<String, String> {
@@ -1628,6 +1774,7 @@ fn normalize_symbols(mut tree: Value, language: Lang) -> Value {
         }
         for item in items {
             let parent_kind = number(item.get("kind"));
+            let parent_name = item.str_at("name").unwrap_or("").to_owned();
             if let Value::Obj(fields) = item {
                 if top
                     && language == Lang::Go
@@ -1645,9 +1792,23 @@ fn normalize_symbols(mut tree: Value, language: Lang) -> Value {
                         *name = format!("{receiver}/{method}");
                     }
                 }
+                // clangd names a method defined outside its class `Class::method`.
+                if language == Lang::Cpp
+                    && let Some((_, Value::Str(name))) =
+                        fields.iter_mut().find(|(k, _)| k == "name")
+                    && name.contains("::")
+                {
+                    *name = name.replace("::", "/");
+                }
                 if let Some((_, Value::Arr(children))) =
                     fields.iter_mut().find(|(k, _)| k == "children")
                 {
+                    if language == Lang::Kotlin {
+                        children.retain(|c| {
+                            number(c.get("kind")) != 9
+                                || c.str_at("name") != Some(parent_name.as_str())
+                        });
+                    }
                     if language == Lang::Python && matches!(parent_kind, 6 | 9 | 12) {
                         children.retain(|c| number(c.get("kind")) != 13);
                     }
@@ -1905,10 +2066,16 @@ fn current_diagnostics(
         Lang::Rust => (Duration::from_secs(4), Duration::ZERO),
         Lang::Python => (Duration::from_secs(3), Duration::from_millis(300)),
         Lang::Go => (Duration::from_secs(2), Duration::from_millis(300)),
+        // clangd rebuilds the headers of a file before its final push: seconds on a big project.
+        Lang::Cpp => (Duration::from_secs(20), Duration::from_millis(500)),
+        Lang::Kotlin | Lang::Swift => (Duration::from_secs(5), Duration::ZERO),
         _ => (Duration::from_secs(3), Duration::from_secs(1)),
     };
     let end = (Instant::now() + limit).min(deadline);
-    if matches!(language, Lang::Rust | Lang::Python) {
+    if matches!(
+        language,
+        Lang::Rust | Lang::Python | Lang::Kotlin | Lang::Swift
+    ) {
         let result = pull_diagnostic(client, file, end);
         match classify_pull(&result) {
             PullAttempt::Full => {
@@ -1923,17 +2090,38 @@ fn current_diagnostics(
     {
         return Some(items);
     }
-    if language == Lang::Go {
+    if matches!(language, Lang::Go | Lang::Cpp) {
         // gopls names the version each push is for; pushes for older versions arrive late.
         let sent = client.version(file)?;
+        // clangd pushes once from the old headers, goes idle, and pushes again 70 ms later
+        // (measured): its answer counts once it has stood for half a second.
+        let hold = if language == Lang::Cpp {
+            quiet
+        } else {
+            Duration::ZERO
+        };
+        let mut stable: Option<(u64, Instant)> = None;
         loop {
             let state = lock(&client.state);
+            let pushes = state.diagnostic_pushes.get(file).copied().unwrap_or(0);
             if state
                 .diagnostic_versions
                 .get(file)
                 .is_some_and(|v| *v >= sent)
+                && !state.busy_files.contains(file)
             {
-                return Some(state.diagnostics.get(file).cloned().unwrap_or_default());
+                match stable {
+                    Some((n, since)) if n == pushes && since.elapsed() >= hold => {
+                        return Some(state.diagnostics.get(file).cloned().unwrap_or_default());
+                    }
+                    Some((n, _)) if n == pushes => {}
+                    _ => stable = Some((pushes, Instant::now())),
+                }
+                if hold.is_zero() {
+                    return Some(state.diagnostics.get(file).cloned().unwrap_or_default());
+                }
+            } else {
+                stable = None;
             }
             drop(state);
             if Instant::now() >= end {
@@ -3308,6 +3496,7 @@ pub fn probe(file: &str, project: Option<PathBuf>, home: PathBuf) -> Result<(), 
         &home,
         Lang::Rust,
         Instant::now() + Duration::from_secs(45),
+        crate::lang::locate(Lang::Rust, &server, &home)?,
     )
     .map_err(|e| e.to_string())?;
     println!(
@@ -3368,6 +3557,23 @@ pub fn probe(file: &str, project: Option<PathBuf>, home: PathBuf) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn startup_message_and_kotlin_constructor() {
+        use super::*;
+        assert_eq!(
+            starting_message(Lang::Kotlin, Duration::from_secs(12)),
+            "kotlin-lsp is starting (12 s); call again"
+        );
+        let tree = crate::json::parse(r#"[{"name":"Foo","kind":5,"children":[{"name":"Foo","kind":9},{"name":"arg","kind":13}]}]"#).unwrap();
+        let normalized = normalize_symbols(tree, Lang::Kotlin);
+        let children = normalized.as_array().unwrap()[0]
+            .get("children")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].str_at("name"), Some("arg"));
+    }
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 

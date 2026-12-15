@@ -267,15 +267,17 @@ fn prefix_ok(prefix: &str, language: Lang) -> bool {
             &["export", "default", "declare", "const", "let", "var"],
             true,
         ),
-        Lang::Rust | Lang::Python => prefix.chars().all(horiz_ws),
+        Lang::Rust | Lang::Python | Lang::Cpp | Lang::Kotlin | Lang::Swift => {
+            prefix.chars().all(horiz_ws)
+        }
     }
 }
 
 fn suffix_ok(suffix: &str, language: Lang) -> bool {
     let rest = match language {
         Lang::Rust | Lang::Python => suffix.strip_prefix(',').unwrap_or(suffix),
-        Lang::TypeScript => suffix.strip_prefix(';').unwrap_or(suffix),
-        Lang::Go => suffix,
+        Lang::TypeScript | Lang::Cpp => suffix.strip_prefix(';').unwrap_or(suffix),
+        Lang::Go | Lang::Kotlin | Lang::Swift => suffix,
     };
     let rest = trim_start_ws(rest);
     if rest.is_empty() {
@@ -283,7 +285,16 @@ fn suffix_ok(suffix: &str, language: Lang) -> bool {
     }
     match language {
         Lang::Python => rest.starts_with('#'),
-        Lang::Rust | Lang::Go | Lang::TypeScript => rest.starts_with("//"),
+        Lang::Cpp => {
+            rest.starts_with("//")
+                || rest
+                    .strip_prefix("/*")
+                    .and_then(|s| s.split_once("*/"))
+                    .is_some_and(|(_, tail)| tail.chars().all(horiz_ws))
+        }
+        Lang::Rust | Lang::Go | Lang::TypeScript | Lang::Kotlin | Lang::Swift => {
+            rest.starts_with("//")
+        }
     }
 }
 
@@ -298,13 +309,15 @@ fn marker_line(line: &str, language: Lang) -> bool {
         Lang::Go => text.starts_with("//"),
         Lang::TypeScript => text.starts_with("//") || text.starts_with('@'),
         Lang::Python => text.starts_with('#') || text.starts_with('@'),
+        Lang::Cpp => text.starts_with("//"),
+        Lang::Kotlin | Lang::Swift => text.starts_with("//") || text.starts_with('@'),
     }
 }
 
 fn block_open(line: &str, language: Lang) -> bool {
     let text = trim_start_ws(line);
     match language {
-        Lang::Rust | Lang::Go => text.starts_with("/*"),
+        Lang::Rust | Lang::Go | Lang::Cpp | Lang::Kotlin | Lang::Swift => text.starts_with("/*"),
         Lang::TypeScript => text.starts_with("/**"),
         Lang::Python => false,
     }
@@ -1082,6 +1095,31 @@ mod tests {
         name: &str,
     ) -> (usize, usize) {
         symbol_text(text, language, encoding, symbol, selection, name).expect("symbol")
+    }
+
+    #[test]
+    fn new_language_boundaries_and_comments() {
+        for language in [Lang::Cpp, Lang::Kotlin, Lang::Swift] {
+            assert!(prefix_ok(" \t", language));
+            assert!(!prefix_ok("    case ", language));
+            assert!(suffix_ok(" // comment", language));
+            assert!(!suffix_ok(" other_code", language));
+        }
+        assert!(suffix_ok("; /* comment */", Lang::Cpp));
+        assert!(!suffix_ok("; /* comment */ code", Lang::Cpp));
+        assert_eq!(attach_above(&["// comment", "void f();"], 1, Lang::Cpp), 0);
+        assert_eq!(
+            attach_above(&["/** KDoc */", "class Foo"], 0, Lang::Kotlin),
+            0
+        );
+        assert_eq!(
+            attach_above(&["/// comment", "func f() {}"], 1, Lang::Swift),
+            0
+        );
+        assert_eq!(
+            attach_above(&["@Annotation", "class Foo"], 1, Lang::Kotlin),
+            0
+        );
     }
 
     #[test]

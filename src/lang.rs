@@ -8,16 +8,30 @@ pub enum Lang {
     Go,
     TypeScript,
     Python,
+    Cpp,
+    Kotlin,
+    Swift,
 }
 
 impl Lang {
-    pub const ALL: [Self; 4] = [Self::Rust, Self::Go, Self::TypeScript, Self::Python];
+    pub const ALL: [Self; 7] = [
+        Self::Rust,
+        Self::Go,
+        Self::TypeScript,
+        Self::Python,
+        Self::Cpp,
+        Self::Kotlin,
+        Self::Swift,
+    ];
     pub fn from_path(path: &Path) -> Option<Self> {
         match path.extension()?.to_str()? {
             "rs" => Some(Self::Rust),
             "go" => Some(Self::Go),
             "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some(Self::TypeScript),
             "py" | "pyi" => Some(Self::Python),
+            "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(Self::Cpp),
+            "kt" | "kts" => Some(Self::Kotlin),
+            "swift" => Some(Self::Swift),
             _ => None,
         }
     }
@@ -26,6 +40,15 @@ impl Lang {
             Self::Rust => "rust",
             Self::Go => "go",
             Self::Python => "python",
+            Self::Cpp => {
+                if path.extension().is_some_and(|e| e == "c") {
+                    "c"
+                } else {
+                    "cpp"
+                }
+            }
+            Self::Kotlin => "kotlin",
+            Self::Swift => "swift",
             Self::TypeScript => match path.extension().and_then(|e| e.to_str()) {
                 Some("tsx") => "typescriptreact",
                 Some("jsx") => "javascriptreact",
@@ -40,6 +63,9 @@ impl Lang {
             Self::Go => "go",
             Self::TypeScript => "typescript",
             Self::Python => "python",
+            Self::Cpp => "cpp",
+            Self::Kotlin => "kotlin",
+            Self::Swift => "swift",
         }
     }
     pub fn display(self) -> &'static str {
@@ -48,6 +74,9 @@ impl Lang {
             Self::Go => "gopls",
             Self::TypeScript => "typescript-language-server",
             Self::Python => "basedpyright",
+            Self::Cpp => "clangd",
+            Self::Kotlin => "kotlin-lsp",
+            Self::Swift => "sourcekit-lsp",
         }
     }
     pub fn markers(self) -> &'static [&'static str] {
@@ -62,6 +91,22 @@ impl Lang {
                 "setup.cfg",
                 "requirements.txt",
             ],
+            Self::Cpp => &[
+                "compile_commands.json",
+                "compile_flags.txt",
+                ".clangd",
+                "CMakeLists.txt",
+                "meson.build",
+                "Makefile",
+            ],
+            Self::Kotlin => &[
+                "settings.gradle.kts",
+                "settings.gradle",
+                "build.gradle.kts",
+                "build.gradle",
+                "pom.xml",
+            ],
+            Self::Swift => &["Package.swift"],
         }
     }
     pub fn limit(self) -> Option<usize> {
@@ -103,6 +148,16 @@ fn on_path(exe: &str) -> Option<PathBuf> {
 fn exe(name: &str) -> String {
     format!("{name}{}", if cfg!(windows) { ".exe" } else { "" })
 }
+#[cfg(target_os = "macos")]
+fn xcrun_find(name: &str) -> Option<PathBuf> {
+    let output = Command::new("xcrun").args(["--find", name]).output().ok()?;
+    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    (output.status.success() && path.is_file()).then_some(path)
+}
+#[cfg(not(target_os = "macos"))]
+fn xcrun_find(_name: &str) -> Option<PathBuf> {
+    None
+}
 pub fn locate(language: Lang, root: &Path, home: &Path) -> Result<ServerCommand, String> {
     let (key, hint) = match language {
         Lang::Rust => ("rust_analyzer", "rustup component add rust-analyzer"),
@@ -112,6 +167,18 @@ pub fn locate(language: Lang, root: &Path, home: &Path) -> Result<ServerCommand,
             "npm install -g typescript-language-server typescript",
         ),
         Lang::Python => ("python_server", "uv tool install basedpyright"),
+        Lang::Cpp => (
+            "clangd",
+            "install LLVM (winget install LLVM.LLVM, brew install llvm)",
+        ),
+        Lang::Kotlin => (
+            "kotlin_server",
+            "brew install JetBrains/utils/kotlin-lsp, or download it from github.com/Kotlin/kotlin-lsp",
+        ),
+        Lang::Swift => (
+            "sourcekit_lsp",
+            "install the Swift toolchain (swift.org/install)",
+        ),
     };
     let configured = std::fs::read_to_string(home.join("config"))
         .ok()
@@ -127,6 +194,29 @@ pub fn locate(language: Lang, root: &Path, home: &Path) -> Result<ServerCommand,
     let mut tsserver = None;
     let mut args = Vec::new();
     let program = match language {
+        Lang::Cpp | Lang::Swift | Lang::Kotlin => {
+            let name = match language {
+                Lang::Cpp => exe("clangd"),
+                Lang::Swift => exe("sourcekit-lsp"),
+                _ => {
+                    args.push("--stdio".into());
+                    if cfg!(windows) {
+                        "kotlin-lsp.cmd".into()
+                    } else {
+                        "kotlin-lsp".into()
+                    }
+                }
+            };
+            configured
+                .filter(|p| p.is_file())
+                .or_else(|| on_path(&name))
+                .or_else(|| {
+                    (language != Lang::Kotlin)
+                        .then(|| xcrun_find(&name))
+                        .flatten()
+                })
+                .ok_or_else(missing)?
+        }
         Lang::TypeScript => {
             let package = configured
                 .or_else(|| {
@@ -298,6 +388,17 @@ mod tests {
             ("cts", Lang::TypeScript, "typescript"),
             ("py", Lang::Python, "python"),
             ("pyi", Lang::Python, "python"),
+            ("c", Lang::Cpp, "c"),
+            ("h", Lang::Cpp, "cpp"),
+            ("cc", Lang::Cpp, "cpp"),
+            ("cpp", Lang::Cpp, "cpp"),
+            ("cxx", Lang::Cpp, "cpp"),
+            ("hpp", Lang::Cpp, "cpp"),
+            ("hh", Lang::Cpp, "cpp"),
+            ("hxx", Lang::Cpp, "cpp"),
+            ("kt", Lang::Kotlin, "kotlin"),
+            ("kts", Lang::Kotlin, "kotlin"),
+            ("swift", Lang::Swift, "swift"),
         ] {
             let path = PathBuf::from(format!("file.{ext}"));
             assert_eq!(Lang::from_path(&path), Some(lang));

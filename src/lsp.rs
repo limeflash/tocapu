@@ -44,7 +44,7 @@ pub fn uri(path: &Path) -> String {
     out
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Error {
     Timeout,
     Stopped,
@@ -71,11 +71,15 @@ pub struct State {
     pub health: String,
     pub message: String,
     pub progress: String,
+    pub progress_tokens: BTreeSet<String>,
+    pub index_ended: Option<Instant>,
     pub requests: BTreeSet<String>,
     pub diagnostics: HashMap<PathBuf, Vec<Value>>,
     pub diagnostic_pushes: HashMap<PathBuf, u64>,
     /// Document version the last push named (gopls names it).
     pub diagnostic_versions: HashMap<PathBuf, u64>,
+    /// Files clangd is still building; its first push after a header change is stale.
+    pub busy_files: std::collections::HashSet<PathBuf>,
     pub flycheck: Flycheck,
     flycheck_tokens: BTreeSet<String>,
 }
@@ -180,6 +184,7 @@ pub struct Client {
     pub encoding: Mutex<String>,
     pub spawned: Instant,
     pub initialized: Mutex<Duration>,
+    index_required: bool,
 }
 
 fn send(out: &Mutex<ChildStdin>, value: &Value) -> io::Result<()> {
@@ -328,6 +333,23 @@ fn reader(
                         let old = st.flycheck;
                         st.flycheck = flycheck_transition(old, params, &mut st.flycheck_tokens);
                         if let Some(v) = params.get("value") {
+                            if let Some(token) = params.str_at("token") {
+                                match v.str_at("kind") {
+                                    Some("begin") => {
+                                        st.progress_tokens.insert(token.to_owned());
+                                    }
+                                    Some("end") => {
+                                        st.progress_tokens.remove(token);
+                                        if token == "backgroundIndexProgress"
+                                            || token.starts_with("indexing.")
+                                            || token.starts_with("package-reloading.")
+                                        {
+                                            st.index_ended = Some(Instant::now());
+                                        }
+                                    }
+                                    _ => (),
+                                }
+                            }
                             let title = v.str_at("title").unwrap_or("");
                             let message = v.str_at("message").unwrap_or("");
                             if !title.is_empty() || !message.is_empty() {
@@ -336,6 +358,19 @@ fn reader(
                                     .filter(|x| !x.is_empty())
                                     .collect::<Vec<_>>()
                                     .join(": ");
+                            }
+                        }
+                    }
+                    "textDocument/clangd.fileStatus" => {
+                        if let Some(path) = params
+                            .str_at("uri")
+                            .and_then(decode_file_uri)
+                            .and_then(|p| crate::tools::canonical(&p).ok())
+                        {
+                            if params.str_at("state") == Some("idle") {
+                                st.busy_files.remove(&path);
+                            } else {
+                                st.busy_files.insert(path);
                             }
                         }
                     }
@@ -373,8 +408,8 @@ impl Client {
         home: &Path,
         language: lang::Lang,
         deadline: Instant,
+        command: lang::ServerCommand,
     ) -> Result<Arc<Self>, Error> {
-        let command = lang::locate(language, root, home).map_err(Error::Other)?;
         let mut hash = 0xcbf29ce484222325u64;
         for b in root.to_string_lossy().bytes() {
             hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
@@ -441,6 +476,15 @@ impl Client {
             encoding: Mutex::new("utf-16".into()),
             spawned,
             initialized: Mutex::new(Duration::ZERO),
+            index_required: language == lang::Lang::Swift
+                || language == lang::Lang::Cpp
+                    && [
+                        "compile_commands.json",
+                        "build/compile_commands.json",
+                        "compile_flags.txt",
+                    ]
+                    .iter()
+                    .any(|p| root.join(p).is_file()),
         });
         let bool_true = || Value::Bool(true);
         let params = obj(vec![
@@ -525,13 +569,12 @@ impl Client {
                             ("disableAutomaticTypingAcquisition", Value::Bool(true)),
                         ])
                     }
-                    lang::Lang::Python => Value::Null,
+                    lang::Lang::Cpp => obj(vec![("clangdFileStatus", bool_true())]),
+                    lang::Lang::Python | lang::Lang::Kotlin | lang::Lang::Swift => Value::Null,
                 },
             ),
         ]);
-        let timeout = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_secs(30));
+        let timeout = deadline.saturating_duration_since(Instant::now());
         let result = c.request("initialize", params, timeout)?;
         *lock(&c.initialized) = spawned.elapsed();
         if let Some(enc) = result
@@ -685,14 +728,38 @@ impl Client {
     }
     pub fn wait_loaded(&self, deadline: Instant) -> Result<(), String> {
         let python = self.language == lang::Lang::Python;
-        if self.language != lang::Lang::Rust && !python {
+        if self.language != lang::Lang::Rust && !python && !self.index_required {
             return Ok(());
         }
         loop {
             let st = lock(&self.state);
+            if self.index_required {
+                let active = st.progress_tokens.iter().any(|token| match self.language {
+                    lang::Lang::Cpp => token == "backgroundIndexProgress",
+                    lang::Lang::Swift => {
+                        token.starts_with("indexing.") || token.starts_with("package-reloading.")
+                    }
+                    _ => false,
+                });
+                // sourcekit-lsp began its index 5 s after start here, and answers with a partial
+                // list until then. ponytail: fixed waits; an index that begins later is not seen.
+                let first = if self.language == lang::Lang::Swift {
+                    15
+                } else {
+                    3
+                };
+                let settled = match st.index_ended {
+                    Some(t) => t.elapsed() >= Duration::from_secs(1),
+                    None => self.spawned.elapsed() >= Duration::from_secs(first),
+                };
+                if !active && settled {
+                    return Ok(());
+                }
+            }
             // ponytail: Python falls back to 5 s after start if the log line never comes
-            if st.quiescent && st.health != "error"
-                || python && self.spawned.elapsed() > Duration::from_secs(5)
+            if !self.index_required
+                && (st.quiescent && st.health != "error"
+                    || python && self.spawned.elapsed() > Duration::from_secs(5))
             {
                 return Ok(());
             }
