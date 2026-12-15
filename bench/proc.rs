@@ -47,6 +47,7 @@ pub fn snapshot() -> Result<Vec<Process>, String> {
             });
         }
         #[cfg(unix)]
+        #[allow(clippy::collapsible_if)]
         if fields.len() >= 4 {
             if let (Ok(pid), Ok(parent), Ok(rss)) = (
                 fields[0].parse(),

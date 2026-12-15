@@ -6,7 +6,7 @@ mod json;
 mod lang;
 mod lsp;
 mod mcp;
-#[allow(dead_code)]
+#[allow(dead_code, clippy::items_after_test_module)]
 mod pipe;
 mod tools;
 
