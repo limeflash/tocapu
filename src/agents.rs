@@ -363,7 +363,10 @@ pub fn change(
                     let mut command = vec![quoted(&exe)];
                     command.extend(args.iter().map(|s| quoted(s)));
                     format!(
-                        "{{\"type\":\"local\",\"command\":[{}],\"enabled\":true}}",
+                        // OpenCode's `mcp.servers` entries allow no `enabled` key (schema
+                        // `Mcp.LocalConfigEncoded`, additionalProperties false); a server
+                        // connects unless `disabled` is set.
+                        "{{\"type\":\"local\",\"command\":[{}]}}",
                         command.join(", ")
                     )
                 }
@@ -689,6 +692,34 @@ mod tests {
                 (p, text.into())
             })
             .collect()
+    }
+    #[test]
+    fn opencode_entry_uses_only_keys_its_schema_allows() {
+        let t = Temp::new();
+        let original = prepare(&t);
+        change(&t.0, &t.0.join("tocapu"), false, None, true).unwrap();
+        let (p, _) = original
+            .iter()
+            .find(|(p, _)| p.to_string_lossy().contains("opencode"))
+            .unwrap();
+        let v = json::parse(&fs::read_to_string(p).unwrap()).unwrap();
+        let entry = v
+            .get("mcp")
+            .and_then(|m| m.get("servers"))
+            .and_then(|s| s.get("tocapu"))
+            .unwrap();
+        let allowed = [
+            "type", "command", "cwd", "environment", "disabled", "codemode", "timeout", "protocol",
+            "pool",
+        ];
+        match entry {
+            json::Value::Obj(fields) => {
+                for (key, _) in fields {
+                    assert!(allowed.contains(&key.as_str()), "OpenCode refuses key {key}");
+                }
+            }
+            other => panic!("not an object: {other:?}"),
+        }
     }
     #[test]
     fn install_repeat_uninstall_preserves_other_servers_and_backups() {
