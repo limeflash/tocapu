@@ -74,7 +74,7 @@ What is behind the rows where the tools differ, each seen again by hand:
   differ per tool, and the word-search oracle cannot pass Python fully for either.
 
 Only tocapu has these, so there is no Serena column: two sessions editing one file at the same moment (40 of
-40), killed language server and daemon (120 of 120 rounds without a half-written file), paths outside the
+40), killed language server and daemon (140 of 140 rounds without a half-written file), paths outside the
 project (16 of 16 refused).
 
 ### Not measured
