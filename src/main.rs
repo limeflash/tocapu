@@ -13,6 +13,14 @@ mod tools;
 use std::path::PathBuf;
 
 fn main() {
+    // `tocapu doctor | head`: the reader closing the pipe is not a crash.
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if info.to_string().contains("failed printing to stdout") {
+            std::process::exit(0);
+        }
+        default(info);
+    }));
     let mut args = std::env::args_os().skip(1);
     let first = args.next().unwrap_or_else(|| usage());
     let mut user_home = None;

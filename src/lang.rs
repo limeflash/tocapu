@@ -7,6 +7,7 @@ pub enum Lang {
     Rust,
     Go,
     TypeScript,
+    Vue,
     Python,
     Cpp,
     Kotlin,
@@ -14,10 +15,11 @@ pub enum Lang {
 }
 
 impl Lang {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Rust,
         Self::Go,
         Self::TypeScript,
+        Self::Vue,
         Self::Python,
         Self::Cpp,
         Self::Kotlin,
@@ -28,6 +30,7 @@ impl Lang {
             "rs" => Some(Self::Rust),
             "go" => Some(Self::Go),
             "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some(Self::TypeScript),
+            "vue" => Some(Self::Vue),
             "py" | "pyi" => Some(Self::Python),
             "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(Self::Cpp),
             "kt" | "kts" => Some(Self::Kotlin),
@@ -49,7 +52,9 @@ impl Lang {
             }
             Self::Kotlin => "kotlin",
             Self::Swift => "swift",
+            Self::Vue => "vue",
             Self::TypeScript => match path.extension().and_then(|e| e.to_str()) {
+                Some("vue") => "vue",
                 Some("tsx") => "typescriptreact",
                 Some("jsx") => "javascriptreact",
                 Some("js" | "mjs" | "cjs") => "javascript",
@@ -62,6 +67,7 @@ impl Lang {
             Self::Rust => "rust",
             Self::Go => "go",
             Self::TypeScript => "typescript",
+            Self::Vue => "vue",
             Self::Python => "python",
             Self::Cpp => "cpp",
             Self::Kotlin => "kotlin",
@@ -73,6 +79,7 @@ impl Lang {
             Self::Rust => "rust-analyzer",
             Self::Go => "gopls",
             Self::TypeScript => "typescript-language-server",
+            Self::Vue => "vue-language-server",
             Self::Python => "basedpyright",
             Self::Cpp => "clangd",
             Self::Kotlin => "kotlin-lsp",
@@ -83,7 +90,7 @@ impl Lang {
         match self {
             Self::Rust => &["Cargo.toml"],
             Self::Go => &["go.work", "go.mod"],
-            Self::TypeScript => &["tsconfig.json", "jsconfig.json", "package.json"],
+            Self::TypeScript | Self::Vue => &["tsconfig.json", "jsconfig.json", "package.json"],
             Self::Python => &[
                 "pyproject.toml",
                 "pyrightconfig.json",
@@ -148,6 +155,46 @@ fn on_path(exe: &str) -> Option<PathBuf> {
 fn exe(name: &str) -> String {
     format!("{name}{}", if cfg!(windows) { ".exe" } else { "" })
 }
+fn node_root(node: &Path, windows: bool) -> Option<PathBuf> {
+    let dir = node.parent()?;
+    Some(if windows {
+        dir.join("node_modules")
+    } else {
+        dir.join("../lib/node_modules")
+    })
+}
+fn global_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if cfg!(windows)
+        && let Some(app) = std::env::var_os("APPDATA")
+    {
+        roots.push(PathBuf::from(app).join("npm/node_modules"));
+    }
+    roots.extend([
+        PathBuf::from("/usr/local/lib/node_modules"),
+        PathBuf::from("/opt/homebrew/lib/node_modules"),
+    ]);
+    if let Some(root) = on_path(&exe("node"))
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .and_then(|p| node_root(&p, cfg!(windows)))
+    {
+        roots.push(root);
+    }
+    roots
+}
+pub fn vue_package(home: &Path) -> Option<PathBuf> {
+    let configured = std::fs::read_to_string(home.join("config"))
+        .ok()
+        .and_then(|s| config_value(&s, "vue_server"));
+    configured
+        .or_else(|| {
+            global_roots()
+                .into_iter()
+                .map(|p| p.join("@vue/language-server"))
+                .find(|p| p.join("bin/vue-language-server.js").is_file())
+        })
+        .filter(|p| p.join("bin/vue-language-server.js").is_file())
+}
 #[cfg(target_os = "macos")]
 fn xcrun_find(name: &str) -> Option<PathBuf> {
     let output = Command::new("xcrun").args(["--find", name]).output().ok()?;
@@ -166,6 +213,7 @@ pub fn locate(language: Lang, root: &Path, home: &Path) -> Result<ServerCommand,
             "typescript_server",
             "npm install -g typescript-language-server typescript",
         ),
+        Lang::Vue => ("vue_server", "npm install -g @vue/language-server"),
         Lang::Python => ("python_server", "uv tool install basedpyright"),
         Lang::Cpp => (
             "clangd",
@@ -217,23 +265,29 @@ pub fn locate(language: Lang, root: &Path, home: &Path) -> Result<ServerCommand,
                 })
                 .ok_or_else(missing)?
         }
+        Lang::Vue => {
+            let ts = locate(Lang::TypeScript, root, home)?;
+            tsserver = ts.tsserver;
+            if tsserver.is_none() {
+                return Err("typescript-language-server was not found. Install it with: npm install -g typescript-language-server typescript".into());
+            }
+            let package = vue_package(home).ok_or_else(missing)?;
+            args.push(
+                package
+                    .join("bin/vue-language-server.js")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            args.push("--stdio".into());
+            on_path(&exe("node")).ok_or_else(missing)?
+        }
         Lang::TypeScript => {
             let package = configured
                 .or_else(|| {
-                    let mut roots = Vec::new();
-                    if cfg!(windows)
-                        && let Some(app) = std::env::var_os("APPDATA")
-                    {
-                        roots.push(PathBuf::from(app).join("npm/node_modules"));
-                    }
-                    roots.extend([
-                        PathBuf::from("/usr/local/lib/node_modules"),
-                        PathBuf::from("/opt/homebrew/lib/node_modules"),
-                    ]);
-                    roots
+                    global_roots()
                         .into_iter()
-                        .find(|p| p.is_dir())
                         .map(|p| p.join("typescript-language-server"))
+                        .find(|p| p.join("package.json").is_file())
                 })
                 .ok_or_else(missing)?;
             let bin = std::fs::read_to_string(package.join("package.json"))
@@ -379,6 +433,7 @@ mod tests {
             ("rs", Lang::Rust, "rust"),
             ("go", Lang::Go, "go"),
             ("ts", Lang::TypeScript, "typescript"),
+            ("vue", Lang::Vue, "vue"),
             ("tsx", Lang::TypeScript, "typescriptreact"),
             ("jsx", Lang::TypeScript, "javascriptreact"),
             ("js", Lang::TypeScript, "javascript"),
@@ -405,6 +460,18 @@ mod tests {
             assert_eq!(lang.language_id(&path), id);
         }
         assert_eq!(Lang::from_path(Path::new("a.txt")), None);
+        assert_eq!(Lang::TypeScript.language_id(Path::new("a.vue")), "vue");
+    }
+    #[test]
+    fn node_global_root() {
+        assert_eq!(
+            node_root(Path::new("/opt/node/bin/node"), false),
+            Some(PathBuf::from("/opt/node/bin/../lib/node_modules"))
+        );
+        assert_eq!(
+            node_root(Path::new("/node/node.exe"), true),
+            Some(PathBuf::from("/node/node_modules"))
+        );
     }
     #[test]
     fn config_and_package_bins() {

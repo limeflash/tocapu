@@ -262,7 +262,7 @@ fn keyword_prefix(prefix: &str, words: &[&str], many: bool) -> bool {
 fn prefix_ok(prefix: &str, language: Lang) -> bool {
     match language {
         Lang::Go => keyword_prefix(prefix, &["type", "var", "const"], false),
-        Lang::TypeScript => keyword_prefix(
+        Lang::TypeScript | Lang::Vue => keyword_prefix(
             prefix,
             &["export", "default", "declare", "const", "let", "var"],
             true,
@@ -276,7 +276,7 @@ fn prefix_ok(prefix: &str, language: Lang) -> bool {
 fn suffix_ok(suffix: &str, language: Lang) -> bool {
     let rest = match language {
         Lang::Rust | Lang::Python => suffix.strip_prefix(',').unwrap_or(suffix),
-        Lang::TypeScript | Lang::Cpp => suffix.strip_prefix(';').unwrap_or(suffix),
+        Lang::TypeScript | Lang::Vue | Lang::Cpp => suffix.strip_prefix(';').unwrap_or(suffix),
         Lang::Go | Lang::Kotlin | Lang::Swift => suffix,
     };
     let rest = trim_start_ws(rest);
@@ -292,7 +292,7 @@ fn suffix_ok(suffix: &str, language: Lang) -> bool {
                     .and_then(|s| s.split_once("*/"))
                     .is_some_and(|(_, tail)| tail.chars().all(horiz_ws))
         }
-        Lang::Rust | Lang::Go | Lang::TypeScript | Lang::Kotlin | Lang::Swift => {
+        Lang::Rust | Lang::Go | Lang::TypeScript | Lang::Vue | Lang::Kotlin | Lang::Swift => {
             rest.starts_with("//")
         }
     }
@@ -307,7 +307,7 @@ fn marker_line(line: &str, language: Lang) -> bool {
     match language {
         Lang::Rust => text.starts_with("//") || text.starts_with("#["),
         Lang::Go => text.starts_with("//"),
-        Lang::TypeScript => text.starts_with("//") || text.starts_with('@'),
+        Lang::TypeScript | Lang::Vue => text.starts_with("//") || text.starts_with('@'),
         Lang::Python => text.starts_with('#') || text.starts_with('@'),
         Lang::Cpp => text.starts_with("//"),
         Lang::Kotlin | Lang::Swift => text.starts_with("//") || text.starts_with('@'),
@@ -318,7 +318,7 @@ fn block_open(line: &str, language: Lang) -> bool {
     let text = trim_start_ws(line);
     match language {
         Lang::Rust | Lang::Go | Lang::Cpp | Lang::Kotlin | Lang::Swift => text.starts_with("/*"),
-        Lang::TypeScript => text.starts_with("/**"),
+        Lang::TypeScript | Lang::Vue => text.starts_with("/**"),
         Lang::Python => false,
     }
 }

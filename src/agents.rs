@@ -468,6 +468,16 @@ fn agent_entry(user: &Path, agent: &str) -> Result<Option<String>, String> {
 }
 fn version(cmd: &lang::ServerCommand, language: lang::Lang) -> String {
     use std::process::{Command, Stdio};
+    if language == lang::Lang::Vue {
+        return cmd
+            .args
+            .first()
+            .and_then(|s| Path::new(s).parent()?.parent())
+            .and_then(|p| std::fs::read_to_string(p.join("package.json")).ok())
+            .and_then(|s| crate::json::parse(&s).ok())
+            .and_then(|v| v.str_at("version").map(str::to_owned))
+            .unwrap_or_else(|| "version unavailable".into());
+    }
     if language == lang::Lang::Kotlin {
         return cmd
             .program
@@ -561,12 +571,13 @@ pub fn doctor(user: &Path, home: &Path, write: bool) -> Result<(), String> {
                     lang::Lang::Rust => "rust_analyzer",
                     lang::Lang::Go => "gopls",
                     lang::Lang::TypeScript => "typescript_server",
+                    lang::Lang::Vue => "vue_server",
                     lang::Lang::Python => "python_server",
                     lang::Lang::Cpp => "clangd",
                     lang::Lang::Kotlin => "kotlin_server",
                     lang::Lang::Swift => "sourcekit_lsp",
                 };
-                let p = if l == lang::Lang::TypeScript {
+                let p = if matches!(l, lang::Lang::TypeScript | lang::Lang::Vue) {
                     PathBuf::from(cmd.args.first().unwrap())
                         .ancestors()
                         .find(|p| p.join("package.json").is_file())

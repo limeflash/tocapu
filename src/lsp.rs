@@ -169,6 +169,7 @@ pub fn decode_file_uri(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(path))
 }
 type Pending = HashMap<u64, mpsc::Sender<Value>>;
+type Relay = Arc<dyn Fn(&str, &Value) -> Option<Value> + Send + Sync>;
 pub struct Client {
     language: lang::Lang,
     child: Mutex<Child>,
@@ -185,6 +186,29 @@ pub struct Client {
     pub spawned: Instant,
     pub initialized: Mutex<Duration>,
     index_required: bool,
+    relay: Arc<Mutex<Option<Relay>>>,
+}
+
+fn relay_triples(params: &Value) -> Vec<(Value, String, Value)> {
+    params
+        .as_array()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|v| {
+            let a = v.as_array()?;
+            if a.len() != 3 {
+                return None;
+            }
+            Some((a[0].clone(), a[1].as_str()?.to_owned(), a[2].clone()))
+        })
+        .collect()
+}
+fn relay_response(id: Value, body: Value) -> Value {
+    array(vec![array(vec![id, body])])
+}
+fn vue_project(text: &str) -> bool {
+    // ponytail: substring test can match a string outside dependencies.
+    text.contains("\"vue\"")
 }
 
 fn send(out: &Mutex<ChildStdin>, value: &Value) -> io::Result<()> {
@@ -285,9 +309,10 @@ fn reader(
     pending: Arc<Mutex<Pending>>,
     state: Arc<Mutex<State>>,
     dead: Arc<AtomicBool>,
-    root: PathBuf,
-    language: lang::Lang,
+    context: (PathBuf, lang::Lang),
+    relay: Arc<Mutex<Option<Relay>>>,
 ) {
+    let (root, language) = context;
     let mut reader = BufReader::new(stdout);
     while let Ok(Some(msg)) = read_message(&mut reader) {
         if let Some(method) = msg.str_at("method") {
@@ -313,6 +338,26 @@ fn reader(
                 };
                 let _ = send(&out, &answer);
             } else if let Some(params) = msg.get("params") {
+                if method == "tsserver/request" {
+                    for (id, command, args) in relay_triples(params) {
+                        let relay = lock(&relay).clone();
+                        let out = out.clone();
+                        std::thread::spawn(move || {
+                            let body = relay
+                                .and_then(|f| f(&command, &args))
+                                .unwrap_or(Value::Null);
+                            let _ = send(
+                                &out,
+                                &obj(vec![
+                                    ("jsonrpc", s("2.0")),
+                                    ("method", s("tsserver/response")),
+                                    ("params", relay_response(id, body)),
+                                ]),
+                            );
+                        });
+                    }
+                    continue;
+                }
                 let mut st = lock(&state);
                 match method {
                     // basedpyright says "Found 83 source files" once its file list exists;
@@ -451,6 +496,7 @@ impl Client {
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let state = Arc::new(Mutex::new(State::default()));
         let dead = Arc::new(AtomicBool::new(false));
+        let relay = Arc::new(Mutex::new(None));
         {
             let (o, p, s, d, r) = (
                 out.clone(),
@@ -459,7 +505,8 @@ impl Client {
                 dead.clone(),
                 root.to_path_buf(),
             );
-            std::thread::spawn(move || reader(stdout, o, p, s, d, r, language));
+            let relay = relay.clone();
+            std::thread::spawn(move || reader(stdout, o, p, s, d, (r, language), relay));
         }
         let c = Arc::new(Self {
             language,
@@ -485,6 +532,7 @@ impl Client {
                     ]
                     .iter()
                     .any(|p| root.join(p).is_file()),
+            relay,
         });
         let bool_true = || Value::Bool(true);
         let params = obj(vec![
@@ -564,11 +612,37 @@ impl Client {
                         if let Some(path) = &command.tsserver {
                             ts.push(("path", s(&path.to_string_lossy())));
                         }
-                        obj(vec![
+                        let mut options = vec![
                             ("tsserver", obj(ts)),
                             ("disableAutomaticTypingAcquisition", Value::Bool(true)),
-                        ])
+                        ];
+                        if std::fs::read_to_string(root.join("package.json"))
+                            .is_ok_and(|s| vue_project(&s))
+                            && let Some(package) = lang::vue_package(home)
+                        {
+                            options.push((
+                                "plugins",
+                                array(vec![obj(vec![
+                                    ("name", s("@vue/typescript-plugin")),
+                                    ("location", s(&package.to_string_lossy())),
+                                    ("languages", array(vec![s("vue")])),
+                                ])]),
+                            ));
+                        }
+                        obj(options)
                     }
+                    lang::Lang::Vue => obj(vec![(
+                        "typescript",
+                        obj(vec![(
+                            "tsdk",
+                            s(&command
+                                .tsserver
+                                .as_ref()
+                                .and_then(|p| p.parent())
+                                .unwrap_or(Path::new(""))
+                                .to_string_lossy()),
+                        )]),
+                    )]),
                     lang::Lang::Cpp => obj(vec![("clangdFileStatus", bool_true())]),
                     lang::Lang::Python | lang::Lang::Kotlin | lang::Lang::Swift => Value::Null,
                 },
@@ -588,6 +662,9 @@ impl Client {
     }
     pub fn alive(&self) -> bool {
         !self.dead.load(Ordering::SeqCst) && lock(&self.child).try_wait().is_ok_and(|s| s.is_none())
+    }
+    pub fn set_relay(&self, relay: Relay) {
+        *lock(&self.relay) = Some(relay);
     }
     pub fn notify(&self, method: &str, params: Value) -> Result<(), Error> {
         send(
@@ -1016,6 +1093,20 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vue_relay_and_project() {
+        let triples = relay_triples(
+            &json::parse(r#"[[1,"_vue:projectInfo",{"file":"x"}],[2,"other",null]]"#).unwrap(),
+        );
+        assert_eq!(triples.len(), 2);
+        assert_eq!(triples[0].1, "_vue:projectInfo");
+        assert_eq!(
+            relay_response(triples[0].0.clone(), Value::Null),
+            json::parse("[[1,null]]").unwrap()
+        );
+        assert!(vue_project(r#"{"dependencies":{"vue":"3"}}"#));
+        assert!(!vue_project(r#"{"dependencies":{"vue-router":"4"}}"#));
+    }
     #[test]
     fn configuration_reply() {
         let params = json::parse(r#"{"items":[{"section":"gopls"},{"section":"other"}]}"#).unwrap();

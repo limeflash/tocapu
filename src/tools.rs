@@ -200,6 +200,13 @@ fn starting_message(language: Lang, elapsed: Duration) -> String {
     )
 }
 type ServerKey = (PathBuf, Lang);
+fn semantic(language: Lang) -> Lang {
+    if language == Lang::Vue {
+        Lang::TypeScript
+    } else {
+        language
+    }
+}
 fn clangd_notice(language: Lang, root: &Path) -> Option<&'static str> {
     (language == Lang::Cpp
         && ![
@@ -519,6 +526,33 @@ impl Tools {
                             command,
                         )
                     });
+                if language == Lang::Vue
+                    && let Ok(client) = &result
+                {
+                    let weak = Arc::downgrade(&shared);
+                    let root = thread_key.0.clone();
+                    client.set_relay(Arc::new(move |command, args| {
+                        let shared = weak.upgrade()?;
+                        let tools = Tools::for_session(Ok(root.clone()), shared);
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        let client = tools.client(&root, Lang::TypeScript, deadline).ok()?;
+                        client
+                            .request(
+                                "workspace/executeCommand",
+                                crate::lsp::obj(vec![
+                                    ("command", crate::lsp::s("typescript.tsserverRequest")),
+                                    (
+                                        "arguments",
+                                        Value::Arr(vec![crate::lsp::s(command), args.clone()]),
+                                    ),
+                                ]),
+                                deadline.saturating_duration_since(Instant::now()),
+                            )
+                            .ok()?
+                            .get("body")
+                            .cloned()
+                    }));
+                }
                 let mut map = lock(&shared.servers);
                 let Some(entry) = map
                     .get_mut(&thread_key)
@@ -557,6 +591,27 @@ impl Tools {
             drop(map);
         }
     }
+    fn open_symbols(
+        &self,
+        server: &Path,
+        language: Lang,
+        file: &Path,
+        text: &str,
+        deadline: Instant,
+    ) -> Result<Arc<Client>, String> {
+        if language == Lang::Vue {
+            let ts = self
+                .client(server, semantic(language), deadline)
+                .map_err(|e| e.to_string())?;
+            ts.sync_open().map_err(|e| e.to_string())?;
+            ts.open(file, text).map_err(|e| e.to_string())?;
+        }
+        let client = self
+            .client(server, language, deadline)
+            .map_err(|e| e.to_string())?;
+        client.open(file, text).map_err(|e| e.to_string())?;
+        Ok(client)
+    }
     pub fn call(&self, name: &str, args: Option<&Value>) -> Result<String, String> {
         match name {
             "symbols" => self.symbols(args),
@@ -588,17 +643,7 @@ impl Tools {
         let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
         let text = String::from_utf8(bytes).map_err(|_| format!("{raw} is not UTF-8"))?;
         let (server, missing) = server_root(&file, root, language);
-        let client = self
-            .client(&server, language, deadline)
-            .map_err(|e| match e {
-                Error::Timeout => format!(
-                    "{} is still starting (starting, {} s so far); call again",
-                    language.display(),
-                    started.elapsed().as_secs()
-                ),
-                _ => e.to_string(),
-            })?;
-        client.open(&file, &text).map_err(|e| e.to_string())?;
+        let client = self.open_symbols(&server, language, &file, &text, deadline)?;
         let result = client.symbols(&file, deadline).map_err(|e| match e {
             Error::Timeout => format!(
                 "{} is still starting ({}, {} s so far); call again",
@@ -668,6 +713,7 @@ impl Tools {
                                 Lang::Rust => "Rust",
                                 Lang::Go => "Go",
                                 Lang::TypeScript => "TypeScript/JavaScript",
+                                Lang::Vue => "Vue",
                                 Lang::Python => "Python",
                                 Lang::Cpp => "C/C++",
                                 Lang::Kotlin => "Kotlin",
@@ -692,18 +738,42 @@ impl Tools {
                     .rsplit('/')
                     .next()
                     .unwrap_or("");
-                let workspace = client
-                    .request(
-                        "workspace/symbol",
-                        crate::lsp::obj(vec![("query", crate::lsp::s(query))]),
-                        deadline.saturating_duration_since(Instant::now()),
-                    )
-                    .map_err(|e| e.to_string())?;
+                let workspace = if language == Lang::Vue {
+                    Value::Null
+                } else {
+                    client
+                        .request(
+                            "workspace/symbol",
+                            crate::lsp::obj(vec![("query", crate::lsp::s(query))]),
+                            deadline.saturating_duration_since(Instant::now()),
+                        )
+                        .map_err(|e| e.to_string())?
+                };
                 limited |= language
                     .limit()
                     .is_some_and(|n| workspace.as_array().is_some_and(|a| a.len() >= n));
                 let encoding = lock(&client.encoding).clone();
-                for (_, path) in workspace_files(root, &file, &workspace, language) {
+                let paths = if language == Lang::Vue {
+                    let query = query.to_lowercase();
+                    let mut paths: Vec<_> = scan_sources(&file, language)
+                        .into_iter()
+                        .filter(|p| {
+                            std::fs::read_to_string(p)
+                                .is_ok_and(|s| s.to_lowercase().contains(&query))
+                        })
+                        .collect();
+                    // ponytail: directory search examines at most 64 matching Vue files.
+                    if paths.len() > 64 {
+                        limited = true;
+                        paths.truncate(64);
+                    }
+                    paths
+                } else {
+                    workspace_files(root, &file, &workspace, language)
+                        .into_values()
+                        .collect()
+                };
+                for path in paths {
                     if Instant::now() >= deadline {
                         return Err(Error::Timeout.to_string());
                     }
@@ -712,7 +782,8 @@ impl Tools {
                         .filter(|p| contains(root, p) && contains(&file, p))
                         .and_then(|actual| {
                             let text = std::fs::read_to_string(&actual).ok()?;
-                            client.open(&actual, &text).ok()?;
+                            self.open_symbols(&server, language, &actual, &text, deadline)
+                                .ok()?;
                             let tree = client.symbols(&actual, deadline).ok()?;
                             tree.as_array()?;
                             Some((normalize_symbols(tree, language), text, encoding.clone()))
@@ -732,10 +803,7 @@ impl Tools {
         let language = file_language(&file)?;
         let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
         let (server, _) = server_root(&file, root, language);
-        let client = self
-            .client(&server, language, deadline)
-            .map_err(|e| e.to_string())?;
-        client.open(&file, &text).map_err(|e| e.to_string())?;
+        let client = self.open_symbols(&server, language, &file, &text, deadline)?;
         let tree = normalize_symbols(
             client.symbols(&file, deadline).map_err(|e| e.to_string())?,
             language,
@@ -767,7 +835,7 @@ impl Tools {
         let language = file_language(&file)?;
         let (server, _) = server_root(&file, root, language);
         let client = self
-            .client(&server, language, deadline)
+            .client(&server, semantic(language), deadline)
             .map_err(|e| e.to_string())?;
         client.wait_loaded(deadline)?;
         let before_sync = push_count(&client, &file);
@@ -779,7 +847,25 @@ impl Tools {
         // sync_open can be published before the counter is read, so that send uses the earlier value.
         let before = if sent_sync { before_sync } else { before_open };
         let text_sent = sent_sync || sent_open;
-        let result = pull_diagnostic(&client, &file, deadline);
+        let result = if language == Lang::Vue {
+            Err(Error::Rpc(-32601, "not supported".into()))
+        } else {
+            pull_diagnostic(&client, &file, deadline)
+        };
+        if language == Lang::Vue {
+            let items = tsserver_diagnostics(&client, &file, deadline).ok_or_else(|| {
+                diagnostics_not_ready("typescript-language-server + @vue/typescript-plugin")
+            })?;
+            return Ok(format_diagnostics(
+                &relative(root, &file),
+                &text,
+                &lock(&client.encoding),
+                &items,
+                &[],
+                errors_only,
+                "typescript-language-server + @vue/typescript-plugin",
+            ));
+        }
         if language == Lang::Rust {
             let report = result.map_err(|e| format!("diagnostics not ready: {e}; call again"))?;
             let items = if report.str_at("kind") == Some("full") {
@@ -838,10 +924,7 @@ impl Tools {
         let language = file_language(&file)?;
         let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
         let (server, _) = server_root(&file, root, language);
-        let client = self
-            .client(&server, language, deadline)
-            .map_err(|e| e.to_string())?;
-        client.open(&file, &text).map_err(|e| e.to_string())?;
+        let client = self.open_symbols(&server, language, &file, &text, deadline)?;
         let tree = normalize_symbols(
             client.symbols(&file, deadline).map_err(|e| e.to_string())?,
             language,
@@ -859,6 +942,9 @@ impl Tools {
             &encoding,
         );
         let selected = select_candidate(&found, name, raw, line)?;
+        let client = self
+            .client(&server, semantic(language), deadline)
+            .map_err(|e| e.to_string())?;
         client.wait_loaded(deadline)?;
         client.sync_open().map_err(|e| e.to_string())?;
         let current = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
@@ -910,12 +996,9 @@ impl Tools {
             let text = std::fs::read_to_string(&absolute).unwrap_or_default();
             let tree = if Lang::from_path(&absolute) == Some(language) {
                 let (ref_root, _) = server_root(&absolute, root, language);
-                self.client(&ref_root, language, deadline)
+                self.open_symbols(&ref_root, language, &absolute, &text, deadline)
                     .ok()
-                    .and_then(|c| {
-                        c.open(&absolute, &text).ok()?;
-                        c.symbols(&absolute, deadline).ok()
-                    })
+                    .and_then(|c| c.symbols(&absolute, deadline).ok())
                     .map(|t| normalize_symbols(t, language))
                     .unwrap_or(Value::Null)
             } else {
@@ -972,15 +1055,14 @@ impl Tools {
         let language = file_language(&file)?;
         let (_, text) = crate::edit::read_source(&file)?;
         let (server, _) = server_root(&file, root, language);
-        let client = self
-            .client(&server, language, deadline)
-            .map_err(|e| e.to_string())?;
-        client.open(&file, &text).map_err(|e| e.to_string())?;
+        let symbol_client = self.open_symbols(&server, language, &file, &text, deadline)?;
         let tree = normalize_symbols(
-            client.symbols(&file, deadline).map_err(|e| e.to_string())?,
+            symbol_client
+                .symbols(&file, deadline)
+                .map_err(|e| e.to_string())?,
             language,
         );
-        let encoding = lock(&client.encoding).clone();
+        let encoding = lock(&symbol_client.encoding).clone();
         let mut found = Vec::new();
         find_in_tree(
             tree.as_array().unwrap_or(&[]),
@@ -993,6 +1075,9 @@ impl Tools {
             &encoding,
         );
         let selected = select_candidate(&found, name, raw, line)?;
+        let client = self
+            .client(&server, semantic(language), deadline)
+            .map_err(|e| e.to_string())?;
         client.wait_loaded(deadline)?;
         client.sync_open().map_err(|e| e.to_string())?;
         let (_, text) = crate::edit::read_source(&file)?;
@@ -1133,6 +1218,12 @@ impl Tools {
             let f = &files[i];
             let pushes = push_count(&client, &f.file);
             let sent = client.open(&f.file, &f.new_text).unwrap_or(false);
+            if Lang::from_path(&f.file) == Some(Lang::Vue) {
+                let (vue_root, _) = server_root(&f.file, root, Lang::Vue);
+                if let Ok(vue) = self.client(&vue_root, Lang::Vue, deadline) {
+                    let _ = vue.open(&f.file, &f.new_text);
+                }
+            }
             let _ = client.notify(
                 "textDocument/didSave",
                 crate::lsp::obj(vec![(
@@ -1228,7 +1319,7 @@ impl Tools {
         let language = file_language(&file)?;
         let (server, _) = server_root(&file, root, language);
         let client = self
-            .client(&server, language, deadline)
+            .client(&server, semantic(language), deadline)
             .map_err(|e| e.to_string())?;
         client.wait_loaded(deadline)?;
         let before_sync = push_count(&client, &file);
@@ -1244,10 +1335,13 @@ impl Tools {
             if sent_sync { before_sync } else { before_open },
             deadline,
         );
-        let raw_tree = client.symbols(&file, deadline).map_err(|e| e.to_string())?;
+        let symbol_client = self.open_symbols(&server, language, &file, &text, deadline)?;
+        let raw_tree = symbol_client
+            .symbols(&file, deadline)
+            .map_err(|e| e.to_string())?;
         ensure_hierarchical(&raw_tree, &input.raw)?;
         let tree = normalize_symbols(raw_tree, language);
-        let encoding = lock(&client.encoding).clone();
+        let encoding = lock(&symbol_client.encoding).clone();
         let mut found = Vec::new();
         find_in_tree(
             tree.as_array().unwrap_or(&[]),
@@ -1357,6 +1451,17 @@ impl Tools {
                 )]),
             )]),
         );
+        let symbol_client = self.root.as_ref().ok().and_then(|root| {
+            let (server, _) = server_root(&pending.file, root, pending.language);
+            self.open_symbols(
+                &server,
+                pending.language,
+                &pending.file,
+                &pending.composed.file,
+                pending.deadline,
+            )
+            .ok()
+        });
         let after = pending.before.as_ref().and_then(|_| {
             current_diagnostics(
                 &pending.client,
@@ -1367,7 +1472,10 @@ impl Tools {
                 pending.deadline,
             )
         });
-        let Ok(raw_tree) = pending.client.symbols(&pending.file, pending.deadline) else {
+        let Some(symbol_client) = symbol_client else {
+            return (fallback.0, fallback.1, fallback.2, after);
+        };
+        let Ok(raw_tree) = symbol_client.symbols(&pending.file, pending.deadline) else {
             return (fallback.0, fallback.1, fallback.2, after);
         };
         if ensure_hierarchical(&raw_tree, &pending.raw).is_err() {
@@ -1763,7 +1871,7 @@ fn scan_sources(dir: &Path, language: Lang) -> Vec<PathBuf> {
 }
 fn normalize_symbols(mut tree: Value, language: Lang) -> Value {
     fn visit(items: &mut Vec<Value>, language: Lang, top: bool) {
-        if language == Lang::TypeScript {
+        if matches!(language, Lang::TypeScript | Lang::Vue) {
             items.sort_by_key(|v| {
                 let start = v.get("range").and_then(|r| r.get("start"));
                 (
@@ -2085,7 +2193,7 @@ fn current_diagnostics(
             _ => return None,
         }
     }
-    if language == Lang::TypeScript
+    if matches!(language, Lang::TypeScript | Lang::Vue)
         && let Some(items) = tsserver_diagnostics(client, file, end)
     {
         return Some(items);
@@ -2263,7 +2371,9 @@ fn format_edit_diagnostics(
             language.display()
         );
     };
-    let label = if language == Lang::Rust {
+    let label = if language == Lang::Vue {
+        "typescript-language-server + @vue/typescript-plugin"
+    } else if language == Lang::Rust {
         "rust-analyzer; cargo check not waited for"
     } else {
         language.display()
@@ -2678,7 +2788,9 @@ fn rename_diagnostics(
             language.display()
         );
     }
-    let label = if language == Lang::Rust {
+    let label = if language == Lang::Vue {
+        "typescript-language-server + @vue/typescript-plugin"
+    } else if language == Lang::Rust {
         "rust-analyzer; cargo check not waited for"
     } else {
         language.display()

@@ -74,8 +74,14 @@ fn statement(lang: &str, second: bool) -> &'static str {
         ("rust", true) => "let _tocapu_second = 0;",
         ("go", false) => "_ = 0",
         ("go", true) => "_ = 1",
-        ("typescript", false) => "void 0;",
-        ("typescript", true) => "void 1;",
+        ("c" | "cpp", false) => "(void)0;",
+        ("c" | "cpp", true) => "(void)1;",
+        ("kotlin", false) => "Unit",
+        ("kotlin", true) => "run { }",
+        ("swift", false) => "_ = 0",
+        ("swift", true) => "_ = 1",
+        ("typescript" | "vue", false) => "void 0;",
+        ("typescript" | "vue", true) => "void 1;",
         ("python", true) => "pass # tocapu second",
         _ => "pass",
     }
@@ -100,6 +106,11 @@ fn opener(lang: &str, text: &str) -> Option<usize> {
                 } else if c == ')' {
                     parens -= 1;
                 }
+            }
+            if matches!(lang, "c" | "cpp" | "kotlin" | "swift")
+                && (t.ends_with(';') || (lang == "kotlin" && t.contains(" = ")))
+            {
+                return None;
             }
             // `): {` opens a return type literal, not the body.
             if t.ends_with('{') && !t.ends_with(": {") && parens == 0 {
@@ -126,7 +137,11 @@ pub(crate) fn add_statement(
         format!(
             "{}{}",
             &lines[i][..lines[i].len() - lines[i].trim_start().len()],
-            if lang == "go" { "\t" } else { "    " }
+            match lang {
+                "go" => "\t",
+                "cpp" | "swift" | "vue" => "  ",
+                _ => "    ",
+            }
         )
     } else {
         next[..next.len() - next.trim_start().len()].to_owned()
@@ -226,6 +241,10 @@ fn declaration(lang: &str, n: usize) -> String {
         "rust" => format!("#[allow(dead_code)] const TOCAPU_PROBE_{n}: u8 = 0;"),
         "go" => format!("var tocapuProbe{n} = 0"),
         "typescript" => format!("export const tocapuProbe{n} = 0;"),
+        "vue" => format!("const tocapuProbe{n} = 0;"),
+        "c" | "cpp" => format!("static const int tocapu_probe_{n} = 0;"),
+        "kotlin" => format!("private const val TOCAPU_PROBE_{n} = 0"),
+        "swift" => format!("private let tocapuProbe{n} = 0"),
         _ => format!("TOCAPU_PROBE_{n} = 0"),
     }
 }
@@ -344,8 +363,15 @@ pub(crate) fn candidates(
             Err(e) => return Err(e),
         };
         for sym in list {
+            if !correctness::edit_candidate(o.repo.lang, &sym.path) {
+                continue;
+            }
             if if top {
-                !sym.path.contains('/') && sym.kind != "Variable"
+                (if o.repo.lang == "vue" {
+                    sym.path.matches('/').count() == 1
+                } else {
+                    !sym.path.contains('/')
+                }) && sym.kind != "Variable"
             } else {
                 ["Function", "Method"].contains(&sym.kind.as_str())
             } {
@@ -630,7 +656,7 @@ fn identifier(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 fn fresh_name(name: &str, lang: &str, n: usize) -> String {
-    if matches!(lang, "go" | "typescript") {
+    if matches!(lang, "go" | "typescript" | "kotlin" | "swift" | "vue") {
         format!("{name}Tocapu{n}")
     } else {
         format!("{name}_tocapu{n}")
@@ -654,12 +680,16 @@ fn status(o: &Options) -> Result<Vec<String>, String> {
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|line| {
-            !line
+            let path = line
                 .get(3..)
                 .unwrap_or("")
                 .trim_matches('"')
-                .replace('\\', "/")
-                .starts_with(".serena/")
+                .replace('\\', "/");
+            !path.starts_with(".serena/")
+                && !(line.starts_with("?? ")
+                    && path.split('/').any(|part| {
+                        ["node_modules", "target", "build", ".build", ".cache"].contains(&part)
+                    }))
         })
         .map(str::to_owned)
         .collect())
@@ -685,6 +715,9 @@ fn rename_roundtrips(
                 Err(e) => return Err(e),
             };
         for symbol in symbols {
+            if !correctness::edit_candidate(o.repo.lang, &symbol.path) {
+                continue;
+            }
             if [
                 "Function",
                 "Method",
@@ -835,6 +868,11 @@ fn diagnostic_edits(c: &mut Client, o: &Options, r: &mut Report) -> Result<(), S
         "rust" => "fn tocapu_old() -> u8 { \"x\" }",
         "go" => "func tocapuOld() int { return \"x\" }",
         "typescript" => "export const tocapuOld: number = \"x\";",
+        "c" => "int tocapu_old(void) { return \"x\"; }",
+        "cpp" => "int tocapu_old() { return nullptr; }",
+        "kotlin" => "fun tocapuOld(): Int = \"x\"",
+        "swift" => "func tocapuOld() -> Int { \"x\" }",
+        "vue" => "const tocapuOld: number = \"x\";",
         _ => "tocapu_old: int = \"x\"",
     };
     source.push_str(old);
@@ -863,6 +901,11 @@ fn diagnostic_edits(c: &mut Client, o: &Options, r: &mut Report) -> Result<(), S
             "rust" => "let _tocapu_bad: u8 = \"x\";",
             "go" => "var _ int = \"x\"",
             "typescript" => "const tocapuBad: number = \"x\"; void tocapuBad;",
+            "c" => "int tocapu_bad = \"x\";",
+            "cpp" => "int tocapu_bad = nullptr;",
+            "kotlin" => "val tocapuBad: Int = \"x\"",
+            "swift" => "let tocapuBad: Int = \"x\"",
+            "vue" => "const tocapuBad: number = \"x\"; void tocapuBad;",
             _ => "tocapu_bad: int = \"x\"",
         };
         let bad = good.replacen(
@@ -964,9 +1007,17 @@ fn variant(bytes: &[u8], kind: &str, lang: &str, names: &[usize]) -> Vec<u8> {
                     j += 1;
                 }
             } else {
-                while content.get(j..j + 4) == Some(b"    ") {
+                let width = if matches!(lang, "cpp" | "swift" | "vue") {
+                    2
+                } else {
+                    4
+                };
+                while content
+                    .get(j..j + width)
+                    .is_some_and(|spaces| spaces.iter().all(|b| *b == b' '))
+                {
                     out.push(b'\t');
-                    j += 4;
+                    j += width;
                 }
             }
             out.extend_from_slice(&content[j..]);
@@ -1380,6 +1431,25 @@ mod tests {
             (s, i, v),
             ("func f() {\n\t_ = 0\n}".into(), 0, "\t_ = 0".into())
         );
+    }
+    #[test]
+    fn new_language_edits() {
+        for (lang, stmt, indent) in [
+            ("c", "(void)0;", "    "),
+            ("cpp", "(void)0;", "  "),
+            ("kotlin", "Unit", "    "),
+            ("swift", "_ = 0", "  "),
+            ("vue", "void 0;", "  "),
+        ] {
+            let (_, _, inserted) = add_statement(lang, "f() {\n}", false).unwrap();
+            assert_eq!(inserted, format!("{indent}{stmt}"));
+        }
+        assert!(add_statement("c", "int f(void);", false).is_none());
+        assert!(add_statement("kotlin", "fun f() = run {\n}", false).is_none());
+        assert!(add_statement("swift", "func f()", false).is_none());
+        assert_eq!(declaration("vue", 3), "const tocapuProbe3 = 0;");
+        assert_eq!(fresh_name("name", "swift", 1), "nameTocapu1");
+        assert_eq!(variant(b"  x\n", "tabs", "cpp", &[]), b"\tx\n");
     }
     #[test]
     fn insertion_oracle() {

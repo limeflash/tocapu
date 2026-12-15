@@ -12,7 +12,17 @@ pub(crate) fn files(o: &Options) -> Result<Vec<String>, String> {
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if ["node_modules", "target", ".git", ".serena"].contains(&name.as_ref()) {
+            if [
+                "node_modules",
+                "target",
+                ".git",
+                ".serena",
+                "build",
+                ".build",
+                ".cache",
+            ]
+            .contains(&name.as_ref())
+            {
                 continue;
             }
             let path = entry.path();
@@ -37,6 +47,14 @@ pub(crate) fn files(o: &Options) -> Result<Vec<String>, String> {
     walk(&o.dir, &o.dir.join(o.repo.root), o.repo.ext, &mut out)?;
     out.sort();
     Ok(out)
+}
+pub(crate) fn edit_candidate(lang: &str, path: &str) -> bool {
+    if lang != "vue" {
+        return true;
+    }
+    path.split_once('/').is_some_and(|(block, _)| {
+        block == "script" || block == "script setup" || block.starts_with("script ")
+    })
 }
 pub(crate) fn one(text: &str) -> Result<crate::json::Value, String> {
     let matches = serena::matches(text)?;
@@ -110,6 +128,9 @@ pub fn c1(o: &Options) -> Result<(), String> {
             }
         };
         for sym in list {
+            if !edit_candidate(o.repo.lang, &sym.path) {
+                continue;
+            }
             let index = symbols;
             symbols += 1;
             if index % o.every != 0 {
@@ -611,6 +632,22 @@ pub fn c5(o: &Options) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vue_edit_candidates() {
+        assert!(edit_candidate("vue", "script setup/go"));
+        assert!(edit_candidate("vue", "script/go/nested"));
+        for path in [
+            "script",
+            "script setup",
+            "template",
+            "template/go",
+            "style/go",
+            "go",
+        ] {
+            assert!(!edit_candidate("vue", path), "{path}");
+        }
+        assert!(edit_candidate("typescript", "go"));
+    }
     #[test]
     fn comments_words_and_quotes() {
         let s = scan("alpha // ignored\n beta /* hidden\n stuff */ alpha 'quoted' https://host\n");
