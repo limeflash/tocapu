@@ -43,6 +43,20 @@ TypeScript reported missing with its install command when the config has no `typ
 
 First install into an empty folder: 1.0 s.
 
+## In the owner's agents (with his word, 2026-12-15)
+
+`install.ps1` put the build in `%USERPROFILE%\.local\bin\tocapu.exe`; `tocapu install` added the entry to
+`~/.claude.json`, `~/.codex/config.toml`, `~/.config/opencode/opencode.json`, `~/.vibe/config.toml`. Against
+the backups each file differs by the `tocapu` entry only (2 to 5 lines); Serena's entries are as they were.
+`~/.tocapu/config` got the `typescript_server` line of the test home.
+
+| | Claude Code 2.1.346 | Codex 0.177.4 | Vibe 3.2.1 | OpenCode |
+|---|---|---|---|---|
+| The agent sees the server | `claude mcp list`: tocapu connected | yes | yes | not installed |
+| A tool call from the agent's model (`symbols` on Quipu) | not run: "OAuth session expired" | answered | answered | |
+
+After the three runs `tocapu status` showed one daemon, started through WMI, with one rust-analyzer and no session.
+
 ## Found on the way
 
 - A front that runs from the renamed old file started the old build's daemon again, which the next new front
@@ -60,11 +74,7 @@ First install into an empty folder: 1.0 s.
 
 ## Not verified
 
-- **The step's condition "a clean machine goes from the install script to a working tool call in each agent"**:
-  `tocapu install` was run only on a copy of a home. Nothing was written into the real configuration of
-  Claude Code, Codex, Vibe; that is the owner's word to give. Whether each agent accepts the entry as written
-  (Codex and Vibe took the same fields on the command line and in a project file at step 6; Claude Code's
-  `~/.claude.json` entry and OpenCode's `mcp.servers` key are taken from Quipu's working code) was not seen.
+- Claude Code: the model's turn (expired login of the command-line client); OpenCode: its file has the entry, the program is not installed.
 - Downloading with `curl` from a URL, and a wrong checksum: the scripts were run from a local folder only.
 - `install.sh`, macOS, the ad hoc signature: never run.
 - An update while a **write** call is in flight.
