@@ -67,14 +67,16 @@ mod platform {
             Err(e) => return Err(e),
         }
         let metadata = std::fs::symlink_metadata(path)?;
-        if !metadata.is_dir()
-            || metadata.uid() != uid()
-            || metadata.permissions().mode() & 0o077 != 0
-        {
+        if !metadata.is_dir() || metadata.uid() != uid() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "socket directory is not private and owned by current user",
+                "socket directory is not a directory owned by current user",
             ));
+        }
+        // The mode above applies only to a directory made here; one that `install` or
+        // the log writer made first has the umask's 0755. Ours, so narrow it.
+        if metadata.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
         }
         Ok(())
     }
@@ -177,6 +179,18 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn a_home_made_with_the_umask_is_narrowed_not_refused() {
+            let home = std::env::temp_dir().join(format!("tocapu-umask-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(home.join("logs")).unwrap();
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let listener = Listener::bind(&home);
+            let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+            drop(listener);
+            std::fs::remove_dir_all(&home).unwrap();
+            assert_eq!(mode, 0o700);
+        }
         #[test]
         fn names_use_home_or_fallback() {
             assert_eq!(name(Path::new("/tmp/example")), "/tmp/example/daemon.sock");
