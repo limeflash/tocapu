@@ -899,6 +899,8 @@ Stated plainly, so that nobody builds on them as facts. Each has the step of §9
 
 **Settled at step 8 on Windows (`README.md`, `bench/results/2026-12-14-windows/step8.md`):** Serena was run through C2, C3, C4, C6 and C10; the comparison is in the README as numbers. Seen in Serena 2.1.0 and absent here: every line of an edited file rewritten with CRLF, a rename by stale positions after an outside change, inserts below the comment, a rename that never answers. **Open:** macOS for both tools; P2, P3, P5 to P7; the counting of §8.4; the owner's rule files.
 
+**Added after step 8 (`bench/results/2026-12-15-windows/step9.md`):** C and C++ (clangd), Kotlin (kotlin-lsp), Swift (sourcekit-lsp), Vue (vue-language-server beside typescript-language-server with `@vue/typescript-plugin`, the first one's `tsserver/request` relayed to the second), and a run on `.tsx` files. This corrects §1 and §4: a server now starts on its own thread and may outlive the call that began it (Kotlin's first start took 40 s); a language can need two servers; and for Swift the client reports changed files itself, because sourcekit-lsp watches nothing. **Open:** macOS; projects larger than the ones measured; a comparison with Serena on these languages.
+
 **Not run at all**
 1. **Python.** No Python language server was probed. All of §4.4, the Python rows of §1.5, §3.5 and §3.6, and the claim that pyright waits for the `workspace/configuration` answer are from reading source. (Step 3.)
 2. **macOS.** Every measurement and probe was on Windows 11. The daemon start through `setsid`, the socket path and peer check, the environment of a Dock-started agent, quarantine and signing of the binary are from documentation and general knowledge. (Steps 0, 6, 7.)

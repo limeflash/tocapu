@@ -77,6 +77,17 @@ tocapu does not ship them; it finds the ones on your machine.
 | Go | gopls | `go install golang.org/x/tools/gopls@latest` |
 | TypeScript, JavaScript | typescript-language-server | `npm install -g typescript-language-server typescript` |
 | Python | basedpyright or pyright | `uv tool install basedpyright` |
+| TSX, JSX (React) | typescript-language-server | as TypeScript |
+| Vue | vue-language-server, with typescript-language-server | `npm install -g @vue/language-server` |
+| C, C++ | clangd | `winget install LLVM.LLVM`, `brew install llvm` |
+| Kotlin | kotlin-lsp (JetBrains) | `brew install JetBrains/utils/kotlin-lsp`, or [its releases](https://github.com/Kotlin/kotlin-lsp) |
+| Swift | sourcekit-lsp | comes with the [Swift toolchain](https://www.swift.org/install/) |
+
+`tocapu doctor` shows which ones it found. A server somewhere else is named in `~/.tocapu/config`
+(`clangd = …`, `kotlin_server = …`, `sourcekit_lsp = …`, `vue_server = …`, `typescript_server = …`).
+C and C++ need a `compile_commands.json`; without one clangd guesses and tocapu says so.
+The first four languages went through the whole suite and the comparison below; the others through
+the edit suite on one project each: [step9.md](bench/results/2026-12-15-windows/step9.md).
 
 ## The seven tools
 
@@ -117,7 +128,7 @@ Every number below was taken on that machine (Windows 11, December 2026) by the 
 drives both tools over MCP. The raw reports are in
 [bench/results/2026-12-14-windows](bench/results/2026-12-14-windows) (`step8.md` says where each number comes
 from). Repositories, pinned by commit: Quipu and ripgrep (Rust), cobra (Go), zod (TypeScript), flask (Python).
-Serena supports many more languages than the four here.
+Serena supports many more languages than tocapu does; the comparison covers the first four.
 
 ### Time and memory (a Rust project of about 50 files)
 
@@ -175,7 +186,7 @@ cross-file call against completeness, daemon overhead, and three more performanc
 
 ## Status
 
-Version 0.1: used on one machine, by its author. The four languages above only. Things known and not closed
+Version 0.2: used on one machine, by its author. Only the languages in the table above. Things known and not closed
 are listed at the end of each `step*.md` in the results directory and in §11 of the design.
 
 ## Build

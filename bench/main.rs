@@ -90,8 +90,8 @@ const REPOS: [Repo; 11] = [
         lang: "cpp",
         root: "src",
         ext: "cpp",
-        file: "src/emitter.cpp",
-        symbol: "SetLocalIndent",
+        file: "util/parse.cpp",
+        symbol: "parse",
     },
     Repo {
         name: "kotlinx-cli",
@@ -110,8 +110,8 @@ const REPOS: [Repo; 11] = [
         lang: "swift",
         root: "Sources/ArgumentParser",
         ext: "swift",
-        file: "Sources/ArgumentParser/Parsable Properties/Flag.swift",
-        symbol: "FlagInversion",
+        file: "Sources/ArgumentParser/Validators/UniqueNamesValidator.swift",
+        symbol: "UniqueNamesValidator",
     },
     Repo {
         name: "zustand",
@@ -120,7 +120,7 @@ const REPOS: [Repo; 11] = [
         lang: "typescript",
         root: "tests",
         ext: "tsx",
-        file: "tests/basic.test.tsx",
+        file: "tests/ssr.test.tsx",
         symbol: "Counter",
     },
     Repo {

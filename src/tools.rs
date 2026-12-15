@@ -1224,13 +1224,7 @@ impl Tools {
                     let _ = vue.open(&f.file, &f.new_text);
                 }
             }
-            let _ = client.notify(
-                "textDocument/didSave",
-                crate::lsp::obj(vec![(
-                    "textDocument",
-                    crate::lsp::obj(vec![("uri", crate::lsp::s(&crate::lsp::uri(&f.file)))]),
-                )]),
-            );
+            client.saved(&f.file);
             sends[i] = (pushes, sent);
         }
         let mut after = Vec::new();
@@ -1441,16 +1435,7 @@ impl Tools {
         let Ok(sent) = pending.client.open(&pending.file, &pending.composed.file) else {
             return (fallback.0, fallback.1, fallback.2, None);
         };
-        let _ = pending.client.notify(
-            "textDocument/didSave",
-            crate::lsp::obj(vec![(
-                "textDocument",
-                crate::lsp::obj(vec![(
-                    "uri",
-                    crate::lsp::s(&crate::lsp::uri(&pending.file)),
-                )]),
-            )]),
-        );
+        pending.client.saved(&pending.file);
         let symbol_client = self.root.as_ref().ok().and_then(|root| {
             let (server, _) = server_root(&pending.file, root, pending.language);
             self.open_symbols(

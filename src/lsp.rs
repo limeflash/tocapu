@@ -73,6 +73,8 @@ pub struct State {
     pub progress: String,
     pub progress_tokens: BTreeSet<String>,
     pub index_ended: Option<Instant>,
+    /// Set when the server was told files changed; cleared when an index run ends.
+    pub index_expected: Option<Instant>,
     pub requests: BTreeSet<String>,
     pub diagnostics: HashMap<PathBuf, Vec<Value>>,
     pub diagnostic_pushes: HashMap<PathBuf, u64>,
@@ -186,8 +188,13 @@ pub struct Client {
     pub spawned: Instant,
     pub initialized: Mutex<Duration>,
     index_required: bool,
+    /// Swift only: the project root and what its source files looked like at the last call.
+    watched: Mutex<(PathBuf, Stamps)>,
     relay: Arc<Mutex<Option<Relay>>>,
 }
+
+/// Modification time and length of each watched file.
+type Stamps = HashMap<PathBuf, (std::time::SystemTime, u64)>;
 
 fn relay_triples(params: &Value) -> Vec<(Value, String, Value)> {
     params
@@ -390,6 +397,7 @@ fn reader(
                                             || token.starts_with("package-reloading.")
                                         {
                                             st.index_ended = Some(Instant::now());
+                                            st.index_expected = None;
                                         }
                                     }
                                     _ => (),
@@ -523,6 +531,7 @@ impl Client {
             encoding: Mutex::new("utf-16".into()),
             spawned,
             initialized: Mutex::new(Duration::ZERO),
+            watched: Mutex::new((root.to_path_buf(), HashMap::new())),
             index_required: language == lang::Lang::Swift
                 || language == lang::Lang::Cpp
                     && [
@@ -800,10 +809,64 @@ impl Client {
     pub fn version(&self, path: &Path) -> Option<u64> {
         lock(&self.docs).get(path).map(|d| d.0)
     }
+    /// Tells the server a file was written.
+    pub fn saved(&self, path: &Path) {
+        let doc = obj(vec![("uri", s(&uri(path)))]);
+        let _ = self.notify("textDocument/didSave", obj(vec![("textDocument", doc)]));
+    }
     pub fn has_open_documents(&self) -> bool {
         !lock(&self.docs).is_empty()
     }
+    /// sourcekit-lsp watches nothing itself: a file another program changed stays in its old
+    /// index until the client says so. Compare every source file with the last call.
+    // ponytail: walks the project on each call (143 files here: under a millisecond of stat
+    // calls per file); keep a watcher thread if a project is large enough to notice.
+    fn swift_changes(&self) {
+        fn walk(dir: &Path, out: &mut Stamps) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let Ok(meta) = entry.metadata() else { continue };
+                if meta.is_dir() {
+                    if !entry.file_name().to_string_lossy().starts_with('.') {
+                        walk(&path, out);
+                    }
+                } else if path.extension().is_some_and(|e| e == "swift")
+                    && let Ok(time) = meta.modified()
+                {
+                    out.insert(path, (time, meta.len()));
+                }
+            }
+        }
+        let mut watched = lock(&self.watched);
+        let mut now = HashMap::new();
+        walk(&watched.0, &mut now);
+        let first = watched.1.is_empty();
+        let changes: Vec<Value> = now
+            .iter()
+            .filter(|(p, v)| watched.1.get(*p) != Some(v))
+            .map(|(p, _)| (p, 2))
+            .chain(
+                watched
+                    .1
+                    .keys()
+                    .filter(|p| !now.contains_key(*p))
+                    .map(|p| (p, 3)),
+            )
+            .map(|(p, kind)| obj(vec![("uri", s(&uri(p))), ("type", number(kind))]))
+            .collect();
+        watched.1 = now;
+        if !first && !changes.is_empty() {
+            let _ = self.notify(
+                "workspace/didChangeWatchedFiles",
+                obj(vec![("changes", array(changes))]),
+            );
+            lock(&self.state).index_expected = Some(Instant::now());
+        }
+    }
     pub fn wait_loaded(&self, deadline: Instant) -> Result<(), String> {
+        if self.language == lang::Lang::Swift {
+            self.swift_changes();
+        }
         let python = self.language == lang::Lang::Python;
         if self.language != lang::Lang::Rust && !python && !self.index_required {
             return Ok(());
@@ -829,7 +892,11 @@ impl Client {
                     Some(t) => t.elapsed() >= Duration::from_secs(1),
                     None => self.spawned.elapsed() >= Duration::from_secs(first),
                 };
-                if !active && settled {
+                // After a change the index run must be seen to end; ponytail: 5 s if none starts.
+                let pending = st
+                    .index_expected
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+                if !active && settled && !pending {
                     return Ok(());
                 }
             }
