@@ -78,3 +78,39 @@ C2, C3, C4, C6, C7, C8, C10 on quipu, cobra, flask and zod through the daemon: t
 - clangd writes `.cache/` into the project and sourcekit-lsp writes `.build/`.
 - Serena was not run on these projects: there is no comparison for the new languages.
 - `insert` on a `.tsx` file by hand; the harness's C3 covers it (36/0/0).
+
+## Serena 2.1.0 on the same projects (passed / failed / refused; skipped where it matters)
+
+Same harness, same commits, `--tool serena`, Serena's own language servers (clangd 19.1.2, its Kotlin LSP,
+sourcekit-lsp 6.4.3 from PATH, its Vue and TypeScript servers). Serena's `tool_timeout` was lowered from 240 to
+60 s in the bench home after the first sds run lost two hours to timeouts. Three runs went in parallel, so no
+times are compared. Files: `c*-<project>-serena.md`.
+
+| Project | C1 | C2 replace | C3 insert | C4 rename | C6 session | C10 file forms |
+|---|---|---|---|---|---|---|
+| sds (C) | 44/0/0 | 8/0/0, 35 skipped | 6/2/0, 39 skipped | 4/0/0, 39 skipped | 15/0/0 | 1/18/0, 51 skipped |
+| yaml-cpp (C++) | 18/0/28 | 32/0/0, 332 skipped | 35/0/27 | 1/2/27, 140 skipped | 15/0/0 | 1/6/0, 63 skipped |
+| kotlinx-cli (Kotlin) | 139/0/1 | 38/0/0 | 91/5/0 | 15/15/0 | 15/0/0 (clean rerun) | 7/42/0 |
+| swift-argument-parser | 751/0/12 | 50/0/0 | 86/14/0 | 10/17/3 | 15/10/0 | 1/6/0 |
+| zustand (React) | 480/0/4 | 50/0/0 | 98/2/0 | 28/0/2 | 15/0/0 | 6/36/0 |
+| vitesse-lite (Vue) | 1/0/0 | 1/0/0 | 2/0/0 | 1/0/0 | 0/5/0 (harness) | 1/6/0 |
+
+What the differences are:
+
+- **C and C++: Serena's clangd stops answering.** After a few edits a `textDocument/documentSymbol` request
+  gets no answer; every later call times out (235 s, then 55 s with the lower limit). Seen in three of three
+  repeats of sds C2 (8 passed, 35 timed out each time) and in every C/C++ task with edits; yaml-cpp C2 lost
+  325 of 364 calls. tocapu with the same clangd: 40/0 and 50/0. Cause not proven; the log shows a fast
+  open–change–close–open of one file just before the hang.
+- **Swift: stale answers.** C6 closed-file references 0 of 5, references 3 of 5, renames back leaving files
+  changed (16 of the 17 C4 failures; one Windows "access denied" on Serena's temp file). The same faults tocapu
+  had before its index wait and changed-file reports.
+- **Kotlin C4:** 5 server refusals ("already declared"), 1 "file not found", 9 renames back leaving files
+  changed (tocapu 19/2/9 with the 9 refused before writing).
+- **C10:** Serena passes only the CRLF variant on every project, as on cobra on 2026-12-14 (Serena writes
+  `line_ending: native`).
+- **C3 differences** are mostly placement: Swift 12 of 14 and zustand 2 of 2 put the new code below the
+  doc comment where the harness expects it above. Not counted as anyone's fault.
+- **Not Serena's fault:** vitesse-lite C6 (the harness asks for depth 0, `go` is inside `script setup`); the
+  first kotlinx-cli C6 run (a file left by the C4 run; 15/0 on a clean clone). C1 counts differ because
+  the harness sees different outlines from each tool; compare failure rates, not counts.
