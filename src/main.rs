@@ -23,6 +23,18 @@ fn main() {
     }));
     let mut args = std::env::args_os().skip(1);
     let first = args.next().unwrap_or_else(|| usage());
+    // Asked for, these answer on stdout and succeed; usage() is for a command line that is wrong.
+    match first.to_str() {
+        Some("--version" | "-V") if args.len() == 0 => {
+            println!("tocapu {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some("--help" | "-h") if args.len() == 0 => {
+            println!("{USAGE}");
+            return;
+        }
+        _ => {}
+    }
     let mut user_home = None;
     let command = if first == "--user-home" {
         user_home = Some(PathBuf::from(args.next().unwrap_or_else(|| usage())));
@@ -150,9 +162,9 @@ fn main() {
         std::process::exit(1);
     }
 }
+const USAGE: &str = "Usage: tocapu install [--agent NAME] [--home DIR] [--user-home DIR]\n       tocapu uninstall [--agent NAME] [--home DIR] [--user-home DIR]\n       tocapu doctor [--write] [--home DIR] [--user-home DIR]\n       tocapu mcp [--home DIR]\n       tocapu daemon [--home DIR] [--started-by METHOD] [--life SECONDS] [--idle SECONDS]\n       tocapu status [--home DIR]\n       tocapu restart [--home DIR]\n       tocapu stop [--home DIR]\n       tocapu daemon-spawn --home DIR\n       tocapu --version\n       tocapu --help";
+
 fn usage() -> ! {
-    eprintln!(
-        "Usage: tocapu install [--agent NAME] [--home DIR] [--user-home DIR]\n       tocapu uninstall [--agent NAME] [--home DIR] [--user-home DIR]\n       tocapu doctor [--write] [--home DIR] [--user-home DIR]\n       tocapu mcp [--home DIR]\n       tocapu daemon [--home DIR] [--started-by METHOD] [--life SECONDS] [--idle SECONDS]\n       tocapu status [--home DIR]\n       tocapu restart [--home DIR]\n       tocapu stop [--home DIR]\n       tocapu daemon-spawn --home DIR"
-    );
+    eprintln!("{USAGE}");
     std::process::exit(2)
 }

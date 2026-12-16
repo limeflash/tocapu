@@ -119,6 +119,7 @@ agent session C ── stdio (MCP) ── tocapu mcp ─┘                     
   into the project directory.
 
 `tocapu status` shows the daemon and its servers, `tocapu stop` and `tocapu restart` do what they say.
+`tocapu --version` prints the build.
 The reasons for every decision are in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Compared with Serena 2.1.0
