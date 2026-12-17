@@ -152,6 +152,26 @@ fn kotlin_import_state(params: &Value) -> Option<Option<String>> {
     Some((!problems.is_empty()).then(|| problems.join("; ")))
 }
 
+/// Some kotlin-lsp builds never send `intellij/workspaceImportState`; a failed Gradle
+/// import shows only as an error `window/showMessage` ("Found 1 JDK's, but none of them
+/// is compatible with Gradle…", probed from "Kotlin LSP by JetBrains" 0.1).
+fn kotlin_import_error(params: &Value) -> Option<String> {
+    if params.get("type") != Some(&Value::Num(1.0)) {
+        return None;
+    }
+    let message = params.str_at("message")?;
+    let lower = message.to_lowercase();
+    ["gradle", "maven", "jdk", "import"]
+        .iter()
+        .any(|w| lower.contains(w))
+        .then(|| {
+            format!(
+                "FAILED: {}",
+                message.split_whitespace().collect::<Vec<_>>().join(" ")
+            )
+        })
+}
+
 fn loading_message(language: lang::Lang, state: &State, elapsed: Duration) -> String {
     let detail = if !state.message.is_empty() {
         &state.message
@@ -403,6 +423,12 @@ fn reader(
                             .is_some_and(|m| m.contains("ource file")) =>
                     {
                         st.quiescent = true;
+                    }
+                    "window/showMessage" if language == lang::Lang::Kotlin => {
+                        if let Some(problem) = kotlin_import_error(params) {
+                            st.kotlin_import = Some(Some(problem));
+                            st.kotlin_importing = false;
+                        }
                     }
                     "intellij/workspaceImportState" => match kotlin_import_state(params) {
                         Some(problem) => {
@@ -1238,6 +1264,18 @@ mod tests {
             ),
             Some(Some("BLOCKED: noBuildSystemFound".into()))
         );
+        let error = |text: &str| kotlin_import_error(&json::parse(text).unwrap());
+        assert_eq!(
+            error(
+                r#"{"type":1,"message":"Found 1 JDK's, but none of them is compatible with Gradle: Gradle 7.6.2. \nPlease install a valid Java 19 distribution."}"#
+            ),
+            Some("FAILED: Found 1 JDK's, but none of them is compatible with Gradle: Gradle 7.6.2. Please install a valid Java 19 distribution.".into())
+        );
+        assert_eq!(
+            error(r#"{"type":3,"message":"Gradle import started"}"#),
+            None
+        );
+        assert_eq!(error(r#"{"type":1,"message":"Out of memory"}"#), None);
     }
 
     #[test]
