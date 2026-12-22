@@ -10,9 +10,10 @@
 //! applies to the files under the project root, with a parser for the subset of YAML these
 //! files use: the nearest one from the root upward, up to the top of the file system (the
 //! server looks there, measured), and every one below the root. `lang::locate` refuses the
-//! project unless `dart.use_project_plugins = true` (DESIGN §6.4). A `plugins` key the
-//! parser cannot place, an include it cannot follow, or a nesting it does not read into
-//! counts as a declaration: better a refusal than a plugin.
+//! project unless `dart.use_project_plugins = true` (DESIGN §6.4). A `plugins` or `include`
+//! key the parser cannot place, an include that is not one plain or quoted scalar or a list
+//! of them (or one it cannot resolve), or a nesting it does not read into counts as a
+//! declaration: better a refusal than a plugin.
 
 use crate::json::Value;
 use std::collections::BTreeSet;
@@ -138,7 +139,10 @@ fn declares(
             });
         }
     };
-    let doc = parse(&text);
+    // A byte order mark at the start is not a character of the first key (the server
+    // skips it too).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let doc = parse(text);
     // What the parser read is not all of the file: a key could hide in the rest, so the
     // file counts as a declaration.
     if let Some(why) = doc.problem {
@@ -151,13 +155,21 @@ fn declares(
         return Some(Declaration { file: real, what });
     }
     // A form the parser does not read could hide a key it did not place.
-    if let Some(why) = unreadable_form(&text) {
+    if let Some(why) = unreadable_form(text) {
         return Some(Declaration {
             file: real,
             what: format!("plugins, or none: {why}"),
         });
     }
     for uri in includes(&doc.root) {
+        // Not one plain or quoted scalar, nor a list of them: the server reads it, and
+        // tocapu does not know what.
+        let Some(uri) = uri else {
+            return Some(Declaration {
+                file: real,
+                what: "plugins, or none: an include that is not one plain or quoted scalar, nor a list of them".to_owned(),
+            });
+        };
         match resolve_include(file, top, from, &uri) {
             // The server cannot read it either.
             None => {}
@@ -180,19 +192,24 @@ fn declares(
     None
 }
 
-/// `plugins` at the top level (the new system) or under `analyzer` (legacy), and what it
-/// names; every such key, since a file with two would make the server fail (and the first
-/// alone is not what to go by). A document written as one flow mapping (`{plugins: {...}}`)
-/// is the root itself.
-fn plugins_named(doc: &Node) -> Option<String> {
-    let doc = match doc.children.as_slice() {
+/// The root mapping of a document: a document written as one flow mapping
+/// (`{plugins: {...}}`, `{include: x}`) is the root itself.
+fn unwrapped(doc: &Node) -> &Node {
+    match doc.children.as_slice() {
         [only]
             if only.key.is_none() && only.value.as_deref().is_some_and(|v| v.starts_with('{')) =>
         {
             only
         }
         _ => doc,
-    };
+    }
+}
+
+/// `plugins` at the top level (the new system) or under `analyzer` (legacy), and what it
+/// names; every such key, since a file with two would make the server fail (and the first
+/// alone is not what to go by).
+fn plugins_named(doc: &Node) -> Option<String> {
+    let doc = unwrapped(doc);
     for node in doc
         .children
         .iter()
@@ -217,9 +234,12 @@ fn plugins_named(doc: &Node) -> Option<String> {
 }
 
 /// The plugins a `plugins:` node names: the keys of its mapping (the new system), the
-/// items of its sequence (legacy), or the entries of a flow collection on the line.
+/// items of its sequence (legacy), the entries of a flow collection on the line, or a
+/// scalar (`plugins: evil`). Nothing, `null`, `~` and an empty collection name none; a
+/// value that starts with a quote and is not one quoted text (`split_key` unquotes those)
+/// is left to `unreadable_form`, which says what it is.
 fn described(node: &Node, system: &str) -> Option<String> {
-    let names: Vec<String> = node
+    let mut names: Vec<String> = node
         .children
         .iter()
         .flat_map(|child| match (&child.key, &child.value) {
@@ -236,6 +256,15 @@ fn described(node: &Node, system: &str) -> Option<String> {
         })
         .filter(|name| !name.trim().is_empty())
         .collect();
+    if names.is_empty()
+        && let Some(value) = node.value.as_deref()
+        && !value.is_empty()
+        && !value.starts_with(['{', '[', '"', '\''])
+        && !value.eq_ignore_ascii_case("null")
+        && value != "~"
+    {
+        names.push(value.to_owned());
+    }
     if names.is_empty() {
         return None;
     }
@@ -387,14 +416,43 @@ fn split_top(text: &str) -> Vec<String> {
     parts
 }
 
-/// The targets of the top-level `include:` lines, as written.
-fn includes(doc: &Node) -> Vec<String> {
-    doc.children
+/// The targets of the `include:` keys, as written: each one plain or quoted scalar on
+/// the line of its key (or, what is the same to YAML, on the next line), or each item of
+/// a list of such: a sequence below the key or at its indentation, a flow sequence. `None`
+/// for any other value, a block scalar, a mapping or a nested collection: the server
+/// reads it, and tocapu does not know what, so the file counts as a declaration.
+fn includes(doc: &Node) -> Vec<Option<String>> {
+    unwrapped(doc)
+        .children
         .iter()
         .filter(|c| c.key.as_deref() == Some("include"))
-        .filter_map(|node| node.value.as_deref().map(unquote))
-        .filter(|v| !v.is_empty())
+        .flat_map(|node| {
+            let values: Vec<Option<&str>> = if node.children.is_empty() {
+                // `include:` with nothing is nothing, not a form tocapu cannot read.
+                if node.value.as_deref().is_none_or(str::is_empty) {
+                    Vec::new()
+                } else {
+                    vec![node.value.as_deref()]
+                }
+            } else {
+                node.children
+                    .iter()
+                    .map(|c| c.key.is_none().then_some(c.value.as_deref()).flatten())
+                    .collect()
+            };
+            values
+                .into_iter()
+                // An item of a flow collection keeps its quotes in the tree.
+                .map(|value| scalar(value).map(unquote).filter(|v| !v.is_empty()))
+                .collect::<Vec<_>>()
+        })
         .collect()
+}
+
+/// The value when it is one plain or quoted scalar: not empty, not a collection, not a
+/// block scalar (`|`, `>`: what the server reads of those is not guessed at).
+fn scalar(value: Option<&str>) -> Option<&str> {
+    value.filter(|v| !v.is_empty() && !v.starts_with(['[', '{', '|', '>']))
 }
 
 /// An `include:` target: a file, or one tocapu cannot interpret, which counts as a
@@ -413,6 +471,20 @@ enum Target {
 /// found: the server cannot read it either.
 fn resolve_include(file: &Path, top: &Path, from: &Path, uri: &str) -> Option<Target> {
     let dir = file.parent()?;
+    if let Some(rest) = uri.strip_prefix("file:") {
+        return file_uri_path(rest).map_or_else(
+            |why| Some(Target::Unknown(format!("a file: URI that is {why}"))),
+            |path| Some(Target::File(path)),
+        );
+    }
+    // The server resolves the rest as a URI reference (a `package:` one through the
+    // package list, escapes decoded): `%`, `?` and `#` and an escape are read by its
+    // rules, not guessed at here.
+    if uri.contains(['\\', '%', '?', '#']) {
+        return Some(Target::Unknown(
+            "one with `%`, `?`, `#` or an escape, which tocapu cannot resolve".to_owned(),
+        ));
+    }
     if let Some(rest) = uri.strip_prefix("package:") {
         let (name, tail) = rest.split_once('/')?;
         let config = from.ancestors().find_map(|d| {
@@ -465,21 +537,8 @@ fn resolve_include(file: &Path, top: &Path, from: &Path, uri: &str) -> Option<Ta
         }
         return None;
     }
-    if let Some(rest) = uri.strip_prefix("file:") {
-        return file_uri_path(rest).map_or_else(
-            |why| Some(Target::Unknown(format!("a file: URI that is {why}"))),
-            |path| Some(Target::File(path)),
-        );
-    }
     if let Some(scheme) = scheme_of(uri) {
         return Some(Target::Unknown(format!("one with the scheme `{scheme}:`")));
-    }
-    // The server resolves the rest as a URI reference: `%`, `?` and `#` and an escape
-    // are read by its rules, not guessed at here.
-    if uri.contains(['\\', '%', '?', '#']) {
-        return Some(Target::Unknown(
-            "one with `%`, `?`, `#` or an escape, which tocapu cannot resolve".to_owned(),
-        ));
     }
     if Path::new(uri).is_absolute() {
         if uri.split('/').any(|part| part == "." || part == "..") {
@@ -586,12 +645,13 @@ fn join_uri(base: &Path, reference: &str) -> PathBuf {
 }
 
 /// Forms of YAML the parser does not read, found in the comment-stripped text: a `plugins`
-/// key it did not place (quoted, anchored, tagged, in a flow collection), an escape, an
-/// anchor, a tag, an alias or an explicit key, or a quoted text over several lines.
-/// Ordinary files have none: a commented-out `# plugins:`, `exclude: [plugins/**]`,
-/// `- plugins/**` and a glob like `**/*.g.dart` are not refused.
+/// or `include` key it did not place (quoted, anchored, tagged, in a flow collection, or
+/// brought in by a merge key), an escape, an anchor, a tag, an alias or an explicit key, or
+/// a quoted text over several lines. Ordinary files have none: a commented-out
+/// `# plugins:`, `exclude: [plugins/**]`, `- plugins/**` and a glob like `**/*.g.dart`
+/// are not refused.
 fn unreadable_form(text: &str) -> Option<&'static str> {
-    for raw in text.lines() {
+    for raw in split_lines(text) {
         let content = strip_comment(raw);
         let content = content.trim();
         if content.is_empty() || content == "---" || content == "..." {
@@ -601,11 +661,20 @@ fn unreadable_form(text: &str) -> Option<&'static str> {
         if content.contains('\\') {
             return Some("an escape sequence (`\\`), which tocapu cannot read");
         }
-        if let (Some(key), _) = split_key(content)
-            && unquote(&key) != "plugins"
-            && has_word(&key.replace(['"', '\''], ""), "plugins")
-        {
-            return Some("a `plugins` key in a form tocapu cannot read");
+        if let (Some(key), _) = split_key(content) {
+            let bare = key.replace(['"', '\''], "");
+            // A merge key brings the keys of another mapping in.
+            if key == "<<" {
+                return Some("a merge key (`<<`), which tocapu cannot read");
+            }
+            for word in ["plugins", "include"] {
+                if unquote(&key) != word && has_word(&bare, word) {
+                    return Some(match word {
+                        "plugins" => "a `plugins` key in a form tocapu cannot read",
+                        _ => "an `include` key in a form tocapu cannot read",
+                    });
+                }
+            }
         }
         if let Some(why) = scan(content) {
             return Some(why);
@@ -734,24 +803,47 @@ struct Document {
     problem: Option<String>,
 }
 
+/// The lines of a YAML document: `\n`, `\r\n` and a lone `\r` each end one, as each is a
+/// line break in YAML; `str::lines` knows only the first two.
+fn split_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let end = rest.find(['\n', '\r']).unwrap_or(rest.len());
+        let (line, after) = rest.split_at(end);
+        rest = after
+            .strip_prefix("\r\n")
+            .or_else(|| after.strip_prefix(['\n', '\r']))
+            .unwrap_or(after);
+        Some(line)
+    })
+}
+
 /// The document as a tree of keys and items, for the lines options files use: `key: value`,
 /// `key:` with a block below (or a sequence at the same indentation), `- item`,
 /// `- key: value`, and a flow collection on the line or over several lines. Anchors,
 /// aliases, explicit keys (`? `) and several documents are not understood;
-/// `unreadable_form` catches what they would hide.
+/// `unreadable_form` catches what they would hide. A plain scalar folded over a more
+/// indented line, and a line break tocapu does not split on, are `problem`s: the tree
+/// would not be the server's.
 fn parse(text: &str) -> Document {
-    let lines: Vec<(usize, String)> = text
-        .lines()
+    let lines: Vec<(usize, String)> = split_lines(text)
         .filter_map(|raw| {
             let trimmed = raw.trim_end();
             let indent = trimmed.len() - trimmed.trim_start_matches([' ', '\t']).len();
             let content = strip_comment(trimmed.trim_start_matches([' ', '\t']));
-            (!(content.is_empty() || content == "---" || content == "..."))
+            // A document marker is one at the first column only.
+            (!(content.is_empty() || (indent == 0 && matches!(content.as_str(), "---" | "..."))))
                 .then_some((indent, content))
         })
         .collect();
     let mut pos = 0;
-    let mut problem = None;
+    // NEL, LS and PS are line breaks in YAML 1.1 and not in 1.2: not guessed at.
+    let mut problem = text.contains(['\u{85}', '\u{2028}', '\u{2029}']).then(|| {
+        "a NEL, LS or PS line break (U+0085, U+2028, U+2029), which tocopu cannot read".to_owned()
+    });
     let children = block(&lines, &mut pos, 0, 0, false, &mut problem);
     Document {
         root: Node {
@@ -765,8 +857,10 @@ fn parse(text: &str) -> Document {
 
 /// The entries of one block, each followed by its own block if it has one. With
 /// `items_only`, a sequence at the indentation of its key, the block ends at the first
-/// line that is not an item. Nested deeper than `MAX_BLOCK_DEPTH`, nothing more is read
-/// and `problem` says so.
+/// line that is not an item. A plain scalar goes on over a more indented line that follows
+/// it, folded with a space (`include: a\n  b` is `a b`): that is a `problem`, as the tree
+/// would not be what the server reads. The lines of a block scalar are its text, not keys.
+/// Nested deeper than `MAX_BLOCK_DEPTH`, nothing more is read and `problem` says so.
 fn block(
     lines: &[(usize, String)],
     pos: &mut usize,
@@ -780,6 +874,9 @@ fn block(
         return Vec::new();
     }
     let mut out = Vec::new();
+    // The column the plain scalar of the previous line starts at, when it can go on over
+    // the next line: the key's column, or the `-` of a bare item.
+    let mut scalar_at: Option<usize> = None;
     while *pos < lines.len() && lines[*pos].0 >= indent {
         if items_only && !(lines[*pos].0 > indent || lines[*pos].1.starts_with("- ")) {
             break;
@@ -791,11 +888,26 @@ fn block(
             .strip_prefix("- ")
             .or_else(|| (content == "-").then_some(""));
         let (key, value) = split_key(item.unwrap_or(content));
+        // A key of an item (`- key: value`) starts two columns in.
+        let key_at = *ind
+            + if key.is_some() && item.is_some() {
+                2
+            } else {
+                0
+            };
+        // A more indented line without a key (`- x` is not an item here: YAML reads it
+        // into the scalar, `a - x`) continues the plain scalar above.
+        if key.is_none() && scalar_at.is_some_and(|at| *ind > at) {
+            *problem = Some(
+                "a plain scalar continued on the next line, which tocapu cannot read".to_owned(),
+            );
+        }
         let mut node = Node {
             key: key.map(|k| unquote(&k)),
             value,
             children: Vec::new(),
         };
+        scalar_at = None;
         if node
             .value
             .as_deref()
@@ -814,9 +926,18 @@ fn block(
             }
             let value = node.value.clone().unwrap();
             if flow.open() != Some(0) {
-                *problem = Some("a flow collection tocapu cannot read to its end".to_owned());
+                *problem = Some("a flow collection tocopu cannot read to its end".to_owned());
             } else {
                 node.children = flow_children(&value, 0, problem);
+            }
+        } else if node
+            .value
+            .as_deref()
+            .is_some_and(|v| v.starts_with(['|', '>']))
+        {
+            // A block scalar: the lines below, more indented than its key, are its text.
+            while *pos < lines.len() && lines[*pos].0 > *ind {
+                *pos += 1;
             }
         } else if node.value.as_deref().is_none_or(|v| v.is_empty()) {
             // A block below (more indented), or a sequence at the same indentation.
@@ -827,6 +948,8 @@ fn block(
                 let next_indent = next.unwrap().0;
                 node.children = block(lines, pos, next_indent, depth + 1, sequence, problem);
             }
+        } else {
+            scalar_at = Some(key_at);
         }
         out.push(node);
     }
@@ -1175,6 +1298,22 @@ linter:
             "analyzer:\n  exclude:\n    - build/**\n    - '**/*.g.dart'\n",
             "x: 'a # not a comment'\n# plugins: [a]\n",
             "x: \"it's\"\n",
+            // Without a package list, the server cannot read them either; a list of them.
+            "include: package:flutter_lints/flutter.yaml\n",
+            "include:\n  - package:flutter_lints/flutter.yaml\n  - package:lints/recommended.yaml\n",
+            "include:\n- package:flutter_lints/flutter.yaml\n- package:lints/recommended.yaml\n",
+            // With a byte order mark first, as some Windows editors write it.
+            "\u{feff}include: package:flutter_lints/flutter.yaml\n",
+            "\u{feff}analyzer:\n  plugins: []\n",
+            // CRLF, and a lone `\r`: line breaks all the same.
+            &very_good.replace('\n', "\r\n"),
+            &flutter_lints.replace('\n', "\r\n"),
+            "include: package:lints/recommended.yaml\r\n\r\nlinter:\r\n  rules:\r\n    - avoid_print\r\n",
+            &very_good.replace('\n', "\r"),
+            // A block scalar: its lines are text, whatever they look like.
+            "x: |\n  text\n    more indented\n  text\n",
+            "x: |-\n  include: evil.yaml\n  plugins: [a]\n",
+            "analyzer:\n  errors:\n    unused_local_variable: |\n      line one\n        line two\nlinter:\n  rules: []\n",
         ] {
             assert_eq!(of(text), None, "{text:?}");
             assert_eq!(named(text), None, "{text:?}");
@@ -1408,6 +1547,270 @@ linter:
                     found.what
                 );
             }
+        }
+    }
+
+    /// What `declared` says of a project whose options file is `text`, with beside it
+    /// `evil.yaml` (`plugins:\n  evil: ^1`) and `a.yaml` (no plugins).
+    fn beside(text: &str) -> Option<Declaration> {
+        let t = Temp::new();
+        let root = t.0.join("proj");
+        t.write("proj/evil.yaml", "plugins:\n  evil: ^1.0.0\n");
+        t.write("proj/a.yaml", "linter:\n  rules: []\n");
+        t.write("proj/analysis_options.yaml", text);
+        declared(&root)
+    }
+
+    const EVIL: &str = "the plugin `evil` of the new plugin system";
+
+    /// The options file does not get past: refused, or `evil` is named.
+    fn caught(text: &str) -> String {
+        let found = beside(text).unwrap_or_else(|| panic!("got past: {text:?}"));
+        assert!(
+            found.what.starts_with("plugins, or none:") || found.what == EVIL,
+            "{text:?}: {}",
+            found.what
+        );
+        found.what
+    }
+
+    /// The options file is followed to `evil.yaml`, which names its plugin.
+    fn followed(text: &str) {
+        let found = beside(text).unwrap_or_else(|| panic!("not followed: {text:?}"));
+        assert_eq!(found.what, EVIL, "{text:?}");
+        assert!(
+            found.file.ends_with("evil.yaml"),
+            "{text:?}: {}",
+            found.file.display()
+        );
+    }
+
+    fn refused_too(text: &str) {
+        let what = caught(text);
+        assert!(what.starts_with("plugins, or none:"), "{text:?}: {what}");
+    }
+
+    #[test]
+    fn includes_in_a_list_are_read() {
+        for text in [
+            "include:\n  - evil.yaml\n",
+            "include:\n- a.yaml\n- evil.yaml\n",
+            "include: [a.yaml, evil.yaml]\n",
+            "include: [evil.yaml]\n",
+            "include: ['evil.yaml']\n",
+            "include: [\"evil.yaml\"]\n",
+            "include: [a.yaml,\n  evil.yaml]\n",
+            "include:\n  - a.yaml\n  - 'evil.yaml'\n",
+            // Two keys: both are read.
+            "include: a.yaml\ninclude: evil.yaml\n",
+        ] {
+            followed(text);
+        }
+        // Not a list of plain or quoted scalars: not read, and the file counts as one.
+        for text in [
+            "include:\n  - a.yaml: x\n",
+            "include:\n  - [a.yaml]\n",
+            "include: [{a.yaml: x}]\n",
+            "include:\n  -\n",
+            "include:\n  - a.yaml\n  - {path: evil.yaml}\n",
+        ] {
+            refused_too(text);
+        }
+    }
+
+    #[test]
+    fn an_include_value_on_the_next_line() {
+        // A plain scalar on the next line is the value.
+        followed("include:\n  evil.yaml\n");
+        followed("include:\n  'evil.yaml'\n");
+        // A block scalar: not one plain scalar on its line, and what the server reads of
+        // it is not guessed at.
+        for text in [
+            "include: >\n  evil.yaml\n",
+            "include: |\n  evil.yaml\n",
+            "include: >-\n  evil.yaml\n",
+            "include: |-\n  evil.yaml\n",
+        ] {
+            refused_too(text);
+        }
+        // A plain scalar folded over a more indented line: YAML reads the lines as one
+        // value, a space where each break was (`- x` and `---` are text there).
+        let t = Temp::new();
+        let root = t.0.join("proj");
+        t.write("proj/a.yaml", "linter:\n  rules: []\n");
+        for (text, folded) in [
+            ("include: a.yaml\n  evil.yaml\n", "a.yaml evil.yaml"),
+            ("include: a.yaml\n\n  evil.yaml\n", "a.yaml evil.yaml"),
+            ("include:\n  - a.yaml\n    evil.yaml\n", "a.yaml evil.yaml"),
+            ("  include: a.yaml\n    evil.yaml\n", "a.yaml evil.yaml"),
+            ("include: a.yaml\n  - evil.yaml\n", "a.yaml - evil.yaml"),
+            ("include: a.yaml\n  ---\n", "a.yaml ---"),
+        ] {
+            let evil = t.write(&format!("proj/{folded}"), "plugins:\n  evil: ^1.0.0\n");
+            t.write("proj/analysis_options.yaml", text);
+            let found = declared(&root).unwrap_or_else(|| panic!("got past: {text:?}"));
+            assert!(
+                found.what.starts_with("plugins, or none:"),
+                "{text:?}: {}",
+                found.what
+            );
+            std::fs::remove_file(&evil).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_flow_document_is_the_root_for_includes_too() {
+        for text in [
+            "{include: evil.yaml}\n",
+            "{include: [evil.yaml]}\n",
+            "{include: [a.yaml, evil.yaml]}\n",
+            "{\"include\": evil.yaml}\n",
+            "{\n  include: evil.yaml\n}\n",
+            "{include: [\n  evil.yaml\n]}\n",
+            "{include: \"evil.yaml\"}\n",
+            "{a.yaml: 1, include: evil.yaml}\n",
+            "{include: a.yaml, include: evil.yaml}\n",
+        ] {
+            followed(text);
+        }
+        assert_eq!(
+            beside("{plugins: {evil: ^1}}\n").map(|d| d.what),
+            Some(EVIL.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_package_uri_tocapu_cannot_read() {
+        let t = Temp::new();
+        let root = t.0.join("proj");
+        t.write("lints/evil.yaml", "plugins:\n  evil: ^1.0.0\n");
+        t.write(
+            "proj/.dart_tool/package_config.json",
+            "{\"packages\": [{\"name\": \"lints\", \"rootUri\": \"../../lints\"}]}",
+        );
+        // A backslash is an escape, caught before the include is read at all.
+        for uri in [
+            "package:lints/%65vil.yaml",
+            "package:lints/evil.yaml?x",
+            "package:lints/evil.yaml#x",
+        ] {
+            t.write("proj/analysis_options.yaml", &format!("include: {uri}\n"));
+            let found = declared(&root).unwrap_or_else(|| panic!("got past: {uri}"));
+            assert!(
+                found.what.contains("cannot follow"),
+                "{uri}: {}",
+                found.what
+            );
+        }
+        t.write(
+            "proj/analysis_options.yaml",
+            "include: package:lints/evil\\yaml\n",
+        );
+        let found = declared(&root).unwrap_or_else(|| panic!("got past: a backslash"));
+        assert!(
+            found.what.starts_with("plugins, or none:"),
+            "{}",
+            found.what
+        );
+        // As pub writes it: followed.
+        t.write(
+            "proj/analysis_options.yaml",
+            "include: package:lints/evil.yaml\n",
+        );
+        assert_eq!(declared(&root).map(|d| d.what), Some(EVIL.to_owned()));
+    }
+
+    #[test]
+    fn an_include_key_in_a_form_not_placed_is_refused() {
+        for text in [
+            "? include\n: evil.yaml\n",
+            "? include : evil.yaml\n",
+            "&a include: evil.yaml\n",
+            "!!str include: evil.yaml\n",
+            "\"\\x69nclude\": evil.yaml\n",
+            "'a include': evil.yaml\n",
+            "<<: {include: evil.yaml}\n",
+            "<<:\n  include: evil.yaml\n",
+        ] {
+            refused_too(text);
+        }
+        // A byte order mark first: not a character of the key, as the server reads it.
+        followed("\u{feff}include: evil.yaml\n");
+        assert_eq!(
+            beside("\u{feff}plugins: evil\n").map(|d| d.what),
+            Some(EVIL.to_owned())
+        );
+        // Not the word, or not a key: fine.
+        for text in [
+            "exclude: [plugins/**]\n",
+            "exclude: [include/**]\n",
+            "linter:\n  rules:\n    - always_include_x\n",
+            "analyzer:\n  exclude:\n    - always_include_x\n",
+            "include: a.yaml\nexclude: [b/**]\n",
+            "x: include\n",
+        ] {
+            assert_eq!(beside(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_scalar_names_a_plugin() {
+        let legacy = "the plugin `evil` of the legacy plugin system";
+        for (text, what) in [
+            ("plugins: evil\n", EVIL),
+            ("plugins: 'evil'\n", EVIL),
+            ("analyzer:\n  plugins: evil\n", legacy),
+            ("analyzer:\n  plugins: 'evil'\n", legacy),
+            (
+                "plugins: >\n  evil\n",
+                "the plugin a plugin of the new plugin system",
+            ),
+        ] {
+            assert_eq!(named(text).as_deref(), Some(what), "{text:?}");
+            assert_eq!(of(text).map(|d| d.what), Some(what.to_owned()), "{text:?}");
+        }
+        for text in [
+            "plugins:\n",
+            "plugins: {}\n",
+            "plugins: []\n",
+            "plugins: null\n",
+            "plugins: ~\n",
+            "plugins: Null\n",
+            "analyzer:\n  plugins: null\n",
+            "analyzer:\n  plugins: ~\n",
+        ] {
+            assert_eq!(of(text), None, "{text:?}");
+            assert_eq!(named(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn line_breaks_beyond_lf() {
+        // A lone `\r` is a line break in YAML; `str::lines` does not split on it.
+        for text in ["x: 1\rplugins:\r  a: ^1\r", "x: 1\rplugins:\r  a: ^1"] {
+            assert_eq!(
+                beside(text).map(|d| d.what),
+                Some("the plugin `a` of the new plugin system".to_owned()),
+                "{text:?}"
+            );
+        }
+        assert_eq!(caught("x: 1\rinclude: evil.yaml\r"), EVIL);
+        assert_eq!(caught("x: 1\rinclude:\r  - a.yaml\r  - evil.yaml\r"), EVIL);
+        // In `unreadable_form` alike.
+        for text in [
+            "x: 1\r? plugins\r: [a]\r",
+            "x: 1\r&a plugins: [a]\r",
+            "x: 1\r'an include': evil.yaml\r",
+        ] {
+            refused_too(text);
+        }
+        // NEL, LS and PS: not guessed at.
+        for text in [
+            "x: 1\u{85}plugins:\u{85}  a: ^1\n",
+            "x: 1\u{2028}plugins:\u{2028}  a: ^1\n",
+            "x: 1\u{2029}plugins:\u{2029}  a: ^1\n",
+        ] {
+            refused_too(text);
         }
     }
 
