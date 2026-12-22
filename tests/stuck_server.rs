@@ -1,14 +1,17 @@
 //! A language server that stops reading its input must not hold up edits in other projects.
-//! The daemon is real; the language server is this same program (hence `harness = false`), started
-//! by the daemon with `FAKE_SERVER` in its environment.
+//! The daemon is real; the language server is this same program (hence `harness = false`). It knows
+//! its part by a file in the project it is started in: on Windows the daemon is started through WMI
+//! and has nothing of this program's environment.
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+const MARK: &str = "fake-language-server";
+
 fn main() {
-    if std::env::var_os("FAKE_SERVER").is_some() {
+    if Path::new(MARK).is_file() {
         return fake_server();
     }
     let dir = std::env::temp_dir().join(format!("tocapu-stuck-{}", std::process::id()));
@@ -65,6 +68,7 @@ fn project(dir: &Path, name: &str, text: &str) -> PathBuf {
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"acme\"\n").unwrap();
     std::fs::write(root.join("src/lib.rs"), text).unwrap();
+    std::fs::write(root.join(MARK), "").unwrap();
     root
 }
 fn tocapu(args: &[&str]) -> String {
@@ -99,7 +103,6 @@ impl Front {
             .arg(home)
             .arg("--project")
             .arg(project)
-            .env("FAKE_SERVER", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
