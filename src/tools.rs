@@ -733,13 +733,15 @@ impl Tools {
                     .map_err(Error::Other)
                     .and_then(|command| {
                         // Swift without a project file the server reads gets tocapu's own
-                        // index first; the call waits with "is starting" meanwhile.
+                        // index first; the call waits with "is starting" meanwhile. A build
+                        // server of the project is started only with the user's word.
                         let index = if language == Lang::Swift {
                             crate::swift::Index::start(
                                 &thread_key.0,
                                 &shared.home,
                                 start.cancel.clone(),
                             )
+                            .map_err(Error::Other)?
                         } else {
                             None
                         };

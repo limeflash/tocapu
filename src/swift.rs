@@ -13,7 +13,9 @@
 //! What the project says is read for two things only, the Swift version and the deployment
 //! target, each taken as digits and dots or not at all; the names of its files go to swiftc
 //! as single arguments, or quoted in a response file that holds no name its tokenizer would
-//! cut.
+//! cut. A build server the project names (`buildServer.json`, `.bsp/*.json`) is started by
+//! sourcekit-lsp without asking (measured), so the server runs in tocapu's index folder,
+//! where it sees none of the project's, unless `swift.use_build_server = true` (§6.4).
 
 use crate::json::{self, Value};
 use std::collections::HashMap;
@@ -880,13 +882,87 @@ pub struct Index {
     cancel: Arc<AtomicBool>,
 }
 
+/// What names a build server (BSP) in `dir`: a `buildServer.json`, or a `.bsp` folder with a
+/// JSON file in it. Measured on sourcekit-lsp: the first is started without a word, the
+/// second after a request for trust, which tocapu answers with none; both are found in the
+/// folder of the opened file and above, up to the workspace, and nowhere else.
+fn build_server_in(dir: &Path) -> Option<PathBuf> {
+    let file = dir.join("buildServer.json");
+    if file.is_file() {
+        return Some(file);
+    }
+    let bsp = dir.join(".bsp");
+    std::fs::read_dir(&bsp)
+        .is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|x| x == "json"))
+        })
+        .then_some(bsp)
+}
+/// The first build server the project names: in its root, or below it in the folders
+/// sourcekit-lsp would search for an opened file (the rules of `scan` for what is a
+/// project's folder).
+pub fn build_server(root: &Path) -> Option<PathBuf> {
+    fn walk(dir: &Path, found: &mut Option<PathBuf>) {
+        if found.is_none()
+            && let Some(file) = build_server_in(dir)
+        {
+            *found = Some(file);
+        }
+        if found.is_some() {
+            return;
+        }
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() && !skipped(&path, entry.file_name().to_string_lossy().as_ref()) {
+                walk(&path, found);
+                if found.is_some() {
+                    return;
+                }
+            }
+        }
+    }
+    let mut found = None;
+    walk(root, &mut found);
+    found
+}
+/// A build server the project names is started only with the user's word (DESIGN §6.4).
+fn build_server_allowed(home: &Path, file: &Path, why: &str) -> Result<(), String> {
+    if crate::lang::config_flag(home, "swift.use_build_server") == Some(true) {
+        return Ok(());
+    }
+    Err(format!(
+        "{why}{} names a build server that sourcekit-lsp would start; nothing of it is started. For projects you trust, write `swift.use_build_server = true` in {}",
+        file.display(),
+        home.join("config").display()
+    ))
+}
+
 impl Index {
-    /// `None` when sourcekit-lsp reads the project itself or this is not macOS. A project
-    /// whose index cannot be built still gets one, with the reason, so that edits work and
-    /// `references` can refuse with it.
-    pub fn start(root: &Path, home: &Path, cancel: Arc<AtomicBool>) -> Option<Arc<Self>> {
-        if !cfg!(target_os = "macos") || READ_BY_SERVER.iter().any(|m| root.join(m).is_file()) {
-            return None;
+    /// `Ok(None)` when sourcekit-lsp reads the project itself or this is not macOS. A
+    /// project whose index cannot be built still gets one, with the reason, so that edits
+    /// work and `references` can refuse with it. `Err`: the server would start a build
+    /// server of the project, which only `swift.use_build_server = true` allows; then
+    /// nothing is started.
+    pub fn start(
+        root: &Path,
+        home: &Path,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Option<Arc<Self>>, String> {
+        if !cfg!(target_os = "macos") {
+            return Ok(None);
+        }
+        let server = build_server(root);
+        if READ_BY_SERVER.iter().any(|m| root.join(m).is_file()) {
+            // The server reads the project itself: a build server in it goes first of all.
+            if let Some(file) = server {
+                build_server_allowed(home, &file, "")?;
+            }
+            return Ok(None);
         }
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
         let dir = home.join("swift").join(format!("{:016x}", hash(root)));
@@ -908,8 +984,27 @@ impl Index {
             cancel,
         });
         let _ = index.update(Instant::now() + NO_DEADLINE);
-        Some(index)
+        // Without a database the server would run in the project itself, and find the
+        // build server there.
+        if let Some(file) = server
+            && index.workspace() == root
+        {
+            let why = index
+                .problem()
+                .unwrap_or_else(|| "its compile database could not be written".to_owned());
+            build_server_allowed(
+                home,
+                &file,
+                &format!(
+                    "the index of {} could not be built ({why}), and ",
+                    root.display()
+                ),
+            )?;
+        }
+        Ok(Some(index))
     }
+    /// The folder sourcekit-lsp is started in: the one with the database, when tocapu
+    /// could make it; else the project, as before.
     pub fn workspace(&self) -> PathBuf {
         if self.database().is_file() {
             self.dir.clone()
@@ -1312,6 +1407,134 @@ mod tests {
     impl Drop for Temp {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn build_servers_are_found_where_the_server_looks() {
+        let t = Temp::new();
+        let a = t.write("a/sub/buildServer.json", "{}");
+        let a = a.strip_prefix(&t.0).unwrap().to_path_buf();
+        assert_eq!(build_server(&t.0.join("a")), Some(t.0.join(&a)));
+        // Below an Xcode project, in the folder of a package of its own: not the project's.
+        t.write("a/App.xcodeproj/x", "");
+        t.write("a/Pods/P/buildServer.json", "{}");
+        t.write("a/build/buildServer.json", "{}");
+        t.write("a/nested/Package.swift", "");
+        t.write("a/nested/buildServer.json", "{}");
+        t.write("a/.hidden/buildServer.json", "{}");
+        assert_eq!(build_server(&t.0.join("a")), Some(t.0.join(&a)));
+        std::fs::remove_file(t.0.join(&a)).unwrap();
+        assert_eq!(build_server(&t.0.join("a")), None, "{a:?}");
+        // `.bsp` is hidden, and found all the same; only its JSON files count.
+        let b = t.write("b/.bsp/notes.txt", "");
+        assert_eq!(build_server(b.parent().unwrap().parent().unwrap()), None);
+        t.write("b/.bsp/evil.json", "{}");
+        assert_eq!(
+            build_server(&t.0.join("b")),
+            Some(t.0.join("b/.bsp")),
+            "bsp"
+        );
+        // A link to one is one: the server reads through links.
+        #[cfg(unix)]
+        {
+            t.write("c/real.json", "{}");
+            std::os::unix::fs::symlink(t.0.join("c/real.json"), t.0.join("c/buildServer.json"))
+                .unwrap();
+            assert!(build_server(&t.0.join("c")).is_some());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_build_server_of_the_project_needs_the_users_word() {
+        let t = Temp::new();
+        let home = t.0.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let cancel = || Arc::new(AtomicBool::new(false));
+        // Package.swift: the server reads the project itself. A build server beside it is
+        // started by the server first of all, so without the user's word nothing is.
+        let pkg = t.0.join("pkg");
+        t.write("pkg/Package.swift", "// swift-tools-version:5.9\n");
+        t.write("pkg/buildServer.json", "{}");
+        let err = Index::start(&pkg, &home, cancel()).err().unwrap();
+        assert!(err.contains("pkg/buildServer.json"), "{err}");
+        assert!(
+            err.contains("names a build server that sourcekit-lsp would start"),
+            "{err}"
+        );
+        assert!(err.contains("`swift.use_build_server = true`"), "{err}");
+        assert!(
+            err.contains(&*home.join("config").display().to_string()),
+            "{err}"
+        );
+        // The same for `.bsp`, and for a compile database the project keeps.
+        std::fs::remove_file(pkg.join("buildServer.json")).unwrap();
+        t.write("pkg/.bsp/x.json", "{}");
+        assert!(
+            Index::start(&pkg, &home, cancel())
+                .err()
+                .unwrap()
+                .contains(".bsp")
+        );
+        std::fs::remove_dir_all(pkg.join(".bsp")).unwrap();
+        t.write("pkg/compile_commands.json", "[]");
+        assert!(
+            Index::start(&pkg, &home, cancel()).unwrap().is_none(),
+            "no build server: the server reads the project itself, as before"
+        );
+        t.write("pkg/buildServer.json", "{}");
+        assert!(Index::start(&pkg, &home, cancel()).is_err());
+        // With the word: the server reads the project, the build server included.
+        std::fs::write(home.join("config"), "swift.use_build_server = true\n").unwrap();
+        assert!(Index::start(&pkg, &home, cancel()).unwrap().is_none());
+        // An Xcode project gets tocapu's index, and the server runs in the index folder,
+        // where a build server below the project is not found. Without an index (here: a
+        // file name swiftc cannot take) the server would run in the project: refused then,
+        // unless the user said so.
+        std::fs::write(home.join("config"), "").unwrap();
+        let app = t.0.join("app");
+        t.write("app/project.yml", "name: App\n");
+        t.write("app/App/a.swift", "");
+        t.write("app/Sub/buildServer.json", "{}");
+        let toolchain = Command::new(XCRUN)
+            .args(["--find", "swiftc"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if toolchain {
+            assert!(Index::start(&app, &home, cancel()).unwrap().is_some());
+        }
+        {
+            // A build that fails altogether still leaves the database, and the server
+            // runs beside it, where the build server is not found.
+            let bad = t.0.join("app2");
+            t.write("app2/project.yml", "name: App\n");
+            t.write("app2/App/a.swift", "");
+            t.write("app2/Sub/buildServer.json", "{}");
+            let dir = home.join("swift").join(format!("{:016x}", hash(&bad)));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("o"), "").unwrap();
+            let index = Index::start(&bad, &home, cancel()).unwrap().unwrap();
+            assert!(index.problem().is_some());
+            assert_eq!(index.workspace(), dir);
+            // Without a database the server would run in the project: refused, unless the
+            // user said so.
+            let worse = t.0.join("app3");
+            t.write("app3/project.yml", "name: App\n");
+            t.write("app3/App/a.swift", "");
+            t.write("app3/Sub/buildServer.json", "{}");
+            std::fs::write(
+                home.join("swift").join(format!("{:016x}", hash(&worse))),
+                "",
+            )
+            .unwrap();
+            let err = Index::start(&worse, &home, cancel()).err().unwrap();
+            assert!(err.contains("could not be built"), "{err}");
+            assert!(err.contains("Sub/buildServer.json"), "{err}");
+            assert!(err.contains("`swift.use_build_server = true`"), "{err}");
+            std::fs::write(home.join("config"), "swift.use_build_server = true\n").unwrap();
+            let index = Index::start(&worse, &home, cancel()).unwrap().unwrap();
+            assert_eq!(index.workspace(), worse);
         }
     }
 
