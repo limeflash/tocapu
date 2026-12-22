@@ -93,9 +93,17 @@ fn answer(dir: &Path, code: &str, own: &OsStr) -> Option<String> {
             paths.push(folder);
             paths.extend(linked);
         }
-        // PYTHONPATH goes first. A relative entry would mean the project.
-        let own = std::env::split_paths(own).filter(|path| path.is_absolute());
-        paths = own.chain(paths).filter(|path| path.is_dir()).collect();
+        // PYTHONPATH goes first; there an entry can be relative, or empty for the current directory.
+        if !own.is_empty() {
+            let here = std::env::current_dir().ok()?;
+            let absolute = |path: PathBuf| match path.as_os_str().is_empty() {
+                true => here.clone(),
+                false => here.join(path),
+            };
+            let own = std::env::split_paths(own).map(absolute);
+            paths = own.chain(paths).collect();
+        }
+        paths.retain(|path| path.exists());
         let mut seen = std::collections::HashSet::new();
         paths.retain(|path| seen.insert(path.clone()));
         Value::Obj(vec![
@@ -293,8 +301,11 @@ mod tests {
         let own = std::env::join_paths([Path::new("src"), &home]).unwrap();
         let text = answer(&venv, PATHS, &own).unwrap();
         let value = json::parse(&text).unwrap();
-        let first = &value.get("path").and_then(Value::as_array).unwrap()[0];
-        assert_eq!(first.as_str(), Some(&*home.to_string_lossy()));
+        let paths = value.get("path").and_then(Value::as_array).unwrap();
+        let here = std::env::current_dir().unwrap().join("src");
+        for (path, right) in paths.iter().zip([&here, &home]) {
+            assert_eq!(path.as_str(), Some(&*right.to_string_lossy()));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
