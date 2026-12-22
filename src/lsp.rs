@@ -672,6 +672,9 @@ impl Client {
             relay,
         });
         let bool_true = || Value::Bool(true);
+        // The user can turn off what runs code of the project (DESIGN §6.4).
+        let run_code = lang::config_flag(home, "rust.run_build_code") != Some(false);
+        let enable = |on: bool| obj(vec![("enable", Value::Bool(on))]);
         let params = obj(vec![
             ("processId", number(u64::from(std::process::id()))),
             ("rootUri", s(&uri(root))),
@@ -740,8 +743,10 @@ impl Client {
                                 obj(vec![("search", obj(vec![("kind", s("all_symbols"))]))]),
                             )]),
                         ),
-                        ("checkOnSave", bool_true()),
-                        ("cachePriming", obj(vec![("enable", Value::Bool(false))])),
+                        ("checkOnSave", Value::Bool(run_code)),
+                        ("cargo", obj(vec![("buildScripts", enable(run_code))])),
+                        ("procMacro", enable(run_code)),
+                        ("cachePriming", enable(false)),
                     ]),
                     lang::Lang::Go => obj(vec![("symbolScope", s("workspace"))]),
                     lang::Lang::TypeScript => {

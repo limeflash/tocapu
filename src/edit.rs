@@ -749,6 +749,15 @@ fn rename_over(tmp: &Path, dest: &Path) -> bool {
     }
 }
 
+/// A new file that only its owner can read until it is given the mode of the file it replaces.
+pub fn create_private(path: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
 pub fn write_atomic(
     path: &Path,
     had_bom: bool,
@@ -784,7 +793,7 @@ pub fn write_atomic(
             .map_or(0, |d| d.as_nanos())
     ));
     let write_result = (|| -> Result<(), String> {
-        let mut file = File::create(&tmp).map_err(|err| err.to_string())?;
+        let mut file = create_private(&tmp).map_err(|err| err.to_string())?;
         if had_bom {
             file.write_all(&[0xEF, 0xBB, 0xBF])
                 .map_err(|err| err.to_string())?;

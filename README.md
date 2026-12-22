@@ -85,6 +85,10 @@ tocapu does not ship them; it finds the ones on your machine.
 
 `tocapu doctor` shows which ones it found. A server somewhere else is named in `~/.tocapu/config`
 (`clangd = …`, `kotlin_server = …`, `sourcekit_lsp = …`, `vue_server = …`, `typescript_server = …`).
+Opening a project with a language server runs some of its code, as opening it in an editor does: build
+scripts and procedural macros (Rust), the build import (Kotlin, Swift). `rust.run_build_code = false` in the
+config turns off build scripts, macros and `cargo check`. The TypeScript a project brings is not run unless the
+config says `typescript.use_project = true`. For a repository you do not trust, neither is a sandbox.
 C and C++ need a `compile_commands.json`; without one clangd guesses and tocapu says so.
 The first four languages went through the whole suite and the comparison below; the others through
 the edit suite on one project each: [step9.md](bench/results/2026-12-15-windows/step9.md).

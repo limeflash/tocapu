@@ -133,6 +133,15 @@ pub fn config_value(text: &str, key: &str) -> Option<PathBuf> {
             (k.trim() == key && !v.is_empty()).then(|| PathBuf::from(v))
         })
 }
+/// A `true` or `false` in the user's config.
+pub fn config_flag(home: &Path, key: &str) -> Option<bool> {
+    let text = std::fs::read_to_string(home.join("config")).ok()?;
+    match config_value(&text, key)?.to_str()? {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
 pub fn package_bin(text: &str) -> Option<String> {
     let json = crate::json::parse(text).ok()?;
     let bin = json.get("bin")?;
@@ -145,12 +154,16 @@ pub struct ServerCommand {
     pub args: Vec<String>,
     pub tsserver: Option<PathBuf>,
 }
+/// An empty or relative entry of PATH means the current directory, which is a project here: a
+/// program that lies in a repository must not be started because of its name.
 fn on_path(exe: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|p| {
-        std::env::split_paths(&p)
-            .map(|d| d.join(exe))
-            .find(|p| p.is_file())
-    })
+    in_dirs(&std::env::var_os("PATH")?, exe)
+}
+fn in_dirs(dirs: &std::ffi::OsStr, exe: &str) -> Option<PathBuf> {
+    std::env::split_paths(dirs)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(exe))
+        .find(|p| p.is_file())
 }
 fn exe(name: &str) -> String {
     format!("{name}{}", if cfg!(windows) { ".exe" } else { "" })
@@ -197,7 +210,10 @@ pub fn vue_package(home: &Path) -> Option<PathBuf> {
 }
 #[cfg(target_os = "macos")]
 fn xcrun_find(name: &str) -> Option<PathBuf> {
-    let output = Command::new("xcrun").args(["--find", name]).output().ok()?;
+    let output = Command::new(on_path("xcrun")?)
+        .args(["--find", name])
+        .output()
+        .ok()?;
     let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
     (output.status.success() && path.is_file()).then_some(path)
 }
@@ -302,18 +318,27 @@ pub fn locate(language: Lang, root: &Path, home: &Path) -> Result<ServerCommand,
             {
                 return Err(missing());
             }
-            let sibling = package.join("../typescript/lib/tsserver.js");
-            if sibling.is_file() {
-                tsserver = Some(sibling);
+            tsserver = ["..", "node_modules"]
+                .map(|dir| package.join(dir).join("typescript/lib/tsserver.js"))
+                .into_iter()
+                .find(|p| p.is_file());
+            // Without a path the server takes the project's own TypeScript, which is code from the
+            // repository.
+            if tsserver.is_none() && config_flag(home, "typescript.use_project") != Some(true) {
+                return Err(format!(
+                    "no tsserver.js beside {} (TypeScript 7 ships none). Install it with: npm install -g typescript@6; or, for projects you trust, write `typescript.use_project = true` in {} to run the TypeScript each project brings",
+                    package.display(),
+                    home.join("config").display()
+                ));
             }
             args.push(script.to_string_lossy().into_owned());
             args.push("--stdio".into());
             on_path(&exe("node")).ok_or_else(missing)?
         }
-        Lang::Rust => configured
-            .filter(|p| p.is_file())
-            .or_else(|| rust_analyzer(root).ok())
-            .ok_or_else(missing)?,
+        Lang::Rust => match configured.filter(|p| p.is_file()) {
+            Some(program) => program,
+            None => rust_analyzer(root)?,
+        },
         Lang::Go => configured
             .filter(|p| p.is_file())
             .or_else(|| {
@@ -323,6 +348,7 @@ pub fn locate(language: Lang, root: &Path, home: &Path) -> Result<ServerCommand,
                     .into_iter()
                     .chain(std::env::var_os("GOPATH").map(|p| PathBuf::from(p).join("bin")))
                     .chain(user_home.as_ref().map(|p| p.join("go/bin")))
+                    .filter(|p| p.is_absolute())
                     .map(|p| p.join(&name))
                     .find(|p| p.is_file())
                     .or_else(|| on_path(&name))
@@ -364,8 +390,22 @@ pub fn no_window(command: &mut Command) {
     let _ = command;
 }
 
+/// Whether a program belongs to the repository that `root` is in.
+fn in_repository(program: &Path, root: &Path) -> bool {
+    let Ok(root) = std::fs::canonicalize(root) else {
+        return true;
+    };
+    let repository = root
+        .ancestors()
+        .find(|p| p.join(".git").exists())
+        .unwrap_or(&root);
+    std::fs::canonicalize(program).map_or(true, |p| p.starts_with(repository))
+}
 pub fn rust_analyzer(root: &Path) -> Result<PathBuf, String> {
-    let mut cmd = Command::new("rustup");
+    let mut cmd = Command::new(on_path(&exe("rustup")).unwrap_or_else(|| {
+        // Not found: the start fails and the places below are tried.
+        std::env::temp_dir().join("tocapu-no-rustup")
+    }));
     cmd.args(["which", "rust-analyzer"])
         .current_dir(root)
         .env("RUSTUP_AUTO_INSTALL", "0")
@@ -385,6 +425,13 @@ pub fn rust_analyzer(root: &Path) -> Result<PathBuf, String> {
                         }
                         let path = PathBuf::from(output.trim());
                         if path.is_file() {
+                            // `path = …` in rust-toolchain.toml can name a folder of the repository.
+                            if in_repository(&path, root) {
+                                return Err(format!(
+                                    "the project's rust-toolchain file names a rust-analyzer inside the project ({}); it is not started. For a project you trust, name a rust-analyzer in ~/.tocapu/config (rust_analyzer = …)",
+                                    path.display()
+                                ));
+                            }
                             return Ok(path);
                         }
                     }
@@ -401,25 +448,16 @@ pub fn rust_analyzer(root: &Path) -> Result<PathBuf, String> {
             }
         }
     }
-    let exe = if cfg!(windows) {
-        "rust-analyzer.exe"
-    } else {
-        "rust-analyzer"
-    };
+    let exe = exe("rust-analyzer");
     #[allow(deprecated)]
     if let Some(home) = std::env::home_dir() {
-        let path = home.join(".cargo").join("bin").join(exe);
+        let path = home.join(".cargo").join("bin").join(&exe);
         if path.is_file() {
             return Ok(path);
         }
     }
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let path = dir.join(exe);
-            if path.is_file() {
-                return Ok(path);
-            }
-        }
+    if let Some(path) = on_path(&exe) {
+        return Ok(path);
     }
     Err("rust-analyzer was not found. Install it with: rustup component add rust-analyzer".into())
 }
@@ -461,6 +499,75 @@ mod tests {
         }
         assert_eq!(Lang::from_path(Path::new("a.txt")), None);
         assert_eq!(Lang::TypeScript.language_id(Path::new("a.vue")), "vue");
+    }
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tocapu-lang-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    #[test]
+    fn programs_come_only_from_absolute_folders() {
+        let dir = temp("path");
+        std::fs::write(dir.join("gopls"), "").unwrap();
+        // `Cargo.toml` lies in the current directory of the tests, as a planted program would.
+        for entries in [
+            vec![PathBuf::new()],
+            vec![".".into()],
+            vec!["src/..".into()],
+        ] {
+            let path = std::env::join_paths(entries).unwrap();
+            assert!(Path::new("Cargo.toml").is_file());
+            assert_eq!(in_dirs(&path, "Cargo.toml"), None, "{path:?}");
+        }
+        let path = std::env::join_paths([PathBuf::new(), dir.clone()]).unwrap();
+        assert_eq!(in_dirs(&path, "gopls"), Some(dir.join("gopls")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_program_of_the_repository_is_known() {
+        let dir = temp("repo");
+        for sub in ["repo/.git", "repo/crates/one", "repo/tools", "other"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        for file in ["repo/tools/ra", "other/ra"] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        let root = dir.join("repo/crates/one");
+        assert!(in_repository(&dir.join("repo/tools/ra"), &root));
+        assert!(!in_repository(&dir.join("other/ra"), &root));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn the_projects_typescript_needs_the_users_word() {
+        let dir = temp("ts");
+        let package = dir.join("global/typescript-language-server");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("package.json"), r#"{"bin":"cli.js"}"#).unwrap();
+        std::fs::write(package.join("cli.js"), "").unwrap();
+        let config = format!("typescript_server = {}\n", package.display());
+        let write = |extra: &str| {
+            std::fs::write(dir.join("config"), format!("{config}{extra}")).unwrap();
+            locate(Lang::TypeScript, &dir, &dir)
+        };
+        if on_path(&exe("node")).is_none() {
+            return;
+        }
+        for extra in ["", "typescript.use_project = false\n"] {
+            let error = write(extra).err().unwrap();
+            assert!(error.contains("typescript.use_project = true"), "{error}");
+        }
+        assert!(
+            write("typescript.use_project = true\n")
+                .unwrap()
+                .tsserver
+                .is_none()
+        );
+        let lib = dir.join("global/typescript/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("tsserver.js"), "").unwrap();
+        assert!(write("").unwrap().tsserver.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn node_global_root() {
