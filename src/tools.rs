@@ -13,37 +13,98 @@ use std::time::{Duration, Instant};
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
+/// The path as the file system resolves it (through links, `.` and `..`), on Windows without
+/// the `\\?\` of a verbatim path and of `\\?\UNC\`, which `Path::starts_with` would not take
+/// for the plain form of the same path.
 pub(crate) fn canonical(path: &Path) -> std::io::Result<PathBuf> {
     let p = path.canonicalize()?;
     #[cfg(windows)]
-    {
-        let text = p.to_string_lossy();
-        if let Some(s) = text.strip_prefix(r"\\?\UNC\") {
-            return Ok(PathBuf::from(format!(r"\\{s}")));
-        }
-        if let Some(s) = text.strip_prefix(r"\\?\") {
-            return Ok(PathBuf::from(s));
-        }
-    }
+    let p = PathBuf::from(windows_text(&p.to_string_lossy()));
     Ok(p)
 }
+/// Whether `file` is `root` or below it, both canonicalized: by whole components, so that
+/// `D:\ab` is not below `D:\a`, a file of another drive is not below the root, and a root
+/// that ends in a separator (a drive root, `D:\`) is the root of what lies below it.
 pub(crate) fn contains(root: &Path, file: &Path) -> bool {
     #[cfg(windows)]
     {
-        let r = root.to_string_lossy().to_lowercase();
-        let f = file.to_string_lossy().to_lowercase();
-        f == r
-            || f.strip_prefix(&r)
-                .is_some_and(|s| s.starts_with(['\\', '/']))
+        windows_contains(&root.to_string_lossy(), &file.to_string_lossy())
     }
     #[cfg(not(windows))]
     file.starts_with(root)
 }
+/// A Windows path as text for comparing one with another: `\` and `/` alike, the `\\?\` of
+/// a verbatim path and the `\\?\UNC\` of a verbatim network path taken off (as `canonical`
+/// takes them off), so that `\\?\D:\a`, `D:\a` and `d:/a` are the same path. The case stays.
+#[cfg(any(windows, test))]
+fn windows_text(path: &str) -> String {
+    let text = path.replace('/', "\\");
+    if text
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        return format!(r"\\{}", &text[8..]);
+    }
+    if text
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\"))
+    {
+        return text[4..].to_owned();
+    }
+    text
+}
+/// The components of an absolute Windows path as text, compared without regard to case (the
+/// file system's rule): `D:\a\b` is `["d:", "a", "b"]`, the drive root `D:\` is `["d:"]`,
+/// and the share of a network path is one component, `\\server\share\a` is
+/// `["\\server\\share", "a"]`. `None` for a path that is not absolute and resolved (a
+/// relative one, `D:` alone, a `.` or `..` in it), which is not compared.
+#[cfg(any(windows, test))]
+fn windows_parts(path: &str) -> Option<Vec<String>> {
+    let text = windows_text(path).to_lowercase();
+    if text.starts_with(r"\\.\") {
+        return None;
+    }
+    let (root, rest) = if let Some(after) = text.strip_prefix(r"\\") {
+        let mut names = after.splitn(3, '\\');
+        let server = names.next()?;
+        let share = names.next()?;
+        if server.is_empty() || share.is_empty() {
+            return None;
+        }
+        (
+            format!(r"\\{server}\{share}"),
+            names.next().unwrap_or("").to_owned(),
+        )
+    } else {
+        let (drive, rest) = text.split_once(':')?;
+        if drive.len() != 1 || !drive.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        (format!("{drive}:"), rest.strip_prefix('\\')?.to_owned())
+    };
+    let mut parts = vec![root];
+    for part in rest.split('\\') {
+        match part {
+            "" => {}
+            "." | ".." => return None,
+            other => parts.push(other.to_owned()),
+        }
+    }
+    Some(parts)
+}
+/// `file` is `root` or below it, both as Windows paths are written (verbatim or plain).
+#[cfg(any(windows, test))]
+fn windows_contains(root: &str, file: &str) -> bool {
+    let (Some(root), Some(file)) = (windows_parts(root), windows_parts(file)) else {
+        return false;
+    };
+    root.len() <= file.len() && root.iter().zip(&file).all(|(a, b)| a == b)
+}
 fn relative(root: &Path, file: &Path) -> String {
     #[cfg(windows)]
     {
-        let r = root.to_string_lossy();
-        let f = file.to_string_lossy();
+        let r = windows_text(&root.to_string_lossy());
+        let f = windows_text(&file.to_string_lossy());
         f.get(r.len()..)
             .unwrap_or("")
             .trim_start_matches(['\\', '/'])
@@ -58,10 +119,7 @@ fn relative(root: &Path, file: &Path) -> String {
 pub(crate) fn inside_root(root: &Path, file: &Path) -> Option<String> {
     #[cfg(windows)]
     {
-        let normalize = |p: &Path| {
-            let s = p.to_string_lossy().replace('/', "\\");
-            s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
-        };
+        let normalize = |p: &Path| windows_text(&p.to_string_lossy());
         let root = normalize(root);
         let file = normalize(file);
         let r: Vec<_> = root.split('\\').filter(|s| !s.is_empty()).collect();
@@ -7110,6 +7168,137 @@ let b = OldName
                 "{raw}"
             );
         }
+    }
+
+    /// Two Windows paths as text, in any of the forms Windows writes them: the comparison
+    /// `contains` makes on Windows, which runs here on the text alone.
+    #[test]
+    fn windows_paths_below_a_root_as_text() {
+        assert_eq!(windows_text(r"\\?\UNC\Server\Share\a"), r"\\Server\Share\a");
+        assert_eq!(windows_text(r"\\?\D:\a"), r"D:\a");
+        assert_eq!(windows_text(r"D:/a/"), r"D:\a\");
+        assert_eq!(windows_text(r"\\?\unc\Server\Share\a"), r"\\Server\Share\a");
+        assert_eq!(windows_text(r"D:\a\b"), r"D:\a\b");
+        // Only what is absolute and resolved is compared at all.
+        for path in [
+            "",
+            r"D:",
+            r"D:a",
+            r"\a",
+            r"a",
+            r"\\server",
+            r"\\.\D:\a",
+            r"D:\a\.\b",
+        ] {
+            assert!(windows_parts(path).is_none(), "{path}");
+        }
+        assert_eq!(windows_parts(r"\\?\UNC\s\sh\A").unwrap(), [r"\\s\sh", "a"]);
+        assert_eq!(windows_parts(r"D:\").unwrap(), ["d:"]);
+        assert_eq!(windows_parts(r"D:/A/B/").unwrap(), ["d:", "a", "b"]);
+        check_windows_paths(windows_contains);
+    }
+
+    /// The same through `contains` itself, with the paths as `Path`s.
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_below_a_root() {
+        check_windows_paths(|root, file| contains(Path::new(root), Path::new(file)));
+    }
+
+    /// `contains` is right on these pairs, whatever it is given them as.
+    fn check_windows_paths(contains: impl Fn(&str, &str) -> bool) {
+        // A drive root in each form, and what lies below it; the root of the file itself.
+        for (root, file) in [
+            (r"\\?\D:\", r"D:\a\b\c.rs"),
+            (r"D:\", r"\\?\D:\a\b\c.rs"),
+            (r"\\?\D:\", r"\\?\D:\"),
+            (r"D:\", r"d:/"),
+            (r"D:\a\", r"\\?\D:\a"),
+            (r"D:\a", r"\\?\D:\a\b\c.rs"),
+            (r"d:\A", r"D:/a/b"),
+            (r"\\?\D:\a\b", r"D:\a\b"),
+            (r"\\?\D:\a\b\", r"d:/a/b/"),
+            // A network share in each form is one component.
+            (r"\\server\share", r"\\?\UNC\server\share\a\b.rs"),
+            (r"\\?\UNC\server\share", r"\\SERVER\share\a"),
+            (r"\\?\UNC\server\share\a", r"\\server\share\a"),
+            (r"\\server\share\", r"\\?\UNC\server\share\a"),
+        ] {
+            assert!(contains(root, file), "{root} ~ {file}");
+        }
+        // Not below: a name that begins with the root's last component, a file above the
+        // root, another drive, another share, a share that begins like the root's, a
+        // root-relative path and a relative one, a drive without its root, `..` in it.
+        for (root, file) in [
+            (r"D:\a", r"D:\ab"),
+            (r"\\?\D:\a\b", r"D:\a"),
+            (r"D:\a\b", r"D:\a\b\c\..\.."),
+            (r"D:\", r"E:\"),
+            (r"D:\", r"E:\a"),
+            (r"\\?\D:\", r"E:\a"),
+            (r"\\server\share", r"\\server\share2\a"),
+            (r"\\server\share", r"\\server2\share\a"),
+            (r"\\server\share", r"\\other\share\a"),
+            (r"\\server\share", r"\server\share\a"),
+            (r"\\?\UNC\server\share\a", r"\\?\UNC\server\share\b"),
+            (r"D:\", r"\a"),
+            (r"\", r"D:\a"),
+            (r"D:\", r"a\b"),
+            (r"D:\a", r"D:b"),
+            (r"D:", r"D:\a"),
+            (r"D:\a\..\b", r"D:\a\..\b"),
+            (r"", r"D:\a"),
+            (r"\\.\D:\a", r"\\.\D:\a"),
+        ] {
+            assert!(!contains(root, file), "{root} ~ {file}");
+        }
+    }
+
+    /// The same with the paths of this machine: the drive as the top of the file system,
+    /// as `declared` reads below it, and a file of the repository.
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_root_contains_the_project() {
+        let dir = canonical(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        assert!(
+            !dir.to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            dir.display()
+        );
+        // What `canonicalize` answers, and what `declared` makes of either form: the top of
+        // the file system, as `Path::ancestors` gives it, prefix taken off or kept.
+        let raw = dir.canonicalize().unwrap();
+        assert!(
+            raw.to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            raw.display()
+        );
+        for project in [dir.as_path(), raw.as_path()] {
+            let top = project.ancestors().last().unwrap();
+            assert!(contains(top, &dir), "{} ~ {}", top.display(), dir.display());
+            assert!(contains(top, &project.join("src")), "{}", top.display());
+            assert!(!contains(&project.join("src"), &dir), "{}", top.display());
+            let text = project_text(top, &project.join("Cargo.toml")).unwrap();
+            assert!(text.contains("[package]"), "{}", top.display());
+        }
+        let top = canonical(dir.ancestors().last().unwrap()).unwrap();
+        assert!(
+            contains(&top, &dir),
+            "{} ~ {}",
+            top.display(),
+            dir.display()
+        );
+        assert!(contains(&dir, &dir));
+        assert!(!contains(&dir, &top));
+        // What `project_text` reads below the top of the file system, and what it refuses
+        // below a folder of the repository.
+        let file = dir.join("Cargo.toml");
+        let text = project_text(&top, &file).unwrap();
+        assert!(text.contains("[package]"), "{text}");
+        let src = dir.join("src");
+        let why = project_text(&src, &file).unwrap_err();
+        assert!(why.contains("outside the project root"), "{why}");
+        assert!(project_text(&src, &src.join("main.rs")).is_ok());
     }
 
     #[test]

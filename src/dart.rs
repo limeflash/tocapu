@@ -12,14 +12,27 @@
 //! server looks there, measured), and every one below the root. `lang::locate` refuses the
 //! project unless `dart.use_project_plugins = true` (DESIGN §6.4). A `plugins` or `include`
 //! key the parser cannot place, an include that is not one plain or quoted scalar or a list
-//! of them (or one it cannot resolve), or a nesting it does not read into counts as a
-//! declaration: better a refusal than a plugin.
+//! of them (or one it cannot resolve), a block scalar, a byte order mark anywhere but at the
+//! very start, or a nesting it does not read into counts as a declaration: better a refusal
+//! than a plugin. Last, whatever the parser made of the file, every line on which `plugins`
+//! or `include` stands as a key looks must be a key it placed (`key_lines`, `placed`).
 
 use crate::json::Value;
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 const OPTIONS: &str = "analysis_options.yaml";
+/// The keys that make a plugin run or bring other options in.
+const KEYS: [&str; 2] = ["plugins", "include"];
+/// A byte order mark, as some Windows editors write one first.
+const BOM: char = '\u{feff}';
+/// What a byte order mark anywhere but at the very start of a file is to tocapu.
+const BOM_ELSEWHERE: &str =
+    "a byte order mark (U+FEFF) not at the start of the file, which tocapu cannot read";
+/// What a block scalar is to tocapu: ordinary options files have none.
+const BLOCK_SCALAR: &str = "a block scalar (`|` or `>`), which tocapu does not read";
+/// What a flow collection running over a line of its own that looks like a key is to tocapu.
+const FLOW_OVER_A_KEY: &str = "a flow collection that runs over a line of its own looking like a key (`key:`), which tocapu cannot read";
 /// Includes followed from one file to the next.
 const INCLUDE_DEPTH: usize = 10;
 /// How deep the parser goes into nested keys, and into flow collections; past it a
@@ -139,10 +152,10 @@ fn declares(
             });
         }
     };
-    // A byte order mark at the start is not a character of the first key (the server
-    // skips it too).
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let doc = parse(text);
+    // A byte order mark at the very start is not a character of the first key (the server
+    // skips it too): `parse` and `unreadable_form` each take it off, and refuse one anywhere
+    // else.
+    let doc = parse(&text);
     // What the parser read is not all of the file: a key could hide in the rest, so the
     // file counts as a declaration.
     if let Some(why) = doc.problem {
@@ -155,10 +168,22 @@ fn declares(
         return Some(Declaration { file: real, what });
     }
     // A form the parser does not read could hide a key it did not place.
-    if let Some(why) = unreadable_form(text) {
+    if let Some(why) = unreadable_form(&text) {
         return Some(Declaration {
             file: real,
             what: format!("plugins, or none: {why}"),
+        });
+    }
+    // The safety net over all of the above: every line on which `plugins` or `include`
+    // stands as a key looks must be a key the parser placed somewhere in the tree. A line
+    // it made something else of (the text of a collection it took to run on, a quoted
+    // value) may be a key to the server.
+    if placed(&doc.root) < key_lines(&text) {
+        return Some(Declaration {
+            file: real,
+            what:
+                "plugins, or none: a `plugins` or `include` key on a line the parser did not place"
+                    .to_owned(),
         });
     }
     for uri in includes(&doc.root) {
@@ -644,13 +669,18 @@ fn join_uri(base: &Path, reference: &str) -> PathBuf {
     parts.iter().collect()
 }
 
-/// Forms of YAML the parser does not read, found in the comment-stripped text: a `plugins`
-/// or `include` key it did not place (quoted, anchored, tagged, in a flow collection, or
-/// brought in by a merge key), an escape, an anchor, a tag, an alias or an explicit key, or
-/// a quoted text over several lines. Ordinary files have none: a commented-out
-/// `# plugins:`, `exclude: [plugins/**]`, `- plugins/**` and a glob like `**/*.g.dart`
-/// are not refused.
+/// Forms of YAML the parser does not read, found in the comment-stripped text: a byte order
+/// mark anywhere but at the very start (one there is taken off first: the server skips it
+/// too), a `plugins` or `include` key the parser did not place (quoted, anchored, tagged, in
+/// a flow collection, or brought in by a merge key), an escape, an anchor, a tag, an alias or
+/// an explicit key, or a quoted text over several lines. Ordinary files have none: a
+/// commented-out `# plugins:`, `exclude: [plugins/**]`, `- plugins/**` and a glob like
+/// `**/*.g.dart` are not refused.
 fn unreadable_form(text: &str) -> Option<&'static str> {
+    let text = text.strip_prefix(BOM).unwrap_or(text);
+    if text.contains(BOM) {
+        return Some(BOM_ELSEWHERE);
+    }
     for raw in split_lines(text) {
         let content = strip_comment(raw);
         let content = content.trim();
@@ -667,7 +697,7 @@ fn unreadable_form(text: &str) -> Option<&'static str> {
             if key == "<<" {
                 return Some("a merge key (`<<`), which tocapu cannot read");
             }
-            for word in ["plugins", "include"] {
+            for word in KEYS {
                 if unquote(&key) != word && has_word(&bare, word) {
                     return Some(match word {
                         "plugins" => "a `plugins` key in a form tocapu cannot read",
@@ -730,14 +760,11 @@ fn scan(content: &str) -> Option<&'static str> {
                         }
                     }
                 }
-                'p' if flow(depth) && has_word_at(&chars, i, "plugins") => {
-                    let mut j = i + "plugins".len();
-                    while matches!(chars.get(j), Some(' ' | '\t' | '\'' | '"')) {
-                        j += 1;
-                    }
-                    if chars.get(j) == Some(&':') {
-                        return Some("a `plugins` key in a flow collection tocapu cannot read");
-                    }
+                'p' if flow(depth)
+                    && has_word_at(&chars, i, "plugins")
+                    && key_follows(&chars, i, "plugins") =>
+                {
+                    return Some("a `plugins` key in a flow collection tocapu cannot read");
                 }
                 _ => {}
             },
@@ -762,6 +789,44 @@ fn has_word_at(chars: &[char], i: usize, word: &str) -> bool {
     chars.get(i..i.wrapping_add(word.len())) == Some(word.as_slice())
         && !is_name(if i == 0 { None } else { chars.get(i - 1) })
         && !is_name(chars.get(i + word.len()))
+}
+
+/// Whether `word` at `i` is followed by an optional quote or spaces and a colon: as a key
+/// is written, `"plugins":`, `'plugins' :`, `include:`; not `plugins/**` or `plugins_x:`.
+fn key_follows(chars: &[char], i: usize, word: &str) -> bool {
+    let mut j = i + word.chars().count();
+    while matches!(chars.get(j), Some(' ' | '\t' | '\'' | '"')) {
+        j += 1;
+    }
+    chars.get(j) == Some(&':')
+}
+
+/// The lines of `text`, split at every line break YAML has, on which `plugins` or `include`
+/// stands as a key looks once the comment is taken off: a quoted value with `plugins:` in it
+/// counts, as does a line of a flow collection the parser may have taken to be text. Every
+/// one must be a key the parser placed (`placed`), wherever in the tree; a line it made
+/// something else of may be a key to the server.
+fn key_lines(text: &str) -> usize {
+    split_lines(text)
+        .filter(|raw| {
+            let content = strip_comment(raw);
+            let chars: Vec<char> = content.chars().collect();
+            KEYS.iter().any(|word| {
+                (0..chars.len())
+                    .any(|i| has_word_at(&chars, i, word) && key_follows(&chars, i, word))
+            })
+        })
+        .count()
+}
+
+/// The `plugins` and `include` keys in the tree, at any level: a key the parser placed is
+/// one the server sees too, wherever it is, and the ones that matter are read where they
+/// are (`plugins_named`, `includes`).
+fn placed(doc: &Node) -> usize {
+    doc.children
+        .iter()
+        .map(|c| usize::from(c.key.as_deref().is_some_and(|k| KEYS.contains(&k))) + placed(c))
+        .sum()
 }
 
 /// Whether `i` is where a node of YAML starts: at the start, after `[`, `{`, `,` or
@@ -826,9 +891,12 @@ fn split_lines(text: &str) -> impl Iterator<Item = &str> {
 /// `- key: value`, and a flow collection on the line or over several lines. Anchors,
 /// aliases, explicit keys (`? `) and several documents are not understood;
 /// `unreadable_form` catches what they would hide. A plain scalar folded over a more
-/// indented line, and a line break tocapu does not split on, are `problem`s: the tree
-/// would not be the server's.
+/// indented line, a line break tocapu does not split on, a block scalar and a byte order
+/// mark anywhere but at the very start are `problem`s: the tree would not be the server's.
 fn parse(text: &str) -> Document {
+    // A byte order mark at the very start is not a character of the first key (the server
+    // skips it too); anywhere else, it is not a form tocapu reads.
+    let text = text.strip_prefix(BOM).unwrap_or(text);
     let lines: Vec<(usize, String)> = split_lines(text)
         .filter_map(|raw| {
             let trimmed = raw.trim_end();
@@ -841,9 +909,13 @@ fn parse(text: &str) -> Document {
         .collect();
     let mut pos = 0;
     // NEL, LS and PS are line breaks in YAML 1.1 and not in 1.2: not guessed at.
-    let mut problem = text.contains(['\u{85}', '\u{2028}', '\u{2029}']).then(|| {
-        "a NEL, LS or PS line break (U+0085, U+2028, U+2029), which tocopu cannot read".to_owned()
-    });
+    let mut problem = text
+        .contains(['\u{85}', '\u{2028}', '\u{2029}'])
+        .then(|| {
+            "a NEL, LS or PS line break (U+0085, U+2028, U+2029), which tocapu cannot read"
+                .to_owned()
+        })
+        .or_else(|| text.contains(BOM).then(|| BOM_ELSEWHERE.to_owned()));
     let children = block(&lines, &mut pos, 0, 0, false, &mut problem);
     Document {
         root: Node {
@@ -859,8 +931,11 @@ fn parse(text: &str) -> Document {
 /// `items_only`, a sequence at the indentation of its key, the block ends at the first
 /// line that is not an item. A plain scalar goes on over a more indented line that follows
 /// it, folded with a space (`include: a\n  b` is `a b`): that is a `problem`, as the tree
-/// would not be what the server reads. The lines of a block scalar are its text, not keys.
-/// Nested deeper than `MAX_BLOCK_DEPTH`, nothing more is read and `problem` says so.
+/// would not be what the server reads. A block scalar is one too; its lines, more indented
+/// than its key, are skipped to go on with the rest. So is a flow collection that runs over
+/// a line of its own at the indentation of the key or less looking like `key:`: the server
+/// may read that line as the key it looks like. Nested deeper than `MAX_BLOCK_DEPTH`,
+/// nothing more is read and `problem` says so.
 fn block(
     lines: &[(usize, String)],
     pos: &mut usize,
@@ -904,20 +979,19 @@ fn block(
         }
         let mut node = Node {
             key: key.map(|k| unquote(&k)),
-            value,
+            value: value.as_deref().map(unquote),
             children: Vec::new(),
         };
         scalar_at = None;
-        if node
-            .value
-            .as_deref()
-            .is_some_and(|v| v.starts_with(['{', '[']))
-        {
+        if value.as_deref().is_some_and(|v| v.starts_with(['{', '['])) {
             // The flow collection goes on over the following lines until it is closed.
             let mut flow = Flow::new();
             flow.feed(node.value.as_deref().unwrap());
             while flow.open() != Some(0) && *pos < lines.len() {
-                let more = &lines[*pos].1;
+                let (more_at, more) = &lines[*pos];
+                if *more_at <= key_at && split_key(more).0.is_some() {
+                    *problem = Some(FLOW_OVER_A_KEY.to_owned());
+                }
                 *pos += 1;
                 flow.feed(more);
                 let value = node.value.as_mut().unwrap();
@@ -926,16 +1000,17 @@ fn block(
             }
             let value = node.value.clone().unwrap();
             if flow.open() != Some(0) {
-                *problem = Some("a flow collection tocopu cannot read to its end".to_owned());
+                if problem.is_none() {
+                    *problem = Some("a flow collection tocapu cannot read to its end".to_owned());
+                }
             } else {
                 node.children = flow_children(&value, 0, problem);
             }
-        } else if node
-            .value
-            .as_deref()
-            .is_some_and(|v| v.starts_with(['|', '>']))
-        {
-            // A block scalar: the lines below, more indented than its key, are its text.
+        } else if value.as_deref().is_some_and(|v| v.starts_with(['|', '>'])) {
+            // A block scalar (`|`, `>`, with their indicators): what the server reads of
+            // its text is not guessed at, and ordinary options files have none. Its lines,
+            // more indented than its key, are skipped to go on with the rest.
+            *problem = Some(BLOCK_SCALAR.to_owned());
             while *pos < lines.len() && lines[*pos].0 > *ind {
                 *pos += 1;
             }
@@ -956,7 +1031,8 @@ fn block(
     out
 }
 
-/// `key: value` into its two halves: the first colon outside quotes that ends the key.
+/// `key: value` into its two halves: the first colon outside quotes that ends the key. Each
+/// half as written, quotes included: `x: '|'` has a quoted value, not a block scalar.
 fn split_key(content: &str) -> (Option<String>, Option<String>) {
     let mut quote: Option<char> = None;
     let mut depth = 0usize;
@@ -978,7 +1054,7 @@ fn split_key(content: &str) -> (Option<String>, Option<String>) {
                         let value = content[i + 1..].trim();
                         return (
                             (!key.is_empty()).then(|| key.to_owned()),
-                            Some(unquote(value)),
+                            Some(value.to_owned()),
                         );
                     }
                 }
@@ -986,7 +1062,7 @@ fn split_key(content: &str) -> (Option<String>, Option<String>) {
             },
         }
     }
-    (None, Some(unquote(content)))
+    (None, Some(content.to_owned()))
 }
 
 /// A comment starts with `#` at the start of a line or after a space, outside a quoted
@@ -1050,7 +1126,7 @@ mod tests {
                     NEXT.fetch_add(1, Ordering::Relaxed)
                 ));
             std::fs::create_dir_all(&p).unwrap();
-            Self(std::fs::canonicalize(&p).unwrap())
+            Self(crate::tools::canonical(&p).unwrap())
         }
         fn write(&self, path: &str, text: &str) -> PathBuf {
             let file = self.0.join(path);
@@ -1073,6 +1149,18 @@ mod tests {
     fn slashes(path: &Path) -> String {
         path.display().to_string().replace('\\', "/")
     }
+    /// The path as the file system names it: resolved, and on Windows without `\\?\`,
+    /// so that `\\?\D:\a` and `D:\a` written in a test are one path.
+    fn canon(path: &Path) -> PathBuf {
+        crate::tools::canonical(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+    /// What `declared` says of `root`, its file as `canon` names it.
+    fn declared_at(root: &Path) -> Option<Declaration> {
+        declared(root).map(|d| Declaration {
+            file: canon(&d.file),
+            what: d.what,
+        })
+    }
 
     /// What `declared` says of a project with that one options file, and whether it
     /// refuses it at all.
@@ -1080,7 +1168,7 @@ mod tests {
         let t = Temp::new();
         let root = t.0.join("proj");
         t.write("proj/analysis_options.yaml", text);
-        declared(&root)
+        declared_at(&root)
     }
 
     fn refused(text: &str) -> String {
@@ -1176,9 +1264,8 @@ mod tests {
             ("# plugins:\n#   custom_lint: ^1\n", None),
             ("include: package:flutter_lints/flutter.yaml\n", None),
             ("linter:\n  rules:\n    - avoid_print\n", None),
-            // Commented out behind a value, and in a quoted string: not a key.
+            // Commented out behind a value: not a key.
             ("#analyzer:\n#  plugins:\n", None),
-            ("x: 'plugins: not a key'\n", None),
             ("x: it's fine # plugins: [a]\n", None),
         ] {
             assert_eq!(named(text), what.map(str::to_owned), "{text:?}");
@@ -1247,6 +1334,12 @@ mod tests {
             // Not a `plugins` key by YAML's rules (`?plugins` is a plain scalar), but
             // refused all the same: not a form an options file has.
             "?plugins: [a]\n",
+            // A quoted value with the word and a colon in it, or a line of a flow
+            // collection: to the server not a key, but on a line the parser placed none
+            // (`key_lines`, `placed`), and not a form an options file has.
+            "x: 'plugins: not a key'\n",
+            "x: \"include: x\"\n",
+            "linter:\n  rules: ['plugins: x']\n",
         ] {
             refused(text);
         }
@@ -1310,13 +1403,88 @@ linter:
             &flutter_lints.replace('\n', "\r\n"),
             "include: package:lints/recommended.yaml\r\n\r\nlinter:\r\n  rules:\r\n    - avoid_print\r\n",
             &very_good.replace('\n', "\r"),
-            // A block scalar: its lines are text, whatever they look like.
-            "x: |\n  text\n    more indented\n  text\n",
-            "x: |-\n  include: evil.yaml\n  plugins: [a]\n",
-            "analyzer:\n  errors:\n    unused_local_variable: |\n      line one\n        line two\nlinter:\n  rules: []\n",
+            // A flow collection over several lines, as ordinary files have them.
+            "analyzer:\n  exclude: [\n    build/**,\n    '**/*.g.dart'\n  ]\n",
+            "linter:\n  rules: [\n    avoid_print,\n    prefer_relative_imports\n  ]\n",
+            "include: [\n  package:lints/recommended.yaml\n]\n",
         ] {
             assert_eq!(of(text), None, "{text:?}");
             assert_eq!(named(text), None, "{text:?}");
+        }
+    }
+
+    /// A block scalar, `|` or `>` with whatever indicators, as a value or an item: refused,
+    /// whatever its text looks like. Ordinary options files have none; what the server
+    /// reads of one is not guessed at (`strip_comment` and `unreadable_form` would read
+    /// its text as YAML, and a `[`, a quote or a `#` in it could go either way).
+    #[test]
+    fn a_block_scalar_is_refused() {
+        for text in [
+            "x: |\n  text\n",
+            "x: >\n  text\n",
+            "x: |-\n  text\n",
+            "x: >-\n  text\n",
+            "x: |+\n  text\n",
+            "x: |2\n  text\n",
+            "x: |2-\n  text\n",
+            "x: | # a comment\n  text\n",
+            "x: |\n",
+            "x: >-\n",
+            "- |\n  text\n",
+            "- >-\n  text\n",
+            "analyzer:\n  errors:\n    unused_local_variable: |\n      line one\n        line two\nlinter:\n  rules: []\n",
+            "analyzer:\n  plugins: |\n    evil\n",
+            "plugins: >\n  evil\n",
+            "include: >\n  evil.yaml\n",
+            // The text of the scalar looking like YAML: the key after it is read or the
+            // file refused, never the text taken for keys nor the key swallowed.
+            "x: |\n  [\nplugins:\n  a: ^1\n",
+            "x: |\n  ]\nplugins:\n  a: ^1\n",
+            "x: |\n  \"\nplugins:\n  a: ^1\n",
+            "x: |\n  '\nplugins:\n  a: ^1\n",
+            "x: |\n  #\nplugins:\n  a: ^1\n",
+            "x: |\n  a # b\nplugins:\n  a: ^1\n",
+            "x: |\n  a: b\nplugins:\n  a: ^1\n",
+            "x: |-\n  [\n  plugins: x\nplugins:\n  a: ^1\n",
+            "x: >-\n  [
+plugins:
+  a: ^1
+",
+            "x: >-\n  a # b
+plugins:
+  a: ^1
+",
+            "x: >-\n  \"quote\nplugins:\n  a: ^1
+",
+            "x: >-\n  'quote\nplugins:\n  a: ^1
+",
+            "x: >-\n  \"[\nplugins:\n  a: ^1\n",
+            "x: >-\n  '[\nplugins:\n  a: ^1\n",
+            "x: >-\n  a: [\nplugins:\n  a: ^1\n",
+            "x: >\n  a\n  [\nplugins:\n  a: ^1\n",
+            "analyzer:\n  x: |\n    [\nplugins:\n  a: ^1\n",
+            "x: |\n  [\n\nplugins:\n  a: ^1\n",
+            "x: |\n  [\rplugins:\r  a: ^1\r",
+            "x: |\n  [\nplugins:\n  a: ^1",
+            "x: | # c\n  [\nplugins:\n  a: ^1\n",
+            "x: |\n\t[\nplugins:\n  a: ^1\n",
+            "x: |\n  ?\nplugins:\n  a: ^1\n",
+            "x: |\n  a\\b\nplugins:\n  a: ^1\n",
+            "x: |\n  text\n    more indented\n  text\nplugins: [a]\n",
+            "x: |-\n  include: evil.yaml\n  plugins: [a]\n",
+        ] {
+            let found = refused(text);
+            assert!(found.contains("a block scalar"), "{text:?}: {found}");
+        }
+        // A quoted or flow value that starts with the character is not one.
+        for text in [
+            "x: '|'\n",
+            "x: \">\"\n",
+            "x: ['|']\n",
+            "x: a|b\n",
+            "x: a>b\n",
+        ] {
+            assert_eq!(of(text), None, "{text:?}");
         }
     }
 
@@ -1368,16 +1536,13 @@ linter:
     fn includes_are_followed() {
         let t = Temp::new();
         let root = t.0.join("proj");
-        let shared = std::fs::canonicalize(
-            t.write("shared/options.yaml", "plugins:\n  custom_lint: ^1.0.0\n"),
-        )
-        .unwrap();
+        let shared = canon(&t.write("shared/options.yaml", "plugins:\n  custom_lint: ^1.0.0\n"));
         t.write(
             "proj/analysis_options.yaml",
             "include: ../shared/options.yaml\n",
         );
         assert_eq!(
-            declared(&root),
+            declared_at(&root),
             Some(Declaration {
                 file: shared.clone(),
                 what: "the plugin `custom_lint` of the new plugin system".to_owned()
@@ -1389,7 +1554,7 @@ linter:
             "pkg/analysis_options.yaml",
             "include: package:lints/analysis_options.yaml\n",
         );
-        assert_eq!(declared(&t.0.join("pkg")), None);
+        assert_eq!(declared_at(&t.0.join("pkg")), None);
         let lints = t.write(
             "lints/analysis_options.yaml",
             "analyzer:\n  plugins:\n    - evil\n",
@@ -1407,8 +1572,8 @@ linter:
         )
         .unwrap();
         assert_eq!(
-            declared(&t.0.join("pkg")).map(|d| d.file),
-            Some(lints.clone())
+            declared_at(&t.0.join("pkg")).map(|d| d.file),
+            Some(canon(&lints))
         );
         std::fs::write(
             &config,
@@ -1419,8 +1584,8 @@ linter:
         )
         .unwrap();
         assert_eq!(
-            declared(&t.0.join("pkg")).map(|d| d.file),
-            Some(lints.clone())
+            declared_at(&t.0.join("pkg")).map(|d| d.file),
+            Some(canon(&lints))
         );
         // A package root tocapu cannot read: a host, an escape, a dot segment.
         for uri in [
@@ -1436,7 +1601,8 @@ linter:
                 format!("{{\"packages\": [{{\"name\": \"lints\", \"rootUri\": {uri:?}}}]}}"),
             )
             .unwrap();
-            let found = declared(&t.0.join("pkg")).unwrap_or_else(|| panic!("not refused: {uri}"));
+            let found =
+                declared_at(&t.0.join("pkg")).unwrap_or_else(|| panic!("not refused: {uri}"));
             assert!(
                 found.what.contains("package root in the package list"),
                 "{uri}: {}",
@@ -1444,21 +1610,21 @@ linter:
             );
         }
         std::fs::write(&config, "not json").unwrap();
-        assert_eq!(declared(&t.0.join("pkg")), None);
+        assert_eq!(declared_at(&t.0.join("pkg")), None);
         std::fs::write(&config, "{\"packages\": \"x\"}").unwrap();
-        assert_eq!(declared(&t.0.join("pkg")), None);
+        assert_eq!(declared_at(&t.0.join("pkg")), None);
         std::fs::remove_file(&config).unwrap();
-        assert_eq!(declared(&t.0.join("pkg")), None);
+        assert_eq!(declared_at(&t.0.join("pkg")), None);
         // The list as a link to a device, or too large: a declaration, not a hang.
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("/dev/zero", &config).unwrap();
-            let found = declared(&t.0.join("pkg")).unwrap();
+            let found = declared_at(&t.0.join("pkg")).unwrap();
             assert!(found.what.contains("not a regular file"), "{}", found.what);
             std::fs::remove_file(&config).unwrap();
         }
         std::fs::write(&config, vec![b' '; crate::tools::READ_LIMIT as usize + 1]).unwrap();
-        let found = declared(&t.0.join("pkg")).unwrap();
+        let found = declared_at(&t.0.join("pkg")).unwrap();
         assert!(found.what.contains("larger than 8 MB"), "{}", found.what);
         std::fs::remove_file(&config).unwrap();
 
@@ -1466,9 +1632,9 @@ linter:
         t.write("c/a.yaml", "include: b.yaml\n");
         t.write("c/b.yaml", "include: a.yaml\n");
         std::fs::create_dir_all(t.0.join("c")).unwrap();
-        assert_eq!(declared(&t.0.join("c")), None);
+        assert_eq!(declared_at(&t.0.join("c")), None);
         t.write("d/analysis_options.yaml", "include: missing.yaml\n");
-        assert_eq!(declared(&t.0.join("d")), None);
+        assert_eq!(declared_at(&t.0.join("d")), None);
         // A file included from outside the project goes on with the package list of the
         // folder the chain started in, as the server does (the list of its context).
         t.write(
@@ -1479,14 +1645,14 @@ linter:
             "proj2/analysis_options.yaml",
             "include: ../shared/options.yaml\n",
         );
-        assert_eq!(declared(&t.0.join("proj2")), None);
+        assert_eq!(declared_at(&t.0.join("proj2")), None);
         t.write(
             "proj2/.dart_tool/package_config.json",
             "{\"packages\": [{\"name\": \"lints\", \"rootUri\": \"../../lints\"}]}",
         );
         assert_eq!(
-            declared(&t.0.join("proj2")).map(|d| d.file),
-            Some(lints.clone())
+            declared_at(&t.0.join("proj2")).map(|d| d.file),
+            Some(canon(&lints))
         );
         let e = t.write("e/real.yaml", "plugins:\n  x: ^1\n");
         let spaced = t.write("e/x y.yaml", "plugins:\n  x: ^1\n");
@@ -1508,8 +1674,8 @@ linter:
             )
             .unwrap();
             assert_eq!(
-                declared(&t.0.join("f")).map(|d| d.file),
-                Some(target),
+                declared_at(&t.0.join("f")).map(|d| d.file),
+                Some(canon(&target)),
                 "{uri}"
             );
         }
@@ -1534,7 +1700,7 @@ linter:
                 format!("include: {uri}"),
             )
             .unwrap();
-            let found = declared(&t.0.join("f")).unwrap_or_else(|| panic!("not refused: {uri}"));
+            let found = declared_at(&t.0.join("f")).unwrap_or_else(|| panic!("not refused: {uri}"));
             assert!(
                 found.what.starts_with("plugins, or none:"),
                 "{uri}: {}",
@@ -1558,7 +1724,7 @@ linter:
         t.write("proj/evil.yaml", "plugins:\n  evil: ^1.0.0\n");
         t.write("proj/a.yaml", "linter:\n  rules: []\n");
         t.write("proj/analysis_options.yaml", text);
-        declared(&root)
+        declared_at(&root)
     }
 
     const EVIL: &str = "the plugin `evil` of the new plugin system";
@@ -1586,8 +1752,13 @@ linter:
     }
 
     fn refused_too(text: &str) {
+        refused_too_at(text);
+    }
+    /// As `refused_too`, with what was said of the file.
+    fn refused_too_at(text: &str) -> String {
         let what = caught(text);
         assert!(what.starts_with("plugins, or none:"), "{text:?}: {what}");
+        what
     }
 
     #[test]
@@ -1648,7 +1819,7 @@ linter:
         ] {
             let evil = t.write(&format!("proj/{folded}"), "plugins:\n  evil: ^1.0.0\n");
             t.write("proj/analysis_options.yaml", text);
-            let found = declared(&root).unwrap_or_else(|| panic!("got past: {text:?}"));
+            let found = declared_at(&root).unwrap_or_else(|| panic!("got past: {text:?}"));
             assert!(
                 found.what.starts_with("plugins, or none:"),
                 "{text:?}: {}",
@@ -1695,7 +1866,7 @@ linter:
             "package:lints/evil.yaml#x",
         ] {
             t.write("proj/analysis_options.yaml", &format!("include: {uri}\n"));
-            let found = declared(&root).unwrap_or_else(|| panic!("got past: {uri}"));
+            let found = declared_at(&root).unwrap_or_else(|| panic!("got past: {uri}"));
             assert!(
                 found.what.contains("cannot follow"),
                 "{uri}: {}",
@@ -1706,7 +1877,7 @@ linter:
             "proj/analysis_options.yaml",
             "include: package:lints/evil\\yaml\n",
         );
-        let found = declared(&root).unwrap_or_else(|| panic!("got past: a backslash"));
+        let found = declared_at(&root).unwrap_or_else(|| panic!("got past: a backslash"));
         assert!(
             found.what.starts_with("plugins, or none:"),
             "{}",
@@ -1717,7 +1888,7 @@ linter:
             "proj/analysis_options.yaml",
             "include: package:lints/evil.yaml\n",
         );
-        assert_eq!(declared(&root).map(|d| d.what), Some(EVIL.to_owned()));
+        assert_eq!(declared_at(&root).map(|d| d.what), Some(EVIL.to_owned()));
     }
 
     #[test]
@@ -1753,6 +1924,194 @@ linter:
         }
     }
 
+    /// A byte order mark at the very start is skipped by the server and by tocapu, in
+    /// `parse` and in `unreadable_form` alike; anywhere else, it is not a form tocapu reads.
+    #[test]
+    fn a_byte_order_mark() {
+        const LEGACY: &str = "the plugin `evil` of the legacy plugin system";
+        // At the start: the key after it is the key.
+        assert_eq!(named("\u{feff}plugins: evil\n").as_deref(), Some(EVIL));
+        assert_eq!(parse("\u{feff}plugins: [a]").problem, None);
+        assert_eq!(unreadable_form("\u{feff}plugins: [a]"), None);
+        followed("\u{feff}include: evil.yaml\n");
+        assert_eq!(
+            beside("\u{feff}plugins: evil\n").map(|d| d.what),
+            Some(EVIL.to_owned())
+        );
+        assert_eq!(
+            beside("\u{feff}analyzer:\n  plugins:\n    - evil\n").map(|d| d.what),
+            Some(LEGACY.to_owned())
+        );
+        assert_eq!(of("\u{feff}x: 1\n"), None);
+        assert_eq!(
+            of("\u{feff}include: package:flutter_lints/flutter.yaml\n"),
+            None
+        );
+        assert_eq!(of("\u{feff}---\nplugins: []\n"), None);
+        // A second one at the start, one before a later key, on a line of its own, inside a
+        // key, after a value or at the end of the file: not the start.
+        for text in [
+            "\u{feff}\u{feff}plugins: [a]\n",
+            "x: 1\n\u{feff}plugins: [a]\n",
+            "x: 1\n\u{feff}analyzer:\n  plugins: []\n",
+            "x: 1\n\u{feff}\nplugins: [a]\n",
+            "x: 1\n\u{feff}\n",
+            "plugins\u{feff}: [a]\n",
+            "plug\u{feff}ins: [a]\n",
+            "include\u{feff}: evil.yaml\n",
+            "\u{feff}include: evil.yaml\u{feff}\n",
+            "x: \u{feff}\nplugins: [a]\n",
+            "x: 1\r\u{feff}plugins: [a]\r",
+            "\u{feff}x: 1\n\u{feff}y: 2\n",
+        ] {
+            let found = refused_too_at(text);
+            assert!(found.contains("byte order mark"), "{text:?}: {found}");
+        }
+        assert_eq!(
+            parse("x\u{feff}: 1").problem.as_deref(),
+            Some(BOM_ELSEWHERE)
+        );
+        assert_eq!(unreadable_form("x\u{feff}: 1"), Some(BOM_ELSEWHERE));
+    }
+
+    /// A flow collection that runs over the following lines must not take a later key for
+    /// its text: a line of its own at the indentation of the key or less that looks like
+    /// `key:` is refused, whether or not the collection closes. A bracket inside a plain
+    /// scalar makes no collection: the key after it is read.
+    #[test]
+    fn a_flow_collection_over_a_key_line() {
+        for text in [
+            "x: [a\nplugins:\n  a: ^1\n",
+            "x: [a\nplugins: [a]\n",
+            "x: [a\nplugins: b]\n",
+            "x: [a\nplugins: b]\ny: 1\n",
+            "x: {a\nplugins: [a]}\n",
+            "include: [a.yaml\nplugins: x]\n",
+            "- [a\nplugins: [a]]\n",
+            "- x: [a\nplugins: [a]]\n",
+            "analyzer:\n  x: [a\nplugins: [a]\n",
+            "analyzer:\n  x: [a\n  plugins: [a]\n",
+            "x: [\"a\nplugins: b\"]\nplugins: [a]\n",
+            "x: [a\rplugins: b]\r",
+        ] {
+            let found = refused_too_at(text);
+            assert!(
+                found.contains("runs over a line of its own"),
+                "{text:?}: {found}"
+            );
+        }
+        // A continuation line deeper than the key: the collection closes, and the key after
+        // it is read.
+        let new = "the plugin `a` of the new plugin system";
+        for (text, what) in [
+            ("x: [a\n  b]\nplugins: [a]\n", Some(new)),
+            ("x: [a\n  b, c]\nplugins: [a]\n", Some(new)),
+            ("x: [a\n  b]\ninclude: evil.yaml\n", Some(EVIL)),
+            ("plugins: [\n    evil\n  ]\n", Some(EVIL)),
+            ("x: [a\n  b: c]\ny: 1\n", None),
+        ] {
+            assert_eq!(beside(text).map(|d| d.what).as_deref(), what, "{text:?}");
+        }
+        assert_eq!(of("x: [a\n  b: c]\n"), None, "{:?}", "x: [a\n  b: c]\n");
+        // A bracket inside a plain scalar: no collection, the key after it is read.
+        for text in [
+            "x: a[b\nplugins:\n  a: ^1\n",
+            "x: a]b\nplugins:\n  a: ^1\n",
+            "x: a{b\nplugins:\n  a: ^1\n",
+            "x: a[b c]\nplugins:\n  a: ^1\n",
+        ] {
+            assert_eq!(
+                beside(text).map(|d| d.what),
+                Some("the plugin `a` of the new plugin system".to_owned()),
+                "{text:?}"
+            );
+        }
+    }
+
+    /// The safety net: every line on which `plugins` or `include` stands as a key looks is
+    /// a key the parser placed, at any level; a line it made something else of is refused.
+    #[test]
+    fn every_key_line_is_a_key_placed() {
+        for (text, lines) in [
+            ("x: 1\n", 0),
+            ("plugins:\n  a: ^1\n", 1),
+            ("# plugins: x\n", 0),
+            ("exclude: [plugins/**]\n", 0),
+            ("- plugins/**\n", 0),
+            ("- include/**\n", 0),
+            ("linter:\n  rules:\n    - always_include_x\n", 0),
+            ("x: plugins_x: 1\n", 0),
+            ("x: _plugins: 1\n", 0),
+            ("x: plugins/**\n", 0),
+            ("x: include\n", 0),
+            ("x: include\n  more: 1\n", 0),
+            ("x: it's fine # plugins: [a]\n", 0),
+            ("\"plugins\": [a]\n", 1),
+            ("'plugins' :\n", 1),
+            ("plugins\t: x\n", 1),
+            ("plugins'\": [a]\n", 1),
+            ("{include: a, plugins: b}\n", 1),
+            ("include: a\ninclude: b\n", 2),
+            ("x: 'plugins: not a key'\n", 1),
+            ("x: \"include: x\"\n", 1),
+            ("x: [a\n  plugins: b]\n", 1),
+            ("linter:\n  rules: [\n    plugins: x\n  ]\n", 1),
+            ("x: a\rplugins: b\r", 1),
+            ("x: a\u{85}plugins: b\n", 1),
+            ("--- # plugins: x\nplugins: []\n", 1),
+            ("\u{feff}plugins: [a]\n", 1),
+            ("x: 'a #' plugins: b\n", 1),
+        ] {
+            assert_eq!(key_lines(text), lines, "{text:?}");
+        }
+        for (text, keys) in [
+            ("x: 1\n", 0),
+            ("plugins:\n  a: ^1\n", 1),
+            ("\"plugins\": [a]\n", 1),
+            ("linter:\n  rules:\n    - plugins: x\n", 1),
+            ("analyzer:\n  errors:\n    plugins: ignore\n", 1),
+            ("{include: a, plugins: b}\n", 2),
+            ("include: a\ninclude: b\n", 2),
+            ("x: [a\n  plugins: b]\n", 0),
+            ("x: 'plugins: not a key'\n", 0),
+            ("x: \"include: x\"\n", 0),
+            ("exclude: [plugins/**]\n", 0),
+            ("- plugins\n", 0),
+        ] {
+            assert_eq!(placed(&parse(text).root), keys, "{text:?}");
+        }
+        // A line the parser made something else of, alone: refused by the count.
+        for text in [
+            "x: 'plugins: not a key'\n",
+            "x: \"include: x\"\n",
+            "x: [a\n  plugins: b]\n",
+            "x: [a\n  'plugins: b']\n",
+            "linter:\n  rules: [\n    'plugins: x'\n  ]\n",
+            "x: 'plugins: x'\nplugins: []\n",
+        ] {
+            let found = refused(text);
+            assert!(found.contains("did not place"), "{text:?}: {found}");
+        }
+        // A key at another level than the top or `analyzer` is placed, and allowed: the
+        // server reads `plugins` only at the top (the new system) and under `analyzer` (the
+        // legacy one); under `linter.rules` the word is the name of a lint with its
+        // options, and nowhere else is it looked at, so nothing is started for it.
+        for text in [
+            "linter:\n  rules:\n    - plugins: x\n",
+            "linter:\n  rules:\n    - include: y\n",
+            "linter:\n  rules: [\n    plugins: x\n  ]\n",
+            "analyzer:\n  errors:\n    plugins: ignore\n",
+            "x:\n  plugins:\n    include: 1\n",
+        ] {
+            assert_eq!(of(text), None, "{text:?}");
+            assert_eq!(placed(&parse(text).root), key_lines(text), "{text:?}");
+        }
+        // In a flow collection on the line, a `plugins` key is refused as before, wherever
+        // the collection lies (`scan`); a quote inside a plain scalar hides no key after it.
+        assert!(refused("x: {plugins: a}\n").contains("flow collection"));
+        assert!(of("x: a-'bc]\nplugins: [a]\nz: q']\n").is_some());
+    }
+
     #[test]
     fn a_scalar_names_a_plugin() {
         let legacy = "the plugin `evil` of the legacy plugin system";
@@ -1761,10 +2120,6 @@ linter:
             ("plugins: 'evil'\n", EVIL),
             ("analyzer:\n  plugins: evil\n", legacy),
             ("analyzer:\n  plugins: 'evil'\n", legacy),
-            (
-                "plugins: >\n  evil\n",
-                "the plugin a plugin of the new plugin system",
-            ),
         ] {
             assert_eq!(named(text).as_deref(), Some(what), "{text:?}");
             assert_eq!(of(text).map(|d| d.what), Some(what.to_owned()), "{text:?}");
@@ -1817,22 +2172,21 @@ linter:
     #[test]
     fn the_nearest_above_and_every_one_below() {
         let t = Temp::new();
-        let outer = std::fs::canonicalize(t.write(
+        let outer = canon(&t.write(
             "outer/analysis_options.yaml",
             "plugins:\n  custom_lint: ^1.0.0\n",
-        ))
-        .unwrap();
+        ));
         // Two levels below it, with a package of its own: the outer file applies.
         t.write("outer/a/b/pubspec.yaml", "name: b\n");
         assert_eq!(
-            declared(&t.0.join("outer/a/b")).map(|d| d.file),
+            declared_at(&t.0.join("outer/a/b")).map(|d| d.file),
             Some(outer.clone())
         );
         // A nearer file without plugins shadows it.
         let nearer = t.write("outer/a/b/analysis_options.yaml", "linter:\n  rules: []\n");
         #[cfg(not(unix))]
         let _ = nearer;
-        assert_eq!(declared(&t.0.join("outer/a/b")), None);
+        assert_eq!(declared_at(&t.0.join("outer/a/b")), None);
         // Nested below the root, deeper than any limit tocapu once had.
         let mut deep = "outer/a/b".to_owned();
         for i in 0..24 {
@@ -1843,8 +2197,8 @@ linter:
             "plugins:\n  x: ^1\n",
         );
         assert_eq!(
-            declared(&t.0.join("outer/a/b")).map(|d| d.file),
-            Some(nested.clone())
+            declared_at(&t.0.join("outer/a/b")).map(|d| d.file),
+            Some(canon(&nested))
         );
         std::fs::remove_file(&nested).unwrap();
         // Output, dependencies and links are walked too (measured: the server starts what
@@ -1856,8 +2210,8 @@ linter:
         ] {
             let file = t.write(found, "plugins:\n  custom_lint: ^1.0.0\n");
             assert_eq!(
-                declared(&t.0.join("outer/a/b")).map(|d| d.file),
-                Some(file),
+                declared_at(&t.0.join("outer/a/b")).map(|d| d.file),
+                Some(canon(&file)),
                 "{found}"
             );
             std::fs::remove_file(t.0.join(found)).unwrap();
@@ -1866,7 +2220,7 @@ linter:
             "outer/a/b/.dart_tool/x/analysis_options.yaml",
             "plugins:\n  x: ^1\n",
         );
-        assert_eq!(declared(&t.0.join("outer/a/b")), None, "{hidden:?}");
+        assert_eq!(declared_at(&t.0.join("outer/a/b")), None, "{hidden:?}");
         // More folders than tocapu once counted, none of them silent.
         let mut last = None;
         for i in 0..20_050 {
@@ -1876,12 +2230,12 @@ linter:
             );
             last = Some(file);
         }
-        assert_eq!(declared(&t.0.join("outer/a/b")), None);
+        assert_eq!(declared_at(&t.0.join("outer/a/b")), None);
         let last = last.unwrap();
         std::fs::write(&last, "plugins:\n  x: ^1\n").unwrap();
         assert_eq!(
-            declared(&t.0.join("outer/a/b")).map(|d| d.file),
-            Some(last.clone())
+            declared_at(&t.0.join("outer/a/b")).map(|d| d.file),
+            Some(canon(&last))
         );
         std::fs::remove_file(&last).unwrap();
         #[cfg(unix)]
@@ -1891,8 +2245,8 @@ linter:
             // Through a link to a folder, and out of a cycle of links.
             std::os::unix::fs::symlink(t.0.join("outer/a/b"), t.0.join("other/back")).unwrap();
             assert_eq!(
-                declared(&t.0.join("outer/a/b")).map(|d| d.file),
-                Some(other.clone())
+                declared_at(&t.0.join("outer/a/b")).map(|d| d.file),
+                Some(canon(&other))
             );
             std::fs::remove_file(t.0.join("other/analysis_options.yaml")).unwrap();
             // A link to a file counts as one the server reads, so a declaration.
@@ -1902,14 +2256,14 @@ linter:
             std::fs::remove_file(&nearer).unwrap();
             // Without it the outer file applies again.
             assert_eq!(
-                declared(&t.0.join("outer/a/b")).map(|d| d.file),
+                declared_at(&t.0.join("outer/a/b")).map(|d| d.file),
                 Some(outer.clone())
             );
             std::fs::remove_file(&outer).unwrap();
             std::os::unix::fs::symlink(&other, t.0.join("outer/a/b/analysis_options.yaml"))
                 .unwrap();
-            let found = declared(&t.0.join("outer/a/b")).unwrap();
-            assert_eq!(found.file, t.0.join("outer/a/b").join(OPTIONS));
+            let found = declared_at(&t.0.join("outer/a/b")).unwrap();
+            assert_eq!(found.file, canon(&t.0.join("outer/a/b").join(OPTIONS)));
             assert!(found.what.contains("not a regular file"), "{}", found.what);
         }
     }
@@ -1921,20 +2275,20 @@ linter:
         std::fs::create_dir_all(&root).unwrap();
         let big = vec![b'#'; crate::tools::READ_LIMIT as usize + 1];
         std::fs::write(root.join(OPTIONS), &big).unwrap();
-        let found = declared(&root).unwrap();
+        let found = declared_at(&root).unwrap();
         assert!(found.what.contains("larger than 8 MB"), "{}", found.what);
-        assert!(found.file == root.join(OPTIONS));
+        assert!(found.file == canon(&root.join(OPTIONS)));
         std::fs::write(root.join(OPTIONS), b"plugins: \xff\xfe\n").unwrap();
-        assert!(declared(&root).unwrap().what.contains("cannot be read"));
+        assert!(declared_at(&root).unwrap().what.contains("cannot be read"));
         // A folder of that name is not an options file.
         std::fs::remove_file(root.join(OPTIONS)).unwrap();
         std::fs::create_dir(root.join(OPTIONS)).unwrap();
-        assert_eq!(declared(&root), None);
+        assert_eq!(declared_at(&root), None);
         std::fs::remove_dir(root.join(OPTIONS)).unwrap();
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("/dev/zero", root.join(OPTIONS)).unwrap();
-            let found = declared(&root).unwrap();
+            let found = declared_at(&root).unwrap();
             assert!(found.what.contains("not a regular file"), "{}", found.what);
         }
     }
