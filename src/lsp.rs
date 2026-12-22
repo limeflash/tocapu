@@ -236,13 +236,78 @@ pub struct Client {
     pub spawned: Instant,
     pub initialized: Mutex<Duration>,
     index_required: bool,
-    /// Swift only: the project root and what its source files looked like at the last call.
+    /// The project root and what its files looked like at the last call (see `watches`).
     watched: Mutex<(PathBuf, Stamps)>,
     relay: Arc<Mutex<Option<Relay>>>,
 }
 
 /// Modification time and length of each watched file.
 type Stamps = HashMap<PathBuf, (std::time::SystemTime, u64)>;
+
+/// Servers that keep the old text of a closed file until the client says it changed: gopls and
+/// sourcekit-lsp; basedpyright sees a change but not a new file.
+fn watches(language: lang::Lang) -> bool {
+    matches!(
+        language,
+        lang::Lang::Swift | lang::Lang::Go | lang::Lang::Python
+    )
+}
+fn watched_file(language: lang::Lang, name: &str) -> bool {
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    match language {
+        lang::Lang::Swift => ext == "swift",
+        lang::Lang::Go => ext == "go" || matches!(name, "go.mod" | "go.sum" | "go.work"),
+        lang::Lang::Python => {
+            matches!(ext, "py" | "pyi") || matches!(name, "pyproject.toml" | "pyrightconfig.json")
+        }
+        _ => false,
+    }
+}
+// ponytail: walks the project on each call; keep a watcher thread if a project is large enough to notice.
+fn stamps(root: &Path, language: lang::Lang) -> Stamps {
+    fn walk(dir: &Path, language: lang::Lang, out: &mut Stamps) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                let skipped = name.starts_with('.')
+                    || matches!(&*name, "node_modules" | "venv" | "__pycache__")
+                    || language == lang::Lang::Go && name == "vendor";
+                if !skipped {
+                    walk(&entry.path(), language, out);
+                }
+            } else if watched_file(language, &name)
+                && let Ok(meta) = entry.metadata()
+                && let Ok(time) = meta.modified()
+            {
+                out.insert(entry.path(), (time, meta.len()));
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    walk(root, language, &mut out);
+    out
+}
+/// The `changes` of `workspace/didChangeWatchedFiles`: 1 is created, 2 changed, 3 deleted.
+fn changed_files(before: &Stamps, now: &Stamps) -> Vec<Value> {
+    now.iter()
+        .filter_map(|(path, stamp)| match before.get(path) {
+            Some(old) if old == stamp => None,
+            None => Some((path, 1)),
+            Some(_) => Some((path, 2)),
+        })
+        .chain(
+            before
+                .keys()
+                .filter(|path| !now.contains_key(*path))
+                .map(|path| (path, 3)),
+        )
+        .map(|(path, kind)| obj(vec![("uri", s(&uri(path))), ("type", number(kind))]))
+        .collect()
+}
 
 fn relay_triples(params: &Value) -> Vec<(Value, String, Value)> {
     params
@@ -490,6 +555,8 @@ fn reader(
                             .is_some_and(|m| m.contains("ource file")) =>
                     {
                         st.quiescent = true;
+                        // It says so again when it has taken in a new or a deleted file.
+                        st.index_expected = None;
                     }
                     "window/showMessage" if language == lang::Lang::Kotlin => {
                         if let Some(problem) = kotlin_import_error(params) {
@@ -616,6 +683,12 @@ impl Client {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
+        // Before the server reads them: a change from here on is reported to it.
+        let before = if watches(language) {
+            stamps(root, language)
+        } else {
+            HashMap::new()
+        };
         let spawned = Instant::now();
         let mut child = cmd.spawn().map_err(|e| Error::Other(e.to_string()))?;
         #[cfg(windows)]
@@ -659,7 +732,7 @@ impl Client {
             encoding: Mutex::new("utf-16".into()),
             spawned,
             initialized: Mutex::new(Duration::ZERO),
-            watched: Mutex::new((root.to_path_buf(), HashMap::new())),
+            watched: Mutex::new((root.to_path_buf(), before)),
             index_required: language == lang::Lang::Swift
                 || language == lang::Lang::Cpp
                     && [
@@ -957,56 +1030,68 @@ impl Client {
     pub fn has_open_documents(&self) -> bool {
         !lock(&self.docs).is_empty()
     }
-    /// sourcekit-lsp watches nothing itself: a file another program changed stays in its old
-    /// index until the client says so. Compare every source file with the last call.
-    // ponytail: walks the project on each call (143 files here: under a millisecond of stat
-    // calls per file); keep a watcher thread if a project is large enough to notice.
-    fn swift_changes(&self) {
-        fn walk(dir: &Path, out: &mut Stamps) {
-            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                let path = entry.path();
-                let Ok(meta) = entry.metadata() else { continue };
-                if meta.is_dir() {
-                    if !entry.file_name().to_string_lossy().starts_with('.') {
-                        walk(&path, out);
-                    }
-                } else if path.extension().is_some_and(|e| e == "swift")
-                    && let Ok(time) = meta.modified()
-                {
-                    out.insert(path, (time, meta.len()));
-                }
-            }
+    /// Tells a server that watches nothing itself which files other programs changed since the last call.
+    fn outside_changes(&self) {
+        if !watches(self.language) {
+            return;
         }
         let mut watched = lock(&self.watched);
-        let mut now = HashMap::new();
-        walk(&watched.0, &mut now);
-        let first = watched.1.is_empty();
-        let changes: Vec<Value> = now
-            .iter()
-            .filter(|(p, v)| watched.1.get(*p) != Some(v))
-            .map(|(p, _)| (p, 2))
-            .chain(
-                watched
-                    .1
-                    .keys()
-                    .filter(|p| !now.contains_key(*p))
-                    .map(|p| (p, 3)),
-            )
-            .map(|(p, kind)| obj(vec![("uri", s(&uri(p))), ("type", number(kind))]))
-            .collect();
-        watched.1 = now;
-        if !first && !changes.is_empty() {
+        let now = stamps(&watched.0, self.language);
+        let changes = changed_files(&watched.1, &now);
+        if !changes.is_empty() {
+            let new_or_gone = now.len() != watched.1.len()
+                || now.keys().any(|path| !watched.1.contains_key(path));
+            // Before the message: its answer may come at once.
+            if self.language == lang::Lang::Swift
+                || self.language == lang::Lang::Python && new_or_gone
+            {
+                lock(&self.state).index_expected = Some(Instant::now());
+            }
             let _ = self.notify(
                 "workspace/didChangeWatchedFiles",
                 obj(vec![("changes", array(changes))]),
             );
-            lock(&self.state).index_expected = Some(Instant::now());
+            if self.language == lang::Lang::Go {
+                self.apply_watched(&now);
+            }
+        }
+        watched.1 = now;
+    }
+    /// gopls 0.25 puts such a message aside for a moment and would answer from the old text; any
+    /// event of an editor makes it take the changes in first (`didModifyFiles` in its
+    /// internal/server/text_synchronization.go).
+    fn apply_watched(&self, files: &Stamps) {
+        let docs = lock(&self.docs);
+        if let Some(path) = docs.keys().next() {
+            self.saved(path);
+            return;
+        }
+        let source = files
+            .keys()
+            .filter(|path| path.extension().is_some_and(|ext| ext == "go"))
+            .find_map(|path| Some((path, std::fs::read_to_string(path).ok()?)));
+        if let Some((path, text)) = source {
+            let uri = s(&uri(path));
+            let _ = self.notify(
+                "textDocument/didOpen",
+                obj(vec![(
+                    "textDocument",
+                    obj(vec![
+                        ("uri", uri.clone()),
+                        ("languageId", s(self.language.language_id(path))),
+                        ("version", number(1)),
+                        ("text", s(&text)),
+                    ]),
+                )]),
+            );
+            let _ = self.notify(
+                "textDocument/didClose",
+                obj(vec![("textDocument", obj(vec![("uri", uri)]))]),
+            );
         }
     }
     pub fn wait_loaded(&self, deadline: Instant) -> Result<(), String> {
-        if self.language == lang::Lang::Swift {
-            self.swift_changes();
-        }
+        self.outside_changes();
         let python = self.language == lang::Lang::Python;
         let kotlin = self.language == lang::Lang::Kotlin;
         if self.language != lang::Lang::Rust && !python && !kotlin && !self.index_required {
@@ -1052,8 +1137,13 @@ impl Client {
                     return Ok(());
                 }
             }
+            let listing = python
+                && st
+                    .index_expected
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
             // ponytail: Python falls back to 5 s after start if the log line never comes
             if !self.index_required
+                && !listing
                 && (st.quiescent && st.health != "error"
                     || python && self.spawned.elapsed() > Duration::from_secs(5))
             {
@@ -1412,6 +1502,42 @@ mod tests {
             &mut tokens,
         );
         assert_eq!(state, Flycheck::Running);
+    }
+    #[test]
+    fn files_changed_by_others_are_found() {
+        let root = std::env::temp_dir().join(format!("tocapu-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["sub", "vendor", ".git"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+        for name in ["go.mod", "same.go", "sub/changed.go", "gone.go", "a.py"] {
+            write(name, "1");
+        }
+        let go = lang::Lang::Go;
+        let before = stamps(&root, go);
+        assert_eq!(before.len(), 4);
+        assert!(changed_files(&before, &stamps(&root, go)).is_empty());
+        write("sub/changed.go", "longer");
+        write("sub/new.go", "1");
+        write("vendor/new.go", "1");
+        write(".git/new.go", "1");
+        write("b.py", "1");
+        std::fs::remove_file(root.join("gone.go")).unwrap();
+        let mut found: Vec<_> = changed_files(&before, &stamps(&root, go))
+            .iter()
+            .map(|change| {
+                let uri = change.str_at("uri").unwrap();
+                let name = uri.rsplit('/').next().unwrap().to_string();
+                (name, change.get("type").and_then(id_number).unwrap())
+            })
+            .collect();
+        found.sort();
+        let expected = [("changed.go", 2), ("gone.go", 3), ("new.go", 1)];
+        assert_eq!(found, expected.map(|(name, kind)| (name.to_string(), kind)));
+        assert_eq!(stamps(&root, lang::Lang::Python).len(), 2);
+        assert!(stamps(&root, lang::Lang::Rust).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn loading_text() {
