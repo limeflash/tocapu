@@ -18,6 +18,11 @@ path = "bench/main.rs"
 name = "tocapu"
 path = "src/main.rs"
 
+# Its own `main`: the test program is also the language server it tests with.
+[[test]]
+name = "stuck_server"
+harness = false
+
 [profile.release]
 lto = true
 codegen-units = 1

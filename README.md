@@ -85,6 +85,22 @@ tocapu does not ship them; it finds the ones on your machine.
 
 `tocapu doctor` shows which ones it found. A server somewhere else is named in `~/.tocapu/config`
 (`clangd = …`, `kotlin_server = …`, `sourcekit_lsp = …`, `vue_server = …`, `typescript_server = …`).
+
+Opening a project with a language server runs some of its code, as opening it in an editor does: build
+scripts and procedural macros (Rust), the build import (Kotlin, Swift). `rust.run_build_code = false` in the
+config turns off build scripts, macros and `cargo check`; `cargo` itself still runs, and a program that the
+project names in `.cargo/config.toml` (`rustc-wrapper`) with it.
+
+Three things a project brings are not run unless the config says so, for all projects:
+
+| Line in the config | Allows |
+|---|---|
+| `typescript.use_project = true` | the project's own TypeScript, and the Vue plugins its `tsconfig.json` names (`vueCompilerOptions.plugins`); without it their types are missing |
+| `python.use_project = true` | the `python` of the project's `.venv`; without it tocapu reads the environment's files, and its libraries are found all the same |
+| `rust.use_project_toolchain = true` | a toolchain inside the project that `rust-toolchain.toml` names by `path`; without it Rust calls there are refused |
+
+None of this is a sandbox for a repository you do not trust.
+
 C and C++ need a `compile_commands.json`; without one clangd guesses and tocapu says so.
 The first four languages went through the whole suite and the comparison below; the others through
 the edit suite on one project each: [step9.md](bench/results/2026-12-15-windows/step9.md).

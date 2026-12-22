@@ -1,0 +1,245 @@
+//! What a repository can do to a language server, and files that other programs change. Each test runs
+//! the real server and is skipped where that is not installed.
+mod common;
+use common::{Cleanup, Front, tocapu};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+/// A project and a home of tocapu, both gone after the test.
+fn place(name: &str) -> (PathBuf, PathBuf, Cleanup) {
+    let dir = std::env::temp_dir().join(format!("tocapu-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::fs::canonicalize(&dir).unwrap();
+    // Without the `\\\\?\\` that Windows puts there.
+    let dir = PathBuf::from(dir.to_string_lossy().trim_start_matches(r"\\?\"));
+    let (home, project) = (dir.join("home"), dir.join("project"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    (home.clone(), project, Cleanup(dir, home))
+}
+/// Whether `tocapu doctor` finds the server.
+fn installed(language: &str, home: &Path) -> bool {
+    let line = format!("{language}: ");
+    let found = tocapu(&["doctor", "--home", &home.display().to_string()])
+        .lines()
+        .any(|l| l.starts_with(&line) && !l.contains(": missing: "));
+    if !found {
+        println!("skipped: no server for {language}");
+    }
+    found
+}
+fn quoted(path: &Path) -> String {
+    format!("{:?}", path.display().to_string())
+}
+
+#[test]
+fn a_toolchain_of_the_project_needs_the_users_word() {
+    if Command::new("rustup").arg("--version").output().is_err() {
+        return;
+    }
+    let (home, project, _cleanup) = place("toolchain");
+    let one = project.join("crates/one");
+    let exe = std::env::consts::EXE_SUFFIX;
+    write(&one.join("Cargo.toml"), "");
+    write(&project.join(format!("tc/bin/rust-analyzer{exe}")), "");
+    write(&project.join("tc/lib/x"), "");
+    write(
+        &project.join("rust-toolchain.toml"),
+        &format!("[toolchain]\npath = {}\n", quoted(&project.join("tc"))),
+    );
+    let own = home.join(format!("own-analyzer{exe}"));
+    write(&own, "");
+    // The user's home, with its own `.git` for the dotfiles, holds it all.
+    let user = home.parent().unwrap().to_owned();
+    std::fs::create_dir_all(user.join(".git")).unwrap();
+    let doctor = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_tocapu"))
+            .env("HOME", &user)
+            .env("USERPROFILE", &user)
+            .args(["doctor", "--home"])
+            .arg(&home)
+            .current_dir(&one)
+            // `cargo test` sets it, and it goes before the file of the project.
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
+        out.lines()
+            .find(|l| l.starts_with("rust: "))
+            .unwrap()
+            .to_owned()
+    };
+    // Also with an analyzer of the user's choice: it would start the project's cargo.
+    for config in [
+        String::new(),
+        format!("rust_analyzer = {}\n", own.display()),
+    ] {
+        write(&home.join("config"), &config);
+        let line = doctor();
+        assert!(line.contains("rust.use_project_toolchain = true"), "{line}");
+    }
+    // One outside the project is the user's, although it lies in the same `.git`.
+    let toolchain = |path: &Path| {
+        write(
+            &project.join("rust-toolchain.toml"),
+            &format!("[toolchain]\npath = {}\n", quoted(path)),
+        )
+    };
+    write(&home.join("config"), "");
+    write(&user.join(format!("tc/bin/rust-analyzer{exe}")), "");
+    write(&user.join("tc/lib/x"), "");
+    toolchain(&user.join("tc"));
+    let line = doctor();
+    assert!(!line.contains("missing"), "{line}");
+    toolchain(&project.join("tc"));
+    write(&home.join("config"), "rust.use_project_toolchain = true\n");
+    let line = doctor();
+    assert!(!line.contains("missing"), "{line}");
+    assert!(line.contains("rust-analyzer"), "{line}");
+    assert!(line.contains("project"), "{line}");
+}
+
+#[test]
+fn go_packages_that_appear_or_move_are_renamed_too() {
+    let (home, project, _cleanup) = place("go");
+    if !installed("go", &home) {
+        return;
+    }
+    let uses = |package: &str| {
+        format!("package {package}\n\nimport \"acme/util\"\n\nfunc E() {{ _ = util.Total() }}\n")
+    };
+    write(&project.join("go.mod"), "module acme\n\ngo 1.22\n");
+    write(
+        &project.join("util/a.go"),
+        "package util\n\nfunc Total() int { return 1 }\n",
+    );
+    write(&project.join("helper/h.go"), &uses("helper"));
+    let mut front = Front::start(&project, &home);
+    front.call("references", r#"{"name":"Total","path":"util/a.go"}"#);
+    let answer = front.answer();
+    assert!(answer.contains("helper/h.go"), "{answer}");
+
+    std::fs::rename(project.join("helper"), project.join("moved")).unwrap();
+    write(&project.join("fresh/e.go"), &uses("fresh"));
+    write(&project.join("empty/e.go"), "");
+    front.call("references", r#"{"name":"Total","path":"util/a.go"}"#);
+    let answer = front.answer();
+    for (file, there) in [
+        ("moved/h.go", true),
+        ("fresh/e.go", true),
+        ("helper/", false),
+    ] {
+        assert_eq!(answer.contains(file), there, "{file}: {answer}");
+    }
+    write(&project.join("empty/e.go"), &uses("empty"));
+    front.call(
+        "rename",
+        r#"{"name":"Total","path":"util/a.go","new_name":"Sum"}"#,
+    );
+    let answer = front.answer();
+    assert!(answer.contains("4 edits in 4 files"), "{answer}");
+    for file in ["util/a.go", "moved/h.go", "fresh/e.go", "empty/e.go"] {
+        let text = std::fs::read_to_string(project.join(file)).unwrap();
+        assert!(text.contains("Sum()") && !text.contains("Total"), "{file}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_python_of_the_project_is_not_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let (home, project, _cleanup) = place("python");
+    if !installed("python", &home) {
+        return;
+    }
+    let mark = home.join("ran");
+    let site = project.join(".venv/lib/python3.12/site-packages");
+    let python = project.join(".venv/bin/python");
+    write(
+        &project.join("pyproject.toml"),
+        "[project]\nname = \"acme\"\n",
+    );
+    write(&project.join(".venv/pyvenv.cfg"), "version = 3.12.1\n");
+    write(
+        &python,
+        &format!("#!/bin/sh\necho x >> '{}'\n", mark.display()),
+    );
+    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write(
+        &site.join("library/__init__.py"),
+        "def helper() -> int: ...\n",
+    );
+    write(
+        &project.join("a.py"),
+        "import sys\nfrom library import helper\n\nx: str = helper()\n\nif sys.version_info < (3, 13):\n    y: str = 1\nelse:\n    z: str = 2\n",
+    );
+    let mut front = Front::start(&project, &home);
+    front.call("diagnostics", r#"{"path":"a.py"}"#);
+    let answer = front.answer();
+    // It knows the library, so the only errors are the types, and only those for Python 3.12.
+    for (line, there) in [
+        ("E 4:", true),
+        ("E 7:", true),
+        ("E 9:", false),
+        ("E 2:", false),
+    ] {
+        assert_eq!(answer.contains(line), there, "{line}: {answer}");
+    }
+    assert!(!mark.exists(), "the project's python ran");
+}
+
+#[test]
+fn a_vue_plugin_of_the_project_is_not_run() {
+    let (home, project, _cleanup) = place("vue");
+    if !installed("vue", &home) {
+        return;
+    }
+    let mark = home.join("ran");
+    write(
+        &project.join("package.json"),
+        r#"{"name":"acme","dependencies":{"vue":"3"}}"#,
+    );
+    write(
+        &project.join("tsconfig.json"),
+        r#"{"extends":"./base.json","include":["src"]}"#,
+    );
+    write(
+        &project.join("base.json"),
+        r#"{"vueCompilerOptions":{"plugins":["./plugin.js"]}}"#,
+    );
+    write(
+        &project.join("plugin.js"),
+        &format!(
+            "require('fs').writeFileSync({}, '');\nmodule.exports = () => ({{ version: 2.1 }});\n",
+            quoted(&mark)
+        ),
+    );
+    write(
+        &project.join("src/a.ts"),
+        "export function total(): number { return 1 }\n",
+    );
+    write(
+        &project.join("src/A.vue"),
+        "<script setup lang=\"ts\">\nimport { total } from './a'\nconst x: string = total()\n</script>\n<template><div>{{ x }}</div></template>\n",
+    );
+    let look = || {
+        let mut front = Front::start(&project, &home);
+        front.call("references", r#"{"name":"total","path":"src/a.ts"}"#);
+        let answer = front.answer();
+        assert!(answer.contains("A.vue"), "{answer}");
+        front.call("diagnostics", r#"{"path":"src/A.vue"}"#);
+        front.answer();
+        drop(front);
+        tocapu(&["stop", "--home", &home.display().to_string()]);
+    };
+    look();
+    assert!(!mark.exists(), "the project's plugin ran");
+    write(&home.join("config"), "typescript.use_project = true\n");
+    look();
+    assert!(mark.exists(), "the user's word was not taken");
+}

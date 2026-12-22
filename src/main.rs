@@ -8,6 +8,7 @@ mod lsp;
 mod mcp;
 #[allow(dead_code, clippy::items_after_test_module)]
 mod pipe;
+mod python;
 mod tools;
 
 use std::path::PathBuf;
@@ -23,6 +24,13 @@ fn main() {
     }));
     let mut args = std::env::args_os().skip(1);
     let first = args.next().unwrap_or_else(|| usage());
+    // Started by basedpyright in place of a Python interpreter: `-c <code>` or `-I -c <code>`.
+    if let Some(dir) = std::env::var_os(python::ENV)
+        && (first == "-c" || first == "-I")
+    {
+        let args: Vec<_> = std::iter::once(first).chain(args).collect();
+        std::process::exit(python::run(&PathBuf::from(dir), &args));
+    }
     // Asked for, these answer on stdout and succeed; usage() is for a command line that is wrong.
     match first.to_str() {
         Some("--version" | "-V") if args.len() == 0 => {

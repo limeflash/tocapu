@@ -7,6 +7,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc::RecvTimeoutError,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -72,6 +73,7 @@ pub fn run(home: &Path, started: &str, life: u64, idle: u64) -> Result<(), Strin
         sessions: Mutex::new(HashMap::new()),
         idle: Mutex::new(Instant::now()),
         stopping: AtomicBool::new(false),
+        ended: AtomicBool::new(false),
         had_session: AtomicBool::new(false),
         calls: Mutex::new(0),
     });
@@ -115,6 +117,7 @@ pub fn run(home: &Path, started: &str, life: u64, idle: u64) -> Result<(), Strin
     }
     state.shared.stop();
     log(home, "daemon.log", "exit");
+    state.ended.store(true, Ordering::SeqCst);
     Ok(())
 }
 type Session = (Arc<crate::tools::Tools>, String);
@@ -125,6 +128,8 @@ struct State {
     sessions: Mutex<HashMap<String, Session>>,
     idle: Mutex<Instant>,
     stopping: AtomicBool,
+    /// The language servers are stopped too.
+    ended: AtomicBool,
     had_session: AtomicBool,
     calls: Mutex<usize>,
 }
@@ -135,6 +140,15 @@ impl State {
             self.stopping.store(true, Ordering::SeqCst);
         }
         let _ = crate::pipe::connect(&self.home, Duration::from_millis(100));
+    }
+    /// Keeps the connection of `stop` open: it ends with this process, and that is how `stop` sees that
+    /// all is over.
+    fn wait_for_end(&self) {
+        while !self.ended.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        // The process is gone by then, unless the daemon runs inside another program (tests).
+        thread::sleep(Duration::from_millis(500));
     }
 }
 fn object(fields: Vec<(&str, crate::json::Value)>) -> crate::json::Value {
@@ -187,6 +201,9 @@ fn serve_connection(mut conn: crate::pipe::Conn, state: Arc<State>) {
             ]),
         );
         state.shutdown();
+        if hello.str_at("kind") == Some("admin") {
+            state.wait_for_end();
+        }
         return;
     }
     match hello.str_at("kind").unwrap_or("") {
@@ -297,6 +314,7 @@ fn serve_connection(mut conn: crate::pipe::Conn, state: Arc<State>) {
             reply(&mut conn, object(vec![("text", string(&text))]));
             if hello.str_at("cmd") == Some("stop") {
                 state.shutdown();
+                state.wait_for_end();
             }
         }
         _ => (),
@@ -321,6 +339,19 @@ fn admin(home: &Path, cmd: &str) -> Result<(), String> {
         .ok_or("no daemon")?;
     let answer = json::parse(&line).map_err(|e| e.to_string())?;
     let retired = answer.get("retire") == Some(&json::Value::Bool(true));
+    if cmd == "stop" {
+        // It finishes the calls it has (45 s at most) and stops its language servers; then the
+        // connection ends with the process.
+        let (ended, end) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = pipe::read_line(&mut reader);
+            let _ = ended.send(());
+        });
+        if end.recv_timeout(Duration::from_secs(75)) == Err(RecvTimeoutError::Timeout) {
+            println!("the daemon is still finishing its calls");
+            return Ok(());
+        }
+    }
     println!(
         "{}",
         answer.str_at("text").unwrap_or(if retired {
@@ -339,8 +370,8 @@ pub fn restart(home: &Path) -> Result<(), String> {
 }
 pub fn stop(home: &Path) -> Result<(), String> {
     admin(home, "stop")?;
-    // Back only when the daemon has let go of its lock (it first finishes the calls it has), so that
-    // an update can delete the old program file.
+    // `admin` waits for the end of the process, so that an update can delete the old program file. A
+    // daemon of 0.2.1 or before closes the connection at once; its lock tells at least that it stops.
     let deadline = Instant::now() + Duration::from_secs(50);
     while matches!(lock(home), Ok(None)) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
@@ -349,7 +380,7 @@ pub fn stop(home: &Path) -> Result<(), String> {
 }
 /// The program a daemon is started from. After an update this process runs from a file renamed to
 /// `tocapu.exe.old-<n>` (install.ps1); the daemon must be the new build beside it.
-fn program() -> io::Result<PathBuf> {
+pub fn program() -> io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let name = exe.file_name().unwrap_or_default().to_string_lossy();
     if let Some((current, _)) = name.split_once(".old-") {
@@ -567,6 +598,10 @@ mod tests {
             exchange(&mut newer, object(fields)).get("retire"),
             Some(&Value::Bool(true))
         );
+        // `tocapu stop` of an update: the connection ends when the daemon is done, not before.
+        let _ = pipe::read_line(&mut BufReader::new(newer));
+        let log = fs::read_to_string(home.join("logs/daemon.log")).unwrap();
+        assert!(log.trim_end().ends_with(" exit"), "{log}");
         drop(session);
         daemon.join().unwrap();
         let _ = fs::remove_dir_all(home); // Windows may still hold the log file

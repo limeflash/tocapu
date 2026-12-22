@@ -200,6 +200,14 @@ fn starting_message(language: Lang, elapsed: Duration) -> String {
     )
 }
 type ServerKey = (PathBuf, Lang);
+/// What the log says of a server that is given up.
+fn lost_event(client: &Client) -> &'static str {
+    if client.stuck() {
+        "stuck (does not read its input)"
+    } else {
+        "crashed"
+    }
+}
 fn semantic(language: Lang) -> Lang {
     if language == Lang::Vue {
         Lang::TypeScript
@@ -257,10 +265,67 @@ fn recovery(failures: &[Instant], now: Instant) -> Recovery {
         Recovery::Wait(remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0))
     }
 }
+/// The edits that run now, each by the path it may write: its file, or the project for a rename.
+/// Two edits wait for each other only if one path contains the other, so that a server that does
+/// not answer holds up its own file and no other project.
+#[derive(Default)]
+struct WriteLocks {
+    /// Who holds a lock or waits for one, in the order of arrival, and the last number given out.
+    /// The first of those that exclude each other holds it, so that new edits of single files cannot
+    /// keep a rename of the project waiting.
+    queue: Mutex<(Vec<(u64, PathBuf)>, u64)>,
+    freed: std::sync::Condvar,
+}
+struct WriteGuard<'a> {
+    locks: &'a WriteLocks,
+    number: u64,
+}
+impl WriteLocks {
+    fn acquire(&self, path: &Path, deadline: Instant) -> Result<WriteGuard<'_>, String> {
+        let mut queue = lock(&self.queue);
+        queue.1 += 1;
+        let number = queue.1;
+        queue.0.push((number, path.to_path_buf()));
+        // From here on dropping it takes the place in the queue back.
+        let guard = WriteGuard {
+            locks: self,
+            number,
+        };
+        while queue
+            .0
+            .iter()
+            .take_while(|(other, _)| *other != number)
+            .any(|(_, other)| contains(other, path) || contains(path, other))
+        {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                drop(queue);
+                return Err(format!(
+                    "another edit in {} is still running; nothing was changed; call again",
+                    path.display()
+                ));
+            }
+            queue = self
+                .freed
+                .wait_timeout(queue, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        Ok(guard)
+    }
+}
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        lock(&self.locks.queue)
+            .0
+            .retain(|(number, _)| *number != self.number);
+        self.locks.freed.notify_all();
+    }
+}
 pub struct Shared {
     home: PathBuf,
     servers: Mutex<HashMap<ServerKey, ServerEntry>>,
-    writes: Mutex<()>,
+    writes: WriteLocks,
     managed: bool,
     stopping: AtomicBool,
     starts: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -276,7 +341,7 @@ impl Shared {
         Self {
             home,
             servers: Mutex::new(HashMap::new()),
-            writes: Mutex::new(()),
+            writes: WriteLocks::default(),
             managed,
             stopping: AtomicBool::new(false),
             starts: Mutex::new(Vec::new()),
@@ -317,9 +382,10 @@ impl Shared {
         for (key, e) in map.iter_mut() {
             if let Some(c) = &e.client {
                 if !c.alive() {
+                    let event = lost_event(c);
                     e.client.take();
                     e.failures.push(now);
-                    self.event("crashed", key);
+                    self.event(event, key);
                     if matches!(recovery(&e.failures, now), Recovery::Broken) {
                         self.event("broken", key);
                     }
@@ -432,9 +498,10 @@ impl Tools {
                         e.last_call = now;
                         return Ok(c.clone());
                     }
+                    let event = lost_event(c);
                     e.client.take();
                     e.failures.push(now);
-                    self.shared.event("crashed", &key);
+                    self.shared.event(event, &key);
                     if matches!(recovery(&e.failures, now), Recovery::Broken) {
                         self.shared.event("broken", &key);
                     }
@@ -513,9 +580,10 @@ impl Tools {
             waiting = Some(start.clone());
             let shared = self.shared.clone();
             let thread_key = key.clone();
+            let session = self.root.clone().unwrap_or_else(|_| root.to_path_buf());
             let handle = std::thread::spawn(move || {
                 let limit = if language == Lang::Kotlin { 180 } else { 60 };
-                let result = crate::lang::locate(language, &thread_key.0, &shared.home)
+                let result = crate::lang::locate(language, &thread_key.0, &session, &shared.home)
                     .map_err(Error::Other)
                     .and_then(|command| {
                         Client::start(
@@ -524,6 +592,7 @@ impl Tools {
                             language,
                             Instant::now() + Duration::from_secs(limit),
                             command,
+                            &shared.stopping,
                         )
                     });
                 if language == Lang::Vue
@@ -1057,8 +1126,8 @@ impl Tools {
             None
         };
         let deadline = Instant::now() + Duration::from_secs(60);
-        let _guard = lock(&self.shared.writes);
         let root = self.root.as_ref().map_err(Clone::clone)?;
+        let _guard = self.shared.writes.acquire(root, deadline)?;
         let file = checked_path(root, raw)?;
         let language = file_language(&file)?;
         let (_, text) = crate::edit::read_source(&file)?;
@@ -1275,11 +1344,16 @@ impl Tools {
     fn edit(&self, args: Option<&Value>, inserting: bool) -> Result<String, String> {
         let input = parse_write(args, inserting)?;
         let deadline = Instant::now() + Duration::from_secs(45);
-        let pending = {
-            let _guard = lock(&self.shared.writes);
-            self.write_under_lock(&input, deadline)?
+        let root = self.root.as_ref().map_err(Clone::clone)?;
+        let file = checked_path(root, &input.raw)?;
+        let (pending, written) = {
+            let _guard = self.shared.writes.acquire(&file, deadline)?;
+            let pending = self.write_under_lock(&input, deadline)?;
+            // Still under the lock: sent later, this text could replace that of a newer edit.
+            let written = self.send_written(&pending);
+            (pending, written)
         };
-        let (first, last, symbol, after) = self.refine(&pending);
+        let (first, last, symbol, after) = self.refine(&pending, written);
         if !inserting && !symbol.is_empty() {
             lock(&self.seen).note(&pending.file, &symbol);
         }
@@ -1429,10 +1503,49 @@ impl Tools {
             bom,
         })
     }
-    fn refine(&self, pending: &Pending) -> (usize, usize, String, Option<Vec<Value>>) {
+    /// Gives the servers the text that was just written.
+    fn send_written(&self, pending: &Pending) -> Written {
         let source = crate::edit::read_source(&pending.file)
             .map(|(_, text)| text)
             .unwrap_or_else(|_| pending.composed.file.clone());
+        let pushes_before = push_count(&pending.client, &pending.file);
+        let sent = pending
+            .client
+            .open(&pending.file, &pending.composed.file)
+            .ok();
+        let mut symbol_client = None;
+        if sent.is_some() {
+            pending.client.saved(&pending.file);
+            symbol_client = self.root.as_ref().ok().and_then(|root| {
+                let (server, _) = server_root(&pending.file, root, pending.language);
+                self.open_symbols(
+                    &server,
+                    pending.language,
+                    &pending.file,
+                    &pending.composed.file,
+                    pending.deadline,
+                )
+                .ok()
+            });
+        }
+        Written {
+            source,
+            pushes_before,
+            sent,
+            symbol_client,
+        }
+    }
+    fn refine(
+        &self,
+        pending: &Pending,
+        written: Written,
+    ) -> (usize, usize, String, Option<Vec<Value>>) {
+        let Written {
+            source,
+            pushes_before,
+            sent,
+            symbol_client,
+        } = written;
         let fallback = (
             pending.composed.new_first,
             pending.composed.new_last,
@@ -1442,22 +1555,9 @@ impl Tools {
                 pending.composed.new_last,
             ),
         );
-        let pushes_before = push_count(&pending.client, &pending.file);
-        let Ok(sent) = pending.client.open(&pending.file, &pending.composed.file) else {
+        let Some(sent) = sent else {
             return (fallback.0, fallback.1, fallback.2, None);
         };
-        pending.client.saved(&pending.file);
-        let symbol_client = self.root.as_ref().ok().and_then(|root| {
-            let (server, _) = server_root(&pending.file, root, pending.language);
-            self.open_symbols(
-                &server,
-                pending.language,
-                &pending.file,
-                &pending.composed.file,
-                pending.deadline,
-            )
-            .ok()
-        });
         let after = pending.before.as_ref().and_then(|_| {
             current_diagnostics(
                 &pending.client,
@@ -1653,6 +1753,15 @@ struct Pending {
     place: Option<crate::edit::Place>,
     deadline: Instant,
     before: Option<Vec<Value>>,
+}
+
+/// What the servers were told of an edit, and what they had said before.
+struct Written {
+    source: String,
+    pushes_before: u64,
+    /// Whether the text was new to the server; `None` if it is gone.
+    sent: Option<bool>,
+    symbol_client: Option<Arc<Client>>,
 }
 
 struct Attempt {
@@ -3635,7 +3744,8 @@ pub fn probe(file: &str, project: Option<PathBuf>, home: PathBuf) -> Result<(), 
         &home,
         Lang::Rust,
         Instant::now() + Duration::from_secs(45),
-        crate::lang::locate(Lang::Rust, &server, &home)?,
+        crate::lang::locate(Lang::Rust, &server, &root, &home)?,
+        &AtomicBool::new(false),
     )
     .map_err(|e| e.to_string())?;
     println!(
@@ -4281,6 +4391,54 @@ mod tests {
         std::fs::write(t.0.join("Cargo.toml"), "[workspace]\n").unwrap();
         std::fs::write(worktree.join(".git"), "gitdir: elsewhere\n").unwrap();
         assert_eq!(server_root(&file, &t.0, Lang::Rust), (worktree, true));
+    }
+
+    #[test]
+    fn edits_wait_only_for_edits_of_the_same_path() {
+        let locks = WriteLocks::default();
+        let soon = || Instant::now() + Duration::from_millis(50);
+        let file = locks.acquire(Path::new("/p/a/one.rs"), soon()).unwrap();
+        assert!(locks.acquire(Path::new("/p/a/two.rs"), soon()).is_ok());
+        assert!(locks.acquire(Path::new("/p/b"), soon()).is_ok());
+        for path in ["/p/a/one.rs", "/p/a", "/p"] {
+            let error = locks.acquire(Path::new(path), soon()).err().unwrap();
+            assert!(error.contains("nothing was changed; call again"), "{error}");
+        }
+        std::thread::scope(|s| {
+            let project = s.spawn(|| {
+                locks
+                    .acquire(Path::new("/p"), Instant::now() + Duration::from_secs(10))
+                    .is_ok()
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            drop(file);
+            assert!(project.join().unwrap());
+        });
+        assert!(lock(&locks.queue).0.is_empty());
+    }
+
+    #[test]
+    fn a_waiting_rename_goes_before_later_edits() {
+        let locks = WriteLocks::default();
+        let soon = || Instant::now() + Duration::from_millis(50);
+        let first = locks.acquire(Path::new("/p/one.rs"), soon()).unwrap();
+        std::thread::scope(|s| {
+            let project = s.spawn(|| {
+                locks
+                    .acquire(Path::new("/p"), Instant::now() + Duration::from_secs(10))
+                    .is_ok()
+            });
+            while lock(&locks.queue).0.len() < 2 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // The file is free, but the rename came before.
+            assert!(locks.acquire(Path::new("/p/two.rs"), soon()).is_err());
+            assert!(locks.acquire(Path::new("/q/two.rs"), soon()).is_ok());
+            drop(first);
+            assert!(project.join().unwrap());
+        });
+        assert!(locks.acquire(Path::new("/p/two.rs"), soon()).is_ok());
+        assert!(lock(&locks.queue).0.is_empty());
     }
 
     #[test]

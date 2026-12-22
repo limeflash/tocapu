@@ -269,14 +269,33 @@ fn toml_edit(s: &str, agent: &str, entry: Option<&str>) -> String {
         None => s.to_string(),
     }
 }
-fn write_file(path: &Path, data: &str) -> Result<(), String> {
+/// Replaces a file in one step. It keeps its permissions (these files can hold tokens), and a link
+/// stays a link: the file it leads to is the one that changes.
+pub fn write_file(path: &Path, data: &str) -> Result<(), String> {
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => crate::tools::canonical(path)
+            .map_err(|e| format!("{} is a link that leads nowhere: {e}", path.display()))?,
+        _ => path.to_path_buf(),
+    };
+    let path = target.as_path();
     fs::create_dir_all(path.parent().ok_or("no parent")?).map_err(|e| e.to_string())?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let tmp = path.with_extension(format!("tocapu-{}-{stamp}.tmp", std::process::id()));
-    fs::write(&tmp, data).map_err(|e| e.to_string())?;
+    let written = crate::edit::create_private(&tmp).and_then(|mut file| {
+        std::io::Write::write_all(&mut file, data.as_bytes())?;
+        #[cfg(unix)]
+        if let Ok(meta) = fs::metadata(path) {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
     #[cfg(windows)]
     if path.exists() {
         // Windows rename replaces an existing file through MoveFileExW.
@@ -562,7 +581,7 @@ pub fn doctor(user: &Path, home: &Path, write: bool) -> Result<(), String> {
     let root = std::env::current_dir().map_err(|e| e.to_string())?;
     let mut found = Vec::new();
     for l in lang::Lang::ALL {
-        match lang::locate(l, &root, home) {
+        match lang::locate(l, &root, &root, home) {
             Ok(cmd) => {
                 println!(
                     "{}: {} ({})",
@@ -761,6 +780,42 @@ mod tests {
                 assert_eq!(json::parse(&after).unwrap(), json::parse(&before).unwrap());
             }
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn install_keeps_permissions_and_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Temp::new();
+        let files = prepare(&t);
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for (i, (p, _)) in files.iter().enumerate() {
+            let mode = if i % 2 == 0 { 0o600 } else { 0o644 };
+            fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let link = &files[0].0;
+        let real = t.0.join("dotfiles.json");
+        fs::rename(link, &real).unwrap();
+        std::os::unix::fs::symlink("dotfiles.json", link).unwrap();
+        for install in [true, false] {
+            change(&t.0, &t.0.join("tocapu"), false, None, install).unwrap();
+            assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+            assert_eq!(
+                fs::read_to_string(&real).unwrap().contains("tocapu"),
+                install
+            );
+            for (i, (p, _)) in files.iter().enumerate() {
+                assert_eq!(mode(p), if i % 2 == 0 { 0o600 } else { 0o644 }, "{p:?}");
+            }
+        }
+        let new = t.0.join("new.json");
+        write_file(&new, "{}").unwrap();
+        assert_eq!(mode(&new), 0o600);
+        fs::remove_file(&real).unwrap();
+        assert!(
+            write_file(link, "{}")
+                .unwrap_err()
+                .contains("leads nowhere")
+        );
     }
     #[test]
     fn agent_filter_and_absent() {

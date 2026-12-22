@@ -5,8 +5,8 @@ use crate::{
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -225,7 +225,7 @@ pub struct Client {
     child: Mutex<Child>,
     #[cfg(windows)]
     job: Mutex<Option<Job>>,
-    out: Arc<Mutex<ChildStdin>>,
+    out: Outbox,
     pending: Arc<Mutex<Pending>>,
     pub state: Arc<Mutex<State>>,
     dead: Arc<AtomicBool>,
@@ -236,13 +236,84 @@ pub struct Client {
     pub spawned: Instant,
     pub initialized: Mutex<Duration>,
     index_required: bool,
-    /// Swift only: the project root and what its source files looked like at the last call.
+    /// The project root and what its files looked like at the last call (see `watches`).
     watched: Mutex<(PathBuf, Stamps)>,
     relay: Arc<Mutex<Option<Relay>>>,
 }
 
 /// Modification time and length of each watched file.
 type Stamps = HashMap<PathBuf, (std::time::SystemTime, u64)>;
+
+/// Servers that keep the old text of a closed file until the client says it changed: gopls and
+/// sourcekit-lsp; basedpyright sees a change but not a new file.
+fn watches(language: lang::Lang) -> bool {
+    matches!(
+        language,
+        lang::Lang::Swift | lang::Lang::Go | lang::Lang::Python
+    )
+}
+fn watched_file(language: lang::Lang, name: &str) -> bool {
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    match language {
+        lang::Lang::Swift => ext == "swift",
+        lang::Lang::Go => ext == "go" || matches!(name, "go.mod" | "go.sum" | "go.work"),
+        lang::Lang::Python => {
+            matches!(ext, "py" | "pyi") || matches!(name, "pyproject.toml" | "pyrightconfig.json")
+        }
+        _ => false,
+    }
+}
+// ponytail: walks the project on each call; keep a watcher thread if a project is large enough to notice.
+fn stamps(root: &Path, language: lang::Lang) -> Stamps {
+    fn walk(dir: &Path, language: lang::Lang, out: &mut Stamps) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                let skipped = name.starts_with('.')
+                    || matches!(&*name, "node_modules" | "venv" | "__pycache__")
+                    || language == lang::Lang::Go && name == "vendor";
+                if !skipped {
+                    walk(&entry.path(), language, out);
+                }
+            } else if watched_file(language, &name)
+                && let Ok(meta) = entry.metadata()
+                && let Ok(time) = meta.modified()
+            {
+                out.insert(entry.path(), (time, meta.len()));
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    walk(root, language, &mut out);
+    out
+}
+/// The `changes` of `workspace/didChangeWatchedFiles`: 1 is created, 2 changed, 3 deleted.
+fn changed_files(before: &Stamps, now: &Stamps) -> Vec<Value> {
+    now.iter()
+        .filter_map(|(path, stamp)| match before.get(path) {
+            Some(old) if old == stamp => None,
+            None => Some((path, 1)),
+            Some(_) => Some((path, 2)),
+        })
+        .chain(
+            before
+                .keys()
+                .filter(|path| !now.contains_key(*path))
+                .map(|path| (path, 3)),
+        )
+        .map(|(path, kind)| obj(vec![("uri", s(&uri(path))), ("type", number(kind))]))
+        .collect()
+}
+/// Whether there can be a package that was not there before: a new file (its folder may have held only
+/// files for another system), or one that was still empty.
+fn new_go_package(before: &Stamps, now: &Stamps) -> bool {
+    now.iter()
+        .any(|(path, (_, len))| *len > 0 && before.get(path).is_none_or(|(_, len)| *len == 0))
+}
 
 fn relay_triples(params: &Value) -> Vec<(Value, String, Value)> {
     params
@@ -266,11 +337,81 @@ fn vue_project(text: &str) -> bool {
     text.contains("\"vue\"")
 }
 
-fn send(out: &Mutex<ChildStdin>, value: &Value) -> io::Result<()> {
-    let body = json::to_string(value);
-    let mut out = lock(out);
-    write!(out, "Content-Length: {}\r\n\r\n{}", body.len(), body)?;
-    out.flush()
+/// A server that has taken nothing of a message for this long is stuck: it is replaced on the next call.
+/// Twice the longest call, because a busy server with one thread reads nothing while it works.
+const STUCK: Duration = Duration::from_secs(120);
+/// Bytes that may wait for a server that does not read.
+const QUEUE_LIMIT: usize = 64 * 1024 * 1024;
+
+/// The messages on their way to one server. A thread of its own writes them, so that a server that
+/// stops reading its input holds up no caller: a pipe takes only some kilobytes, and a write to a
+/// full one has no deadline.
+#[derive(Clone)]
+struct Outbox {
+    queue: mpsc::Sender<Vec<u8>>,
+    /// When the piece being written now was begun.
+    writing: Arc<Mutex<Option<Instant>>>,
+    /// Bytes in the queue, with the message being written.
+    waiting: Arc<AtomicUsize>,
+    dead: Arc<AtomicBool>,
+}
+impl Outbox {
+    fn new(
+        mut stdin: impl Write + Send + 'static,
+        pending: Arc<Mutex<Pending>>,
+        dead: Arc<AtomicBool>,
+    ) -> Self {
+        let (queue, messages) = mpsc::channel::<Vec<u8>>();
+        let writing = Arc::new(Mutex::new(None));
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let (progress, left, failed) = (writing.clone(), waiting.clone(), dead.clone());
+        std::thread::spawn(move || {
+            for message in messages {
+                // In pieces, so that a large message to a slow server is seen to move.
+                for piece in message.chunks(16 * 1024) {
+                    *lock(&progress) = Some(Instant::now());
+                    if stdin.write_all(piece).is_err() {
+                        failed.store(true, Ordering::SeqCst);
+                        lock(&pending).clear();
+                        *lock(&progress) = None;
+                        return;
+                    }
+                }
+                let _ = stdin.flush();
+                *lock(&progress) = None;
+                left.fetch_sub(message.len(), Ordering::SeqCst);
+            }
+        });
+        Self {
+            queue,
+            writing,
+            waiting,
+            dead,
+        }
+    }
+    /// Never waits. The order of the calls is the order in which the server gets the messages.
+    fn send(&self, value: &Value) -> Result<(), Error> {
+        if self.dead.load(Ordering::SeqCst) {
+            return Err(Error::Stopped);
+        }
+        let body = json::to_string(value);
+        let message = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+        // A message of any size may go to a server that has read all before it.
+        let before = self.waiting.fetch_add(message.len(), Ordering::SeqCst);
+        if before != 0 && before.saturating_add(message.len()) > QUEUE_LIMIT {
+            self.waiting.fetch_sub(message.len(), Ordering::SeqCst);
+            return Err(Error::Other(
+                "the language server is not reading its input; call again".into(),
+            ));
+        }
+        self.queue
+            .send(message.into_bytes())
+            .map_err(|_| Error::Stopped)
+    }
+    /// How long the server has taken nothing of what is being written.
+    fn stalled(&self) -> Duration {
+        lock(&self.writing).map_or(Duration::ZERO, |since| since.elapsed())
+    }
 }
 
 fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
@@ -326,11 +467,12 @@ fn folder(root: &Path) -> Value {
         ),
     ])
 }
+/// `python` is the interpreter to give to basedpyright (see `python.rs`).
 fn server_reply(
-    _language: lang::Lang,
     method: &str,
     params: Option<&Value>,
     root: &Path,
+    python: Option<&Path>,
 ) -> Result<Value, ()> {
     match method {
         "workspace/configuration" => Ok(array(
@@ -339,12 +481,12 @@ fn server_reply(
                 .and_then(Value::as_array)
                 .unwrap_or(&[])
                 .iter()
-                .map(|item| {
-                    if item.str_at("section") == Some("gopls") {
-                        obj(vec![("symbolScope", s("workspace"))])
-                    } else {
-                        Value::Null
+                .map(|item| match (item.str_at("section"), python) {
+                    (Some("gopls"), _) => obj(vec![("symbolScope", s("workspace"))]),
+                    (Some("python"), Some(program)) => {
+                        obj(vec![("pythonPath", s(&program.to_string_lossy()))])
                     }
+                    _ => Value::Null,
                 })
                 .collect(),
         )),
@@ -360,20 +502,21 @@ fn server_reply(
 }
 fn reader(
     stdout: impl Read,
-    out: Arc<Mutex<ChildStdin>>,
+    out: Outbox,
     pending: Arc<Mutex<Pending>>,
     state: Arc<Mutex<State>>,
     dead: Arc<AtomicBool>,
-    context: (PathBuf, lang::Lang),
+    context: (PathBuf, lang::Lang, Option<PathBuf>),
     relay: Arc<Mutex<Option<Relay>>>,
 ) {
-    let (root, language) = context;
+    let (root, language, python) = context;
     let mut reader = BufReader::new(stdout);
     while let Ok(Some(msg)) = read_message(&mut reader) {
         if let Some(method) = msg.str_at("method") {
             if let Some(id) = msg.get("id") {
                 lock(&state).requests.insert(method.to_string());
-                let answer = match server_reply(language, method, msg.get("params"), &root) {
+                let answer = match server_reply(method, msg.get("params"), &root, python.as_deref())
+                {
                     Ok(v) => obj(vec![
                         ("jsonrpc", s("2.0")),
                         ("id", id.clone()),
@@ -391,7 +534,7 @@ fn reader(
                         ),
                     ]),
                 };
-                let _ = send(&out, &answer);
+                let _ = out.send(&answer);
             } else if let Some(params) = msg.get("params") {
                 if method == "tsserver/request" {
                     for (id, command, args) in relay_triples(params) {
@@ -401,14 +544,11 @@ fn reader(
                             let body = relay
                                 .and_then(|f| f(&command, &args))
                                 .unwrap_or(Value::Null);
-                            let _ = send(
-                                &out,
-                                &obj(vec![
-                                    ("jsonrpc", s("2.0")),
-                                    ("method", s("tsserver/response")),
-                                    ("params", relay_response(id, body)),
-                                ]),
-                            );
+                            let _ = out.send(&obj(vec![
+                                ("jsonrpc", s("2.0")),
+                                ("method", s("tsserver/response")),
+                                ("params", relay_response(id, body)),
+                            ]));
                         });
                     }
                     continue;
@@ -423,6 +563,8 @@ fn reader(
                             .is_some_and(|m| m.contains("ource file")) =>
                     {
                         st.quiescent = true;
+                        // It says so again when it has taken in a new or a deleted file.
+                        st.index_expected = None;
                     }
                     "window/showMessage" if language == lang::Lang::Kotlin => {
                         if let Some(problem) = kotlin_import_error(params) {
@@ -523,6 +665,7 @@ impl Client {
         language: lang::Lang,
         deadline: Instant,
         command: lang::ServerCommand,
+        stopping: &AtomicBool,
     ) -> Result<Arc<Self>, Error> {
         let mut hash = 0xcbf29ce484222325u64;
         for b in root.to_string_lossy().bytes() {
@@ -537,8 +680,19 @@ impl Client {
                     .join(format!("{}-{hash:016x}.log", language.name())),
             )
             .map_err(|e| Error::Other(e.to_string()))?;
+        if matches!(language, lang::Lang::TypeScript | lang::Lang::Vue) && !command.env.is_empty() {
+            lang::write_node_guard(home).map_err(Error::Other)?;
+        }
         let mut cmd = Command::new(&command.program);
         cmd.args(&command.args);
+        cmd.envs(command.env.iter().map(|(k, v)| (k, v)));
+        let python = command
+            .env
+            .iter()
+            .any(|(key, _)| *key == crate::python::ENV)
+            .then(crate::daemon::program)
+            .transpose()
+            .map_err(|e| Error::Other(e.to_string()))?;
         cmd.current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -549,6 +703,12 @@ impl Client {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
+        // Before the server reads them: a change from here on is reported to it.
+        let before = if watches(language) {
+            stamps(root, language)
+        } else {
+            HashMap::new()
+        };
         let spawned = Instant::now();
         let mut child = cmd.spawn().map_err(|e| Error::Other(e.to_string()))?;
         #[cfg(windows)]
@@ -561,10 +721,10 @@ impl Client {
             .stdout
             .take()
             .ok_or_else(|| Error::Other("server stdout unavailable".into()))?;
-        let out = Arc::new(Mutex::new(stdin));
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let state = Arc::new(Mutex::new(State::default()));
         let dead = Arc::new(AtomicBool::new(false));
+        let out = Outbox::new(stdin, pending.clone(), dead.clone());
         let relay = Arc::new(Mutex::new(None));
         {
             let (o, p, s, d, r) = (
@@ -575,7 +735,7 @@ impl Client {
                 root.to_path_buf(),
             );
             let relay = relay.clone();
-            std::thread::spawn(move || reader(stdout, o, p, s, d, (r, language), relay));
+            std::thread::spawn(move || reader(stdout, o, p, s, d, (r, language, python), relay));
         }
         let c = Arc::new(Self {
             language,
@@ -592,7 +752,7 @@ impl Client {
             encoding: Mutex::new("utf-16".into()),
             spawned,
             initialized: Mutex::new(Duration::ZERO),
-            watched: Mutex::new((root.to_path_buf(), HashMap::new())),
+            watched: Mutex::new((root.to_path_buf(), before)),
             index_required: language == lang::Lang::Swift
                 || language == lang::Lang::Cpp
                     && [
@@ -605,6 +765,9 @@ impl Client {
             relay,
         });
         let bool_true = || Value::Bool(true);
+        // The user can turn off what runs code of the project (DESIGN §6.4).
+        let run_code = lang::config_flag(home, "rust.run_build_code") != Some(false);
+        let enable = |on: bool| obj(vec![("enable", Value::Bool(on))]);
         let params = obj(vec![
             ("processId", number(u64::from(std::process::id()))),
             ("rootUri", s(&uri(root))),
@@ -673,8 +836,10 @@ impl Client {
                                 obj(vec![("search", obj(vec![("kind", s("all_symbols"))]))]),
                             )]),
                         ),
-                        ("checkOnSave", bool_true()),
-                        ("cachePriming", obj(vec![("enable", Value::Bool(false))])),
+                        ("checkOnSave", Value::Bool(run_code)),
+                        ("cargo", obj(vec![("buildScripts", enable(run_code))])),
+                        ("procMacro", enable(run_code)),
+                        ("cachePriming", enable(false)),
                     ]),
                     lang::Lang::Go => obj(vec![("symbolScope", s("workspace"))]),
                     lang::Lang::TypeScript => {
@@ -719,7 +884,8 @@ impl Client {
             ),
         ]);
         let timeout = deadline.saturating_duration_since(Instant::now());
-        let result = c.request("initialize", params, timeout)?;
+        // A server can take minutes to start; `tocapu stop` does not wait for that.
+        let result = c.request_unless(stopping, "initialize", params, timeout)?;
         *lock(&c.initialized) = spawned.elapsed();
         if let Some(enc) = result
             .get("capabilities")
@@ -740,44 +906,63 @@ impl Client {
         ))
     }
     pub fn alive(&self) -> bool {
-        !self.dead.load(Ordering::SeqCst) && lock(&self.child).try_wait().is_ok_and(|s| s.is_none())
+        !self.dead.load(Ordering::SeqCst)
+            && !self.stuck()
+            && lock(&self.child).try_wait().is_ok_and(|s| s.is_none())
+    }
+    /// The process runs, but no longer reads what it is sent.
+    pub fn stuck(&self) -> bool {
+        self.out.stalled() >= STUCK
     }
     pub fn set_relay(&self, relay: Relay) {
         *lock(&self.relay) = Some(relay);
     }
     pub fn notify(&self, method: &str, params: Value) -> Result<(), Error> {
-        send(
-            &self.out,
-            &obj(vec![
-                ("jsonrpc", s("2.0")),
-                ("method", s(method)),
-                ("params", params),
-            ]),
-        )
-        .map_err(|_| Error::Stopped)
+        self.out.send(&obj(vec![
+            ("jsonrpc", s("2.0")),
+            ("method", s(method)),
+            ("params", params),
+        ]))
     }
     pub fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, Error> {
+        self.request_unless(&AtomicBool::new(false), method, params, timeout)
+    }
+    /// Gives up as soon as `stopping` is set.
+    fn request_unless(
+        &self,
+        stopping: &AtomicBool,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, Error> {
         if !self.alive() {
             return Err(Error::Stopped);
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         lock(&self.pending).insert(id, tx);
-        if send(
-            &self.out,
-            &obj(vec![
-                ("jsonrpc", s("2.0")),
-                ("id", number(id)),
-                ("method", s(method)),
-                ("params", params),
-            ]),
-        )
-        .is_err()
-        {
+        // Sent after the id is in `pending`: a server that dies meanwhile is seen here or empties the map.
+        if let Err(e) = self.out.send(&obj(vec![
+            ("jsonrpc", s("2.0")),
+            ("id", number(id)),
+            ("method", s(method)),
+            ("params", params),
+        ])) {
             lock(&self.pending).remove(&id);
-            return Err(Error::Stopped);
+            return Err(e);
         }
-        match rx.recv_timeout(timeout) {
+        let end = Instant::now() + timeout;
+        let answer = loop {
+            let left = end.saturating_duration_since(Instant::now());
+            let answer = rx.recv_timeout(left.min(Duration::from_millis(100)));
+            if answer != Err(mpsc::RecvTimeoutError::Timeout)
+                || left.is_zero()
+                || stopping.load(Ordering::SeqCst)
+            {
+                break answer;
+            }
+        };
+        match answer {
             Ok(msg) => {
                 if let Some(err) = msg.get("error") {
                     let code = match err.get("code") {
@@ -887,56 +1072,90 @@ impl Client {
     pub fn has_open_documents(&self) -> bool {
         !lock(&self.docs).is_empty()
     }
-    /// sourcekit-lsp watches nothing itself: a file another program changed stays in its old
-    /// index until the client says so. Compare every source file with the last call.
-    // ponytail: walks the project on each call (143 files here: under a millisecond of stat
-    // calls per file); keep a watcher thread if a project is large enough to notice.
-    fn swift_changes(&self) {
-        fn walk(dir: &Path, out: &mut Stamps) {
-            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                let path = entry.path();
-                let Ok(meta) = entry.metadata() else { continue };
-                if meta.is_dir() {
-                    if !entry.file_name().to_string_lossy().starts_with('.') {
-                        walk(&path, out);
-                    }
-                } else if path.extension().is_some_and(|e| e == "swift")
-                    && let Ok(time) = meta.modified()
-                {
-                    out.insert(path, (time, meta.len()));
-                }
-            }
+    /// Tells a server that watches nothing itself which files other programs changed since the last call.
+    fn outside_changes(&self) {
+        if !watches(self.language) {
+            return;
         }
         let mut watched = lock(&self.watched);
-        let mut now = HashMap::new();
-        walk(&watched.0, &mut now);
-        let first = watched.1.is_empty();
-        let changes: Vec<Value> = now
-            .iter()
-            .filter(|(p, v)| watched.1.get(*p) != Some(v))
-            .map(|(p, _)| (p, 2))
-            .chain(
-                watched
-                    .1
-                    .keys()
-                    .filter(|p| !now.contains_key(*p))
-                    .map(|p| (p, 3)),
-            )
-            .map(|(p, kind)| obj(vec![("uri", s(&uri(p))), ("type", number(kind))]))
-            .collect();
-        watched.1 = now;
-        if !first && !changes.is_empty() {
-            let _ = self.notify(
+        let now = stamps(&watched.0, self.language);
+        let changes = changed_files(&watched.1, &now);
+        if !changes.is_empty() {
+            let new_or_gone = now.len() != watched.1.len()
+                || now.keys().any(|path| !watched.1.contains_key(path));
+            // Before the message: its answer may come at once.
+            if self.language == lang::Lang::Swift
+                || self.language == lang::Lang::Python && new_or_gone
+            {
+                lock(&self.state).index_expected = Some(Instant::now());
+            }
+            let told = self.notify(
                 "workspace/didChangeWatchedFiles",
                 obj(vec![("changes", array(changes))]),
             );
-            lock(&self.state).index_expected = Some(Instant::now());
+            if told.is_err() {
+                // The old stamps stay, so the next call reports the same changes.
+                return;
+            }
+            if self.language == lang::Lang::Go {
+                if new_go_package(&watched.1, &now) {
+                    self.reload_folder(&watched.0);
+                }
+                self.apply_watched(&now);
+            }
+        }
+        watched.1 = now;
+    }
+    /// gopls 0.25 does not look for packages in a folder that it did not know. Taken out and put in
+    /// again, the project is loaded anew inside gopls, and the next request waits for that (0.1 s; 1.4 s
+    /// with 1,500 packages, measured).
+    fn reload_folder(&self, root: &Path) {
+        let folders = || array(vec![folder(root)]);
+        let _ = self.notify(
+            "workspace/didChangeWorkspaceFolders",
+            obj(vec![(
+                "event",
+                obj(vec![("added", folders()), ("removed", folders())]),
+            )]),
+        );
+    }
+    /// gopls 0.25 puts such a message aside for a moment and would answer from the old text; any
+    /// event of an editor makes it take the changes in first (`didModifyFiles` in its
+    /// internal/server/text_synchronization.go).
+    fn apply_watched(&self, files: &Stamps) {
+        let docs = lock(&self.docs);
+        if let Some(path) = docs.keys().next() {
+            self.saved(path);
+            return;
+        }
+        let source = files
+            .keys()
+            .filter(|path| path.extension().is_some_and(|ext| ext == "go"))
+            // Not a link: it can lead out of the project or to a device that never ends.
+            .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()))
+            .find_map(|path| Some((path, std::fs::read_to_string(path).ok()?)));
+        if let Some((path, text)) = source {
+            let uri = s(&uri(path));
+            let _ = self.notify(
+                "textDocument/didOpen",
+                obj(vec![(
+                    "textDocument",
+                    obj(vec![
+                        ("uri", uri.clone()),
+                        ("languageId", s(self.language.language_id(path))),
+                        ("version", number(1)),
+                        ("text", s(&text)),
+                    ]),
+                )]),
+            );
+            let _ = self.notify(
+                "textDocument/didClose",
+                obj(vec![("textDocument", obj(vec![("uri", uri)]))]),
+            );
         }
     }
     pub fn wait_loaded(&self, deadline: Instant) -> Result<(), String> {
-        if self.language == lang::Lang::Swift {
-            self.swift_changes();
-        }
+        self.outside_changes();
         let python = self.language == lang::Lang::Python;
         let kotlin = self.language == lang::Lang::Kotlin;
         if self.language != lang::Lang::Rust && !python && !kotlin && !self.index_required {
@@ -982,8 +1201,13 @@ impl Client {
                     return Ok(());
                 }
             }
+            let listing = python
+                && st
+                    .index_expected
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
             // ponytail: Python falls back to 5 s after start if the log line never comes
             if !self.index_required
+                && !listing
                 && (st.quiescent && st.health != "error"
                     || python && self.spawned.elapsed() > Duration::from_secs(5))
             {
@@ -1099,6 +1323,10 @@ impl Client {
         Err(Error::Timeout)
     }
     pub fn status_text(&self) -> String {
+        let stalled = self.out.stalled().as_secs();
+        if stalled >= 5 {
+            return format!("not reading its input for {stalled} s");
+        }
         let st = lock(&self.state);
         if !st.message.is_empty() {
             st.message.clone()
@@ -1294,20 +1522,43 @@ mod tests {
     }
     #[test]
     fn configuration_reply() {
-        let params = json::parse(r#"{"items":[{"section":"gopls"},{"section":"other"}]}"#).unwrap();
-        let result = server_reply(
-            lang::Lang::Go,
-            "workspace/configuration",
-            Some(&params),
-            Path::new("."),
-        );
+        let params = json::parse(
+            r#"{"items":[{"section":"gopls"},{"section":"other"},{"section":"python"}]}"#,
+        )
+        .unwrap();
+        let reply = |python| {
+            let method = "workspace/configuration";
+            server_reply(method, Some(&params), Path::new("."), python)
+        };
+        let gopls = || obj(vec![("symbolScope", s("workspace"))]);
         assert_eq!(
-            result,
-            Ok(array(vec![
-                obj(vec![("symbolScope", s("workspace"))]),
-                Value::Null
-            ]))
+            reply(None),
+            Ok(array(vec![gopls(), Value::Null, Value::Null]))
         );
+        let python = obj(vec![("pythonPath", s("/bin/tocapu"))]);
+        assert_eq!(
+            reply(Some(Path::new("/bin/tocapu"))),
+            Ok(array(vec![gopls(), Value::Null, python]))
+        );
+    }
+    #[test]
+    fn a_new_go_file_can_be_a_new_package() {
+        let time = std::time::SystemTime::UNIX_EPOCH;
+        let stamps = |files: &[(&str, u64)]| -> Stamps {
+            files
+                .iter()
+                .map(|(name, len)| (PathBuf::from(name), (time, *len)))
+                .collect()
+        };
+        let before = stamps(&[("a/a.go", 5), ("b/b.go", 0)]);
+        for (now, new) in [
+            (stamps(&[("a/a.go", 9), ("b/b.go", 0)]), false),
+            (stamps(&[("a/a.go", 5)]), false),
+            (stamps(&[("a/a.go", 5), ("b/b.go", 7)]), true),
+            (stamps(&[("a/a.go", 5), ("c/c.go", 7)]), true),
+        ] {
+            assert_eq!(new_go_package(&before, &now), new, "{now:?}");
+        }
     }
     #[test]
     fn flycheck_progress() {
@@ -1338,6 +1589,42 @@ mod tests {
             &mut tokens,
         );
         assert_eq!(state, Flycheck::Running);
+    }
+    #[test]
+    fn files_changed_by_others_are_found() {
+        let root = std::env::temp_dir().join(format!("tocapu-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["sub", "vendor", ".git"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+        for name in ["go.mod", "same.go", "sub/changed.go", "gone.go", "a.py"] {
+            write(name, "1");
+        }
+        let go = lang::Lang::Go;
+        let before = stamps(&root, go);
+        assert_eq!(before.len(), 4);
+        assert!(changed_files(&before, &stamps(&root, go)).is_empty());
+        write("sub/changed.go", "longer");
+        write("sub/new.go", "1");
+        write("vendor/new.go", "1");
+        write(".git/new.go", "1");
+        write("b.py", "1");
+        std::fs::remove_file(root.join("gone.go")).unwrap();
+        let mut found: Vec<_> = changed_files(&before, &stamps(&root, go))
+            .iter()
+            .map(|change| {
+                let uri = change.str_at("uri").unwrap();
+                let name = uri.rsplit('/').next().unwrap().to_string();
+                (name, change.get("type").and_then(id_number).unwrap())
+            })
+            .collect();
+        found.sort();
+        let expected = [("changed.go", 2), ("gone.go", 3), ("new.go", 1)];
+        assert_eq!(found, expected.map(|(name, kind)| (name.to_string(), kind)));
+        assert_eq!(stamps(&root, lang::Lang::Python).len(), 2);
+        assert!(stamps(&root, lang::Lang::Rust).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn loading_text() {
@@ -1375,6 +1662,86 @@ mod tests {
     #[test]
     fn uri_encoding() {
         assert!(uri(Path::new("/tmp/é space.rs")).ends_with("/tmp/%C3%A9%20space.rs"));
+    }
+    /// A server's input that takes nothing until the test lets it.
+    struct Gate(mpsc::Receiver<()>, Arc<Mutex<Vec<u8>>>);
+    impl Write for Gate {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.recv().map_err(|_| io::ErrorKind::BrokenPipe)?;
+            lock(&self.1).extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    #[test]
+    fn a_server_that_does_not_read_holds_up_no_sender() {
+        let (open, gate) = mpsc::channel();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let pending: Arc<Mutex<Pending>> = Arc::default();
+        let dead = Arc::new(AtomicBool::new(false));
+        let out = Outbox::new(Gate(gate, written.clone()), pending.clone(), dead.clone());
+        assert_eq!(out.stalled(), Duration::ZERO);
+        let big = "x".repeat(1_000_000);
+        let (tx, done) = mpsc::channel();
+        let sender = out.clone();
+        std::thread::spawn(move || {
+            for text in [big.as_str(), "second", "third"] {
+                sender.send(&s(text)).unwrap();
+            }
+            tx.send(()).unwrap();
+        });
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("send waited for the server");
+        until("the stall is not seen", || !out.stalled().is_zero());
+        assert!(matches!(
+            out.send(&s(&"x".repeat(QUEUE_LIMIT))),
+            Err(Error::Other(_))
+        ));
+
+        // Once it reads again, everything arrives, whole and in order.
+        for _ in 0..200 {
+            open.send(()).unwrap();
+        }
+        until("the messages did not arrive", || {
+            lock(&written).ends_with(b"\"third\"") && out.stalled().is_zero()
+        });
+        until("the queue is not counted down", || {
+            out.waiting.load(Ordering::SeqCst) == 0
+        });
+        let bytes = lock(&written).clone();
+        let mut input = bytes.as_slice();
+        for length in [1_000_000, 6, 5] {
+            let Ok(Some(Value::Str(text))) = read_message(&mut input) else {
+                panic!("a message is broken");
+            };
+            assert_eq!(text.len(), length);
+        }
+
+        // Its input closes: calls in flight end, later ones are refused.
+        let (tx, answer) = mpsc::channel();
+        lock(&pending).insert(1, tx);
+        drop(open);
+        for _ in 0..200 {
+            let _ = out.send(&s("late"));
+        }
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(dead.load(Ordering::SeqCst));
+        until("a dead server is shown as stuck", || {
+            out.stalled().is_zero()
+        });
+        assert!(matches!(out.send(&s("later")), Err(Error::Stopped)));
     }
     #[test]
     fn framing() {
