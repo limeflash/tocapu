@@ -1047,10 +1047,14 @@ impl Client {
             {
                 lock(&self.state).index_expected = Some(Instant::now());
             }
-            let _ = self.notify(
+            let told = self.notify(
                 "workspace/didChangeWatchedFiles",
                 obj(vec![("changes", array(changes))]),
             );
+            if told.is_err() {
+                // The old stamps stay, so the next call reports the same changes.
+                return;
+            }
             if self.language == lang::Lang::Go {
                 self.apply_watched(&now);
             }
