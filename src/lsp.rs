@@ -1898,7 +1898,10 @@ impl Client {
         let mut changed = Vec::new();
         for path in paths {
             // A regular file below the root, at most 8 MB (tools::project_text); one
-            // that is gone was deleted by another program.
+            // that is gone was deleted by another program, and one that cannot be read
+            // now (replaced by a link, grown past the limit, not UTF-8 any more) is
+            // closed the same way, unread: the server's copy is stale, and an error here
+            // would fail every later call of the session because of that one file.
             let read = if std::fs::symlink_metadata(&path)
                 .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
             {
@@ -1928,8 +1931,7 @@ impl Client {
                         changed.push(path);
                     }
                 }
-                Some(Err(why)) => return Err(Error::Other(why)),
-                None => {
+                Some(Err(_)) | None => {
                     self.notify(
                         "textDocument/didClose",
                         obj(vec![("textDocument", obj(vec![("uri", s(&uri(&path)))]))]),
@@ -2679,5 +2681,108 @@ mod tests {
         let mut r = BufReader::new(Chunks(data));
         assert!(matches!(read_message(&mut r), Ok(Some(Value::Obj(_)))));
         assert!(matches!(read_message(&mut r), Ok(Some(Value::Null))));
+    }
+    /// A server for a test: answers `initialize`, keeps the rest to itself.
+    #[cfg(unix)]
+    fn fake_server(dir: &Path) -> lang::ServerCommand {
+        let script = dir.join("server.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+cr=$(printf '\r')
+while IFS= read -r line; do
+  line=${line%"$cr"}
+  case "$line" in
+    Content-Length:*) len=${line#Content-Length: } ;;
+    "") break ;;
+  esac
+done
+body=$(dd bs=1 count="$len" 2>/dev/null)
+case "$body" in
+  *'"initialize"'*)
+    id=${body#*\"id\":}
+    id=${id%%,*}
+    reply="{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{}}}"
+    printf 'Content-Length: %d\r\n\r\n%s' "${#reply}" "$reply"
+    ;;
+esac
+cat > /dev/null
+"#,
+        )
+        .unwrap();
+        lang::ServerCommand {
+            program: PathBuf::from("/bin/sh"),
+            args: vec![script.to_string_lossy().into_owned()],
+            tsserver: None,
+            env: vec![],
+        }
+    }
+    /// An open document that cannot be read any more is closed in the server like a
+    /// deleted one, and the session goes on: a change to another document is still told.
+    #[cfg(unix)]
+    #[test]
+    fn a_document_that_cannot_be_read_is_closed_and_the_session_goes_on() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("proj");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let client = Client::start(
+            &root,
+            &home,
+            lang::Lang::Rust,
+            Instant::now() + Duration::from_secs(20),
+            fake_server(&dir),
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let a = root.join("a.rs");
+        let b = root.join("b.rs");
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        std::fs::write(&b, "fn b() {}\n").unwrap();
+        assert!(client.open(&a, "fn a() {}\n").unwrap());
+        assert!(client.open(&b, "fn b() {}\n").unwrap());
+        assert_eq!(lock(&client.docs).len(), 2);
+        // Replaced by a link: not read; closed, and the change to `b` still told.
+        std::fs::remove_file(&a).unwrap();
+        std::os::unix::fs::symlink(root.join("b.rs"), &a).unwrap();
+        std::fs::write(&b, "fn b() { println!(\"x\"); }\n").unwrap();
+        let changed = client.sync_open().unwrap();
+        assert_eq!(changed, vec![b.clone()]);
+        {
+            let docs = lock(&client.docs);
+            assert!(!docs.contains_key(&a), "{docs:?}");
+            assert_eq!(docs[&b].1, "fn b() { println!(\"x\"); }\n");
+        }
+        assert!(!lock(&client.state).symbols_at.contains_key(&a));
+        // Grown past the limit, and not UTF-8 any more: the same, every time.
+        std::fs::remove_file(&a).unwrap();
+        for (i, content) in [
+            vec![b' '; crate::tools::READ_LIMIT as usize + 1],
+            vec![0xff, 0xfe, b'\n'],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            std::fs::write(&a, &content).unwrap();
+            let text = String::from_utf8_lossy(&content).into_owned();
+            assert!(client.open(&a, &text).unwrap());
+            let next = format!("fn b() {{ println!(\"{i}\"); }}\n");
+            std::fs::write(&b, &next).unwrap();
+            let changed = client.sync_open().unwrap();
+            assert_eq!(changed, vec![b.clone()]);
+            assert_eq!(lock(&client.docs)[&b].1, next);
+            assert!(!lock(&client.docs).contains_key(&a));
+        }
+        // Deleted: closed, as before.
+        std::fs::remove_file(&b).unwrap();
+        assert_eq!(client.sync_open().unwrap(), Vec::<PathBuf>::new());
+        assert!(lock(&client.docs).is_empty());
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

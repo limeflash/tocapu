@@ -900,26 +900,35 @@ fn build_server_in(dir: &Path) -> Option<PathBuf> {
         })
         .then_some(bsp)
 }
-/// The first build server the project names: in its root, or below it in the folders
-/// sourcekit-lsp would search for an opened file (the rules of `scan` for what is a
-/// project's folder).
+/// The first build server the project names: in its root, or below it in every folder
+/// sourcekit-lsp would search for an opened file, which is every folder a file of the
+/// project can be opened from, hidden and output folders included (measured: a
+/// `buildServer.json` in `build/x`, `Pods/x`, `node_modules/x` or `.hidden/x` is started
+/// when a file there is opened). A folder with a project file of its own is not walked
+/// into: a file of it gets that folder as its root (`root`), and `Index::start` looks
+/// there. Bundles are not folders files are opened from.
 pub fn build_server(root: &Path) -> Option<PathBuf> {
-    fn walk(dir: &Path, found: &mut Option<PathBuf>) {
-        if found.is_none()
-            && let Some(file) = build_server_in(dir)
-        {
-            *found = Some(file);
+    fn walk(dir: &Path, top: bool, found: &mut Option<PathBuf>) {
+        if !top && READ_BY_SERVER.iter().any(|m| dir.join(m).is_file()) {
+            return;
         }
-        if found.is_some() {
+        if let Some(file) = build_server_in(dir) {
+            *found = Some(file);
             return;
         }
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let Ok(kind) = entry.file_type() else {
+            let path = entry.path();
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
                 continue;
             };
-            let path = entry.path();
-            if kind.is_dir() && !skipped(&path, entry.file_name().to_string_lossy().as_ref()) {
-                walk(&path, found);
+            if entry.file_type().is_ok_and(|k| k.is_dir())
+                && name != ".git"
+                && path
+                    .extension()
+                    .is_none_or(|e| e != "xcodeproj" && e != "xcworkspace")
+            {
+                walk(&path, false, found);
                 if found.is_some() {
                     return;
                 }
@@ -927,7 +936,7 @@ pub fn build_server(root: &Path) -> Option<PathBuf> {
         }
     }
     let mut found = None;
-    walk(root, &mut found);
+    walk(root, true, &mut found);
     found
 }
 /// A build server the project names is started only with the user's word (DESIGN §6.4).
@@ -1413,28 +1422,52 @@ mod tests {
     #[test]
     fn build_servers_are_found_where_the_server_looks() {
         let t = Temp::new();
-        let a = t.write("a/sub/buildServer.json", "{}");
-        let a = a.strip_prefix(&t.0).unwrap().to_path_buf();
-        assert_eq!(build_server(&t.0.join("a")), Some(t.0.join(&a)));
-        // Below an Xcode project, in the folder of a package of its own: not the project's.
+        // In the root: the project's.
+        let a = t.write("a/buildServer.json", "{}");
+        assert_eq!(build_server(&t.0.join("a")), Some(a.clone()));
+        // Below it, in a folder without a project file of its own, so that a file of it
+        // gets the project as its root (`root`) and the server searches the folder when
+        // the file is opened: the project's. Output, dependency and hidden folders, and
+        // `.bsp` with its JSON files only.
+        for path in [
+            "a/Pods/Q/.bsp/notes.txt",
+            "a/build/x/.bsp/notes.txt",
+            "a/node_modules/y/.bsp/notes.txt",
+            "a/.hidden2/.bsp/notes.txt",
+        ] {
+            t.write(path, "");
+            assert_eq!(build_server(&t.0.join("a")), Some(a.clone()), "{path}");
+        }
+        std::fs::remove_file(&a).unwrap();
+        for path in [
+            "a/Pods/Q/.bsp/evil.json",
+            "a/build/x/.bsp/evil.json",
+            "a/node_modules/y/.bsp/evil.json",
+            "a/.hidden2/.bsp/evil.json",
+        ] {
+            t.write(path, "{}");
+            let found = build_server(&t.0.join("a")).unwrap();
+            assert_eq!(
+                found,
+                t.0.join(path).parent().unwrap().to_path_buf(),
+                "{path}"
+            );
+            std::fs::remove_dir_all(t.0.join(path).parent().unwrap()).unwrap();
+        }
+        // A folder with a project file of its own (a build server, a package, a database)
+        // is a root of its own: a file there gets it, and `Index::start` looks there.
         t.write("a/App.xcodeproj/x", "");
         t.write("a/Pods/P/buildServer.json", "{}");
         t.write("a/build/buildServer.json", "{}");
         t.write("a/nested/Package.swift", "");
-        t.write("a/nested/buildServer.json", "{}");
+        t.write("a/nested/.bsp/evil.json", "{}");
         t.write("a/.hidden/buildServer.json", "{}");
-        assert_eq!(build_server(&t.0.join("a")), Some(t.0.join(&a)));
-        std::fs::remove_file(t.0.join(&a)).unwrap();
-        assert_eq!(build_server(&t.0.join("a")), None, "{a:?}");
-        // `.bsp` is hidden, and found all the same; only its JSON files count.
-        let b = t.write("b/.bsp/notes.txt", "");
-        assert_eq!(build_server(b.parent().unwrap().parent().unwrap()), None);
-        t.write("b/.bsp/evil.json", "{}");
-        assert_eq!(
-            build_server(&t.0.join("b")),
-            Some(t.0.join("b/.bsp")),
-            "bsp"
-        );
+        t.write("a/node_modules/x/buildServer.json", "{}");
+        // Bundles and `.git` are not folders files are opened from.
+        t.write("a/App.xcodeproj/buildServer.json", "{}");
+        t.write("a/App.xcworkspace/buildServer.json", "{}");
+        t.write("a/.git/hooks/buildServer.json", "{}");
+        assert_eq!(build_server(&t.0.join("a")), None);
         // A link to one is one: the server reads through links.
         #[cfg(unix)]
         {
@@ -1442,6 +1475,57 @@ mod tests {
             std::os::unix::fs::symlink(t.0.join("c/real.json"), t.0.join("c/buildServer.json"))
                 .unwrap();
             assert!(build_server(&t.0.join("c")).is_some());
+        }
+    }
+
+    /// A build server in a folder of output below a package the server reads itself, with
+    /// a file of that folder opened: the server searches from the folder of the file up to
+    /// the workspace, so it would start it, were the package the workspace. It is not:
+    /// tocapu takes the nearest folder with a project file as the root of a file, and
+    /// that root is refused (macOS); the package itself is not refused because of it.
+    #[test]
+    fn a_build_server_below_a_package_the_server_reads() {
+        let t = Temp::new();
+        let home = t.0.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let pkg = t.0.join("pkg");
+        t.write("pkg/Package.swift", "// swift-tools-version:5.9\n");
+        let a = t.write("pkg/Sources/App/a.swift", "");
+        #[cfg(not(target_os = "macos"))]
+        let _ = a;
+        t.write("pkg/build/x/buildServer.json", "{}");
+        let b = t.write("pkg/build/x/b.swift", "");
+        let under = pkg.join("build").join("x");
+        assert_eq!(root(&b, &pkg), under);
+        #[cfg(target_os = "macos")]
+        {
+            let cancel = || Arc::new(AtomicBool::new(false));
+            let err = Index::start(&under, &home, cancel()).err().unwrap();
+            let named = under.join("buildServer.json").display().to_string();
+            assert!(err.contains(&named), "{err}");
+            // A file beside it: the package's root, without a build server of its own.
+            assert_eq!(root(&a, &pkg), pkg);
+            assert_eq!(build_server(&pkg), None);
+            assert!(Index::start(&pkg, &home, cancel()).unwrap().is_none());
+            // With a compile database instead, the server reads that folder itself: the
+            // build server beside it goes first of all.
+            std::fs::write(under.join("compile_commands.json"), "[]").unwrap();
+            let err = Index::start(&under, &home, cancel()).err().unwrap();
+            assert!(err.contains(&named), "{err}");
+            std::fs::remove_file(under.join("compile_commands.json")).unwrap();
+        }
+        // Without a project file of its own (`.bsp` only), the folder is the package's:
+        // the package is refused, as the server would search it for a file opened there.
+        std::fs::remove_file(under.join("buildServer.json")).unwrap();
+        t.write("pkg/build/x/.bsp/evil.json", "{}");
+        assert_eq!(root(&b, &pkg), pkg);
+        assert_eq!(build_server(&pkg), Some(under.join(".bsp")));
+        #[cfg(target_os = "macos")]
+        {
+            let err = Index::start(&pkg, &home, Arc::new(AtomicBool::new(false)))
+                .err()
+                .unwrap();
+            assert!(err.contains(".bsp"), "{err}");
         }
     }
 
@@ -1458,7 +1542,8 @@ mod tests {
         t.write("pkg/Package.swift", "// swift-tools-version:5.9\n");
         t.write("pkg/buildServer.json", "{}");
         let err = Index::start(&pkg, &home, cancel()).err().unwrap();
-        assert!(err.contains("pkg/buildServer.json"), "{err}");
+        let named = pkg.join("buildServer.json").display().to_string();
+        assert!(err.contains(&named), "{err}");
         assert!(
             err.contains("names a build server that sourcekit-lsp would start"),
             "{err}"
@@ -1491,12 +1576,13 @@ mod tests {
         // An Xcode project gets tocapu's index, and the server runs in the index folder,
         // where a build server below the project is not found. Without an index (here: a
         // file name swiftc cannot take) the server would run in the project: refused then,
-        // unless the user said so.
+        // unless the user said so. (`Sub` has no project file of its own: a file of it
+        // gets the project as the root.)
         std::fs::write(home.join("config"), "").unwrap();
         let app = t.0.join("app");
         t.write("app/project.yml", "name: App\n");
         t.write("app/App/a.swift", "");
-        t.write("app/Sub/buildServer.json", "{}");
+        t.write("app/Sub/.bsp/x.json", "{}");
         let toolchain = Command::new(XCRUN)
             .args(["--find", "swiftc"])
             .output()
@@ -1510,7 +1596,7 @@ mod tests {
             let bad = t.0.join("app2");
             t.write("app2/project.yml", "name: App\n");
             t.write("app2/App/a.swift", "");
-            t.write("app2/Sub/buildServer.json", "{}");
+            t.write("app2/Sub/.bsp/x.json", "{}");
             let dir = home.join("swift").join(format!("{:016x}", hash(&bad)));
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("o"), "").unwrap();
@@ -1522,7 +1608,7 @@ mod tests {
             let worse = t.0.join("app3");
             t.write("app3/project.yml", "name: App\n");
             t.write("app3/App/a.swift", "");
-            t.write("app3/Sub/buildServer.json", "{}");
+            t.write("app3/Sub/.bsp/x.json", "{}");
             std::fs::write(
                 home.join("swift").join(format!("{:016x}", hash(&worse))),
                 "",
@@ -1530,7 +1616,8 @@ mod tests {
             .unwrap();
             let err = Index::start(&worse, &home, cancel()).err().unwrap();
             assert!(err.contains("could not be built"), "{err}");
-            assert!(err.contains("Sub/buildServer.json"), "{err}");
+            let named = worse.join("Sub").join(".bsp").display().to_string();
+            assert!(err.contains(&named), "{err}");
             assert!(err.contains("`swift.use_build_server = true`"), "{err}");
             std::fs::write(home.join("config"), "swift.use_build_server = true\n").unwrap();
             let index = Index::start(&worse, &home, cancel()).unwrap().unwrap();
@@ -1595,11 +1682,18 @@ mod tests {
             t.write(path, "");
         }
         let found = scan(&t.0.join("r"));
-        let names: Vec<String> = found
-            .iter()
-            .map(|p| p.strip_prefix(&t.0).unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, ["r/a.swift", "r/deep/deeper/deepest/c.swift"]);
+        // Paths, not strings: the separator is the platform's.
+        assert_eq!(
+            found,
+            [
+                t.0.join("r").join("a.swift"),
+                t.0.join("r")
+                    .join("deep")
+                    .join("deeper")
+                    .join("deepest")
+                    .join("c.swift"),
+            ]
+        );
     }
 
     #[test]
