@@ -758,7 +758,7 @@ Opening a project with a language server is not a passive act, and the user shou
 | bash-language-server | `shellcheck`, which parses the open script and does not run it; **not verified** beyond the probes of §3.5 | none |
 
 - **Decision: there is no per-project trust prompt.** The agent that asks for a project's symbols is already building and testing that project. A daemon has no screen to ask on, and a prompt the agent could answer protects nothing. The table above is in the README, and each row has its switch. **Source:** Serena introduced "trusted projects" for the TypeScript case (S `CHANGELOG.md:29-33`).
-- **Resource limits:** at most 6 servers; no memory limit on servers in the first version (rust-analyzer and tsserver size themselves by the project); `tocapu status` shows each server's process id, root, state and age.
+- **Resource limits:** at most 6 servers; no memory limit on servers in the first version (rust-analyzer and tsserver size themselves by the project); `tocapu status` shows each server's process id, root, state and age. Files of the project that tocapu reads itself (a scan for names, a change to hand to a server, a project file, the text of a rename) are regular files, no links, below the canonical root once their own path is canonicalized, of at most 8 MB; anything else is refused or skipped without being read (`tools::project_text`).
 - **Logs** hold paths, server names, timings and servers' error output; never file content or tool arguments' `text`.
 
 ---

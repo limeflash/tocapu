@@ -96,6 +96,45 @@ pub(crate) fn inside_root(root: &Path, file: &Path) -> Option<String> {
         )
     }
 }
+/// The most that is read of a file of the project for tocapu's own purposes (a scan for a
+/// name, a change to tell a server, a project file): a source file is far below it, a
+/// data file of several GB named like one is not.
+pub(crate) const READ_LIMIT: u64 = 8_000_000;
+/// The text of a file of the project that tocapu reads for itself: a regular file (no
+/// link, which can lead out of the project or to a device that never ends), below `root`
+/// once both are canonicalized, at most `READ_LIMIT` bytes, UTF-8. `Err` says what rule
+/// it breaks; nothing is read then.
+pub(crate) fn project_text(root: &Path, path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let refuse = |what: String| format!("{} {what}; nothing was read", path.display());
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| refuse(format!("cannot be read ({e})")))?;
+    if !meta.file_type().is_file() {
+        return Err(refuse("is not a regular file".to_owned()));
+    }
+    if meta.len() > READ_LIMIT {
+        return Err(refuse("is larger than 8 MB".to_owned()));
+    }
+    let file = canonical(path).map_err(|e| refuse(format!("cannot be found ({e})")))?;
+    let root = canonical(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    if !contains(&root, &file) {
+        return Err(refuse(format!(
+            "is outside the project root {}",
+            root.display()
+        )));
+    }
+    // `take`: a file that grew since `symlink_metadata` is cut off, and refused below.
+    let mut text = String::new();
+    std::fs::File::open(&file)
+        .map_err(|e| refuse(format!("cannot be read ({e})")))?
+        .take(READ_LIMIT + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| refuse(format!("cannot be read ({e})")))?;
+    if text.len() as u64 > READ_LIMIT {
+        return Err(refuse("is larger than 8 MB".to_owned()));
+    }
+    Ok(text)
+}
 pub fn session_root(project: Option<PathBuf>) -> Result<PathBuf, String> {
     let path = project
         .or_else(|| std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from))
@@ -1566,7 +1605,8 @@ impl Tools {
             old,
             new,
             encoding,
-            |path| crate::edit::read_source(path).map(|(_, text)| text),
+            // A regular file below the root, at most 8 MB (tools::project_text).
+            |path| project_text(root, path),
         )
         .map_err(&refuse)?;
         let mut notes = Vec::new();
@@ -2022,7 +2062,7 @@ impl Tools {
         // A use of the old member name that was not edited is asked of the server first:
         // one whose definition the server gives is a use of another class's member.
         let uses = resolved_uses(
-            client, &scan.uses, declaring, &serving, selection, &encoding, deadline,
+            client, root, &scan.uses, declaring, &serving, selection, &encoding, deadline,
         );
         if !uses.is_empty() {
             notes.insert(0, format_possible_uses(&uses));
@@ -2939,12 +2979,11 @@ fn scan_names(
                 let file_name_here = file_name.is_some_and(|_| {
                     names || crate::php::FILE_NAME_EXTENSIONS.contains(&extension(&path).as_str())
                 });
-                if !(names || file_name_here)
-                    || !std::fs::metadata(&path).is_ok_and(|m| m.len() <= 8_000_000)
-                {
+                if !(names || file_name_here) {
                     continue;
                 }
-                let Ok(text) = std::fs::read_to_string(&path) else {
+                // A regular file below the root, at most 8 MB (tools::project_text).
+                let Ok(text) = project_text(root, &path) else {
                     continue;
                 };
                 let rel = relative(root, &path);
@@ -2998,8 +3037,10 @@ fn scan_names(
 /// one the server resolves is a use of another class's member and is left out, unless it
 /// resolves to the renamed symbol itself (a use the references missed). Bounded by
 /// `USES_ASKED` and `USES_BUDGET`; the ones not asked about are listed.
+#[allow(clippy::too_many_arguments)]
 fn resolved_uses(
     client: &Arc<Client>,
+    root: &Path,
     uses: &[UseSite],
     declaring: &Path,
     serving: &impl Fn(&Path) -> PathBuf,
@@ -3023,7 +3064,7 @@ fn resolved_uses(
         let text = match texts.entry(site.path.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(std::fs::read_to_string(&site.path).unwrap_or_default())
+                entry.insert(project_text(root, &site.path).unwrap_or_default())
             }
         };
         let Some(position) = crate::edit::byte_position(text, site.byte, encoding) else {
@@ -6350,6 +6391,58 @@ mod tests {
     impl Drop for Temp {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn project_files_are_read_as_regular_files_below_the_root() {
+        let t = Temp::new();
+        let root = t.0.join("project");
+        let outside = t.0.join("outside");
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("lib/a.php"), "<?php echo 1;").unwrap();
+        std::fs::write(outside.join("secret.php"), "<?php echo 2;").unwrap();
+        assert_eq!(
+            project_text(&root, &root.join("lib/a.php")).unwrap(),
+            "<?php echo 1;"
+        );
+        // Through `..` it is the same file.
+        assert!(project_text(&root, &root.join("lib/../lib/a.php")).is_ok());
+        // Outside the root, a folder, and a file that is not UTF-8.
+        let err = |p: &Path| project_text(&root, p).unwrap_err();
+        assert!(err(&outside.join("secret.php")).contains("outside the project root"));
+        assert!(err(&root.join("lib")).contains("not a regular file"));
+        std::fs::write(root.join("lib/binary.php"), [0xff, 0xfe, b'a']).unwrap();
+        assert!(err(&root.join("lib/binary.php")).contains("cannot be read"));
+        // A file past the limit is refused before anything of it is read.
+        let big = root.join("lib/big.php");
+        std::fs::write(&big, vec![b'a'; READ_LIMIT as usize + 1]).unwrap();
+        assert!(err(&big).contains("larger than 8 MB"));
+        std::fs::write(&big, "small again").unwrap();
+        assert_eq!(project_text(&root, &big).unwrap(), "small again");
+        // A link is not read, wherever it points: to a file of the project, to one outside,
+        // or to nothing. Neither is a link to a folder.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("lib/a.php"), root.join("lib/link.php")).unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.php"), root.join("lib/escape.php"))
+                .unwrap();
+            std::os::unix::fs::symlink(root.join("lib/gone.php"), root.join("lib/dangling.php"))
+                .unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("lib/elsewhere")).unwrap();
+            for name in ["link.php", "escape.php", "dangling.php", "elsewhere"] {
+                let why = err(&root.join("lib").join(name));
+                assert!(why.contains("nothing was read"), "{name}: {why}");
+                assert!(!why.contains("<?php"), "{name}: {why}");
+            }
+        }
+        // A root reached through a link is the same root.
+        #[cfg(unix)]
+        {
+            let link = t.0.join("project-link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            assert!(project_text(&link, &link.join("lib/a.php")).is_ok());
         }
     }
 

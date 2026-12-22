@@ -470,6 +470,8 @@ fn watched_file(language: lang::Lang, name: &str) -> bool {
     }
 }
 // ponytail: walks the project on each call; keep a watcher thread if a project is large enough to notice.
+/// Only regular files: a link (to a folder with thousands of files, to a device that never
+/// ends, to a file outside the project) is neither recorded nor read (`outside_changes`).
 fn stamps(root: &Path, language: lang::Lang) -> Stamps {
     fn walk(dir: &Path, language: lang::Lang, out: &mut Stamps) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -485,7 +487,8 @@ fn stamps(root: &Path, language: lang::Lang) -> Stamps {
                 if !skipped {
                     walk(&entry.path(), language, out);
                 }
-            } else if watched_file(language, &name)
+            } else if kind.is_file()
+                && watched_file(language, &name)
                 && let Ok(meta) = entry.metadata()
                 && let Ok(time) = meta.modified()
             {
@@ -1693,8 +1696,9 @@ impl Client {
                 // deleted it keeps in its answers (nothing clears its map of parsed files), so
                 // the server is started again before the next request (Tools::cross_file_client).
                 for (path, kind) in &changes {
+                    // A regular file below the root, at most 8 MB (tools::project_text).
                     if *kind != 3
-                        && let Ok(text) = std::fs::read_to_string(path)
+                        && let Ok(text) = crate::tools::project_text(&watched.0, path)
                     {
                         let _ = self.open(path, &text);
                     }
@@ -1715,7 +1719,7 @@ impl Client {
                     if new_go_package(&watched.1, &now) {
                         self.reload_folder(&watched.0);
                     }
-                    self.apply_watched(&now);
+                    self.apply_watched(&watched.0, &now);
                 }
             }
             if self.language == lang::Lang::Php {
@@ -1741,7 +1745,7 @@ impl Client {
     /// gopls 0.25 puts such a message aside for a moment and would answer from the old text; any
     /// event of an editor makes it take the changes in first (`didModifyFiles` in its
     /// internal/server/text_synchronization.go).
-    fn apply_watched(&self, files: &Stamps) {
+    fn apply_watched(&self, root: &Path, files: &Stamps) {
         let docs = lock(&self.docs);
         if let Some(path) = docs.keys().next() {
             self.saved(path);
@@ -1751,8 +1755,8 @@ impl Client {
             .keys()
             .filter(|path| path.extension().is_some_and(|ext| ext == "go"))
             // Not a link: it can lead out of the project or to a device that never ends.
-            .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()))
-            .find_map(|path| Some((path, std::fs::read_to_string(path).ok()?)));
+            // A regular file below the root, at most 8 MB (tools::project_text).
+            .find_map(|path| Some((path, crate::tools::project_text(root, path).ok()?)));
         if let Some((path, text)) = source {
             let uri = s(&uri(path));
             let _ = self.notify(
@@ -1871,10 +1875,20 @@ impl Client {
     pub fn sync_open(&self) -> Result<Vec<PathBuf>, Error> {
         let mut docs = lock(&self.docs);
         let paths: Vec<_> = docs.keys().cloned().collect();
+        let root = lock(&self.watched).0.clone();
         let mut changed = Vec::new();
         for path in paths {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
+            // A regular file below the root, at most 8 MB (tools::project_text); one
+            // that is gone was deleted by another program.
+            let read = if std::fs::symlink_metadata(&path)
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                None
+            } else {
+                Some(crate::tools::project_text(&root, &path))
+            };
+            match read {
+                Some(Ok(text)) => {
                     if let Some((version, old, _, sent_at)) = docs.get_mut(&path)
                         && *old != text
                     {
@@ -1895,7 +1909,8 @@ impl Client {
                         changed.push(path);
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Some(Err(why)) => return Err(Error::Other(why)),
+                None => {
                     self.notify(
                         "textDocument/didClose",
                         obj(vec![("textDocument", obj(vec![("uri", s(&uri(&path)))]))]),
@@ -1904,7 +1919,6 @@ impl Client {
                     lock(&self.state).symbols_at.remove(&path);
                     self.definitions_changed(None, Instant::now());
                 }
-                Err(e) => return Err(Error::Other(e.to_string())),
             }
         }
         drop(docs);
@@ -2274,6 +2288,16 @@ mod tests {
         assert_ne!(after[&dir.join("sub/b.php")], php[&dir.join("sub/b.php")]);
         assert!(after.contains_key(&dir.join("sub/e.php")));
         assert!(!after.contains_key(&dir.join("a.php")));
+        // A link is no file of the project, whatever it points to: it is not told of.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("sub/e.php"), dir.join("sub/link.php")).unwrap();
+            std::os::unix::fs::symlink("/dev/zero", dir.join("sub/device.php")).unwrap();
+            let with_links = stamps(&dir, lang::Lang::Php);
+            assert!(!with_links.contains_key(&dir.join("sub/link.php")));
+            assert!(!with_links.contains_key(&dir.join("sub/device.php")));
+            assert_eq!(with_links.len(), after.len());
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
