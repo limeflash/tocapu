@@ -6,7 +6,7 @@
 //! project without a `.venv` the `python3` of the user's PATH answers, as it would without this; only that
 //! Windows does not get to look for it in the project, its current directory.
 use crate::json::{self, Value};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// Names the project's environment, which need not exist.
@@ -22,7 +22,12 @@ pub fn run(dir: &Path, args: &[OsString]) -> i32 {
     });
     if program.exists() {
         let code = args.last().map(|code| code.to_string_lossy());
-        return match code.and_then(|code| answer(dir, &code)) {
+        // `-I` leaves the environment out, as in Python.
+        let own = (!args.iter().any(|arg| arg == "-I"))
+            .then(|| std::env::var_os("PYTHONPATH"))
+            .flatten()
+            .unwrap_or_default();
+        return match code.and_then(|code| answer(dir, &code, &own)) {
             Some(answer) => {
                 print!("{answer}");
                 0
@@ -39,7 +44,7 @@ pub fn run(dir: &Path, args: &[OsString]) -> i32 {
 }
 
 /// The answer to basedpyright's code (`fullAccessHost.ts`), or nothing for code that is not known here.
-fn answer(dir: &Path, code: &str) -> Option<String> {
+fn answer(dir: &Path, code: &str, own: &OsStr) -> Option<String> {
     let config = std::fs::read_to_string(dir.join("pyvenv.cfg")).unwrap_or_default();
     let libs = libraries(dir);
     let version = version(&config).or_else(|| {
@@ -88,7 +93,9 @@ fn answer(dir: &Path, code: &str) -> Option<String> {
             paths.push(folder);
             paths.extend(linked);
         }
-        paths.retain(|path| path.is_dir());
+        // PYTHONPATH goes first. A relative entry would mean the project.
+        let own = std::env::split_paths(own).filter(|path| path.is_absolute());
+        paths = own.chain(paths).filter(|path| path.is_dir()).collect();
         let mut seen = std::collections::HashSet::new();
         paths.retain(|path| seen.insert(path.clone()));
         Value::Obj(vec![
@@ -246,8 +253,9 @@ mod tests {
             )
             .unwrap();
         };
+        let none = OsStr::new("");
         let paths = || {
-            let value = json::parse(&answer(&venv, PATHS).unwrap()).unwrap();
+            let value = json::parse(&answer(&venv, PATHS, none).unwrap()).unwrap();
             assert_eq!(value.str_at("prefix"), Some(&*venv.to_string_lossy()));
             value
                 .get("path")
@@ -260,7 +268,7 @@ mod tests {
         let real = |p: &Path| std::fs::canonicalize(p).unwrap();
         config("version = 3.12.4\n");
         assert_eq!(
-            answer(&venv, VERSION).as_deref(),
+            answer(&venv, VERSION, none).as_deref(),
             Some(r#"[3,12,4,"final",0]"#)
         );
         assert_eq!(
@@ -269,19 +277,24 @@ mod tests {
         );
         config("version_info = 3.12.4.final.0\ninclude-system-site-packages = true\n");
         assert_eq!(
-            answer(&venv, VERSION).as_deref(),
+            answer(&venv, VERSION, none).as_deref(),
             Some(r#"[3,12,4,"final",0]"#)
         );
         assert_eq!(paths().last(), Some(&real(&base_lib.join("site-packages"))));
         // Without a word on the version the folder name tells it; Windows has none there.
         config("");
-        let version = answer(&venv, VERSION);
+        let version = answer(&venv, VERSION, none);
         assert_eq!(
             version.as_deref(),
             (!cfg!(windows)).then_some(r#"[3,12,0,"final",0]"#)
         );
         config("version = 3.12.4\n");
-        assert_eq!(answer(&venv, "print(1)"), None);
+        assert_eq!(answer(&venv, "print(1)", none), None);
+        let own = std::env::join_paths([Path::new("src"), &home]).unwrap();
+        let text = answer(&venv, PATHS, &own).unwrap();
+        let value = json::parse(&text).unwrap();
+        let first = &value.get("path").and_then(Value::as_array).unwrap()[0];
+        assert_eq!(first.as_str(), Some(&*home.to_string_lossy()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,5 +1,7 @@
 // Loaded by Node before a language server (`--require`, src/lang.rs). A tsconfig.json can name modules
 // that the server loads and runs; only code from where the servers are installed may be loaded here.
+// `import()` does not pass here: the servers load what a project names with `require` only (checked in
+// TypeScript 6.0, typescript-language-server 6.1, Vue tools 3.4).
 'use strict';
 const fs = require('fs');
 const path = require('path');

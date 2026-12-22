@@ -665,6 +665,7 @@ impl Client {
         language: lang::Lang,
         deadline: Instant,
         command: lang::ServerCommand,
+        stopping: &AtomicBool,
     ) -> Result<Arc<Self>, Error> {
         let mut hash = 0xcbf29ce484222325u64;
         for b in root.to_string_lossy().bytes() {
@@ -883,7 +884,8 @@ impl Client {
             ),
         ]);
         let timeout = deadline.saturating_duration_since(Instant::now());
-        let result = c.request("initialize", params, timeout)?;
+        // A server can take minutes to start; `tocapu stop` does not wait for that.
+        let result = c.request_unless(stopping, "initialize", params, timeout)?;
         *lock(&c.initialized) = spawned.elapsed();
         if let Some(enc) = result
             .get("capabilities")
@@ -923,6 +925,16 @@ impl Client {
         ]))
     }
     pub fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, Error> {
+        self.request_unless(&AtomicBool::new(false), method, params, timeout)
+    }
+    /// Gives up as soon as `stopping` is set.
+    fn request_unless(
+        &self,
+        stopping: &AtomicBool,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, Error> {
         if !self.alive() {
             return Err(Error::Stopped);
         }
@@ -939,7 +951,18 @@ impl Client {
             lock(&self.pending).remove(&id);
             return Err(e);
         }
-        match rx.recv_timeout(timeout) {
+        let end = Instant::now() + timeout;
+        let answer = loop {
+            let left = end.saturating_duration_since(Instant::now());
+            let answer = rx.recv_timeout(left.min(Duration::from_millis(100)));
+            if answer != Err(mpsc::RecvTimeoutError::Timeout)
+                || left.is_zero()
+                || stopping.load(Ordering::SeqCst)
+            {
+                break answer;
+            }
+        };
+        match answer {
             Ok(msg) => {
                 if let Some(err) = msg.get("error") {
                     let code = match err.get("code") {

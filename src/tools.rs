@@ -592,6 +592,7 @@ impl Tools {
                             language,
                             Instant::now() + Duration::from_secs(limit),
                             command,
+                            &shared.stopping,
                         )
                     });
                 if language == Lang::Vue
@@ -3744,6 +3745,7 @@ pub fn probe(file: &str, project: Option<PathBuf>, home: PathBuf) -> Result<(), 
         Lang::Rust,
         Instant::now() + Duration::from_secs(45),
         crate::lang::locate(Lang::Rust, &server, &root, &home)?,
+        &AtomicBool::new(false),
     )
     .map_err(|e| e.to_string())?;
     println!(

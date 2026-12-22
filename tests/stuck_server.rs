@@ -30,10 +30,13 @@ fn main() {
     // More than any pipe holds, so that the daemon's write to the stuck server cannot finish.
     let long = "// a line of a long file\n".repeat(40_000);
     let stuck = project(&dir, "stuck", &format!("{long}fn total() {{}}\n"));
+    let silent = project(&dir, "silent", "fn total() {}\n");
     let works = project(&dir, "works", "fn total() {}\n");
 
     let mut first = Front::start(&stuck, &home);
     let mut second = Front::start(&works, &home);
+    let mut third = Front::start(&silent, &home);
+    third.call("insert", INSERT);
     first.call("insert", INSERT);
     // The first edit now holds its lock and waits for a server that reads nothing.
     let start = Instant::now();
@@ -59,12 +62,23 @@ fn main() {
         .expect("the edit on the stuck server never ended");
     assert!(answer.contains("\"isError\":true"), "{answer}");
 
+    let answer = third.answer();
+    assert!(answer.contains("\"isError\":true"), "{answer}");
+    // The silent server has a minute to start, of which some 15 s are left; `stop` does not wait for it.
+    let start = Instant::now();
     let out = tocapu(&["stop", "--home", &home.display().to_string()]);
     assert!(out.contains("daemon stopped"), "{out}");
-    // The servers are gone when `stop` returns, the stuck one too: it held this lock.
-    let mark = std::fs::File::open(stuck.join(MARK)).unwrap();
-    assert!(mark.try_lock().is_ok(), "the stuck server still runs");
-    drop((first, second, cleanup));
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+    // The servers are gone when `stop` returns: each held the lock of its project.
+    for project in [&stuck, &silent, &works] {
+        let mark = std::fs::File::open(project.join(MARK)).unwrap();
+        assert!(mark.try_lock().is_ok(), "{} still runs", project.display());
+    }
+    drop((first, second, third, cleanup));
     println!("test a_stuck_server_holds_up_no_other_project ... ok");
 }
 
@@ -81,7 +95,7 @@ fn status(home: &Path) -> String {
 }
 
 /// Knows `initialize` and one function, `total`, on the last line of `src/lib.rs`. In the project
-/// `stuck` it reads nothing after `initialize`.
+/// `stuck` it reads nothing after `initialize`; in `silent` it does not answer that.
 fn fake_server() {
     let mark = std::fs::File::open(MARK).unwrap();
     mark.lock().unwrap();
@@ -96,6 +110,10 @@ fn fake_server() {
             continue;
         };
         if message.contains("\"method\":\"initialize\"") {
+            if root.ends_with("silent") {
+                std::thread::sleep(Duration::from_secs(300));
+                return;
+            }
             answer(&id, r#""result":{"capabilities":{}}"#);
             write_message(
                 r#"{"jsonrpc":"2.0","method":"experimental/serverStatus","params":{"quiescent":true,"health":"ok"}}"#,
