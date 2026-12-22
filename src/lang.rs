@@ -412,6 +412,17 @@ pub fn locate(
         }
         // `dart language-server --protocol=lsp`; the SDK may be the one behind a `flutter` on PATH.
         Lang::Dart => {
+            // The server runs the plugins the project's analysis_options.yaml names (dart.rs).
+            if config_flag(home, "dart.use_project_plugins") != Some(true)
+                && let Some(found) = crate::dart::declared(root)
+            {
+                return Err(format!(
+                    "{} names {}, and the Dart analysis server would run it; nothing is started. For projects you trust, write `dart.use_project_plugins = true` in {}",
+                    found.file.display(),
+                    found.what,
+                    home.join("config").display()
+                ));
+            }
             args.push("language-server".into());
             args.push("--protocol=lsp".into());
             configured
@@ -512,6 +523,9 @@ pub fn locate(
         Lang::Python if config_flag(home, "python.use_project") != Some(true) => {
             vec![(crate::python::ENV, root.join(".venv").into())]
         }
+        // The server runs no `pub` command for the project (the hooks of a package are code
+        // too); a plain open did not run one in 3.14, measured.
+        Lang::Dart => vec![("DART_SERVER_DISABLE_PUB_COMMAND", "true".into())],
         _ => Vec::new(),
     };
     Ok(ServerCommand {
@@ -911,6 +925,61 @@ mod tests {
         assert!(!rustup_proxy(&dir.join("none"), &dir.join("none")));
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn the_projects_dart_plugins_need_the_users_word() {
+        let dir = temp("dart");
+        let config = dir.join("config");
+        std::fs::write(&config, "").unwrap();
+        let call = |root: &Path| locate(Lang::Dart, root, &dir, &dir);
+        // No plugins: the server is looked for as usual (found or not).
+        let plain = dir.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("pubspec.yaml"), "name: plain\n").unwrap();
+        std::fs::write(
+            plain.join("analysis_options.yaml"),
+            "include: package:flutter_lints/flutter.yaml\n",
+        )
+        .unwrap();
+        assert!(
+            !call(&plain)
+                .err()
+                .unwrap_or_default()
+                .contains("dart.use_project_plugins")
+        );
+        std::fs::write(
+            plain.join("analysis_options.yaml"),
+            "plugins:\n  custom_lint:\n    path: ../custom_lint\n",
+        )
+        .unwrap();
+        for extra in ["", "dart.use_project_plugins = false\n"] {
+            std::fs::write(&config, extra).unwrap();
+            let error = call(&plain).err().unwrap();
+            assert!(
+                error.contains("names the plugin `custom_lint` of the new plugin system"),
+                "{error}"
+            );
+            assert!(
+                error.contains("`dart.use_project_plugins = true`"),
+                "{error}"
+            );
+            assert!(error.contains(&config.display().to_string()), "{error}");
+        }
+        std::fs::write(&config, "dart.use_project_plugins = true\n").unwrap();
+        let error = call(&plain).err().unwrap_or_default();
+        assert!(!error.contains("dart.use_project_plugins"), "{error}");
+        // A project without plugins gets the server with `pub` off.
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        if let Ok(command) = call(&other) {
+            assert!(
+                command
+                    .env
+                    .iter()
+                    .any(|e| e.0 == "DART_SERVER_DISABLE_PUB_COMMAND" && e.1 == "true")
+            );
+        }
+    }
+
     #[test]
     fn the_projects_typescript_needs_the_users_word() {
         let dir = temp("ts");

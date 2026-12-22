@@ -1,5 +1,6 @@
 mod agents;
 mod daemon;
+mod dart;
 mod edit;
 #[allow(dead_code)]
 mod json;

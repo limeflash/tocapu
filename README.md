@@ -103,6 +103,7 @@ Three things a project brings are not run unless the config says so, for all pro
 | `typescript.use_project = true` | the project's own TypeScript, and the Vue plugins its `tsconfig.json` names (`vueCompilerOptions.plugins`); without it their types are missing |
 | `python.use_project = true` | the `python` of the project's `.venv`; without it tocapu reads the environment's files, and its libraries are found all the same |
 | `rust.use_project_toolchain = true` | a toolchain inside the project that `rust-toolchain.toml` names by `path`; without it Rust calls there are refused |
+| `dart.use_project_plugins = true` | the plugins the project's `analysis_options.yaml` names (`plugins:`, or the legacy `analyzer: plugins:`, directly or through `include:`), which the Dart analysis server runs, after fetching them from pub.dev or git when they are not paths; without it a project that names one is refused, as the server has no way to analyse without its plugins (a Flutter project with `custom_lint` needs the line) |
 | `swift.use_build_server = true` | the build server a Swift project names (`buildServer.json`, `.bsp/*.json`), which sourcekit-lsp starts without asking; without it tocapu answers from its own index, where the server finds none, or refuses when it has none |
 
 None of this is a sandbox for a repository you do not trust.

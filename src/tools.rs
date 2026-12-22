@@ -27,7 +27,7 @@ pub(crate) fn canonical(path: &Path) -> std::io::Result<PathBuf> {
     }
     Ok(p)
 }
-fn contains(root: &Path, file: &Path) -> bool {
+pub(crate) fn contains(root: &Path, file: &Path) -> bool {
     #[cfg(windows)]
     {
         let r = root.to_string_lossy().to_lowercase();
@@ -2803,7 +2803,7 @@ fn file_language(file: &Path) -> Result<Lang, String> {
     })
 }
 /// Folders that hold dependencies or output, never the project's own sources.
-const SKIP_DIRS: [&str; 12] = [
+pub(crate) const SKIP_DIRS: [&str; 12] = [
     ".git",
     "node_modules",
     "target",
