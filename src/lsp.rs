@@ -308,6 +308,12 @@ fn changed_files(before: &Stamps, now: &Stamps) -> Vec<Value> {
         .map(|(path, kind)| obj(vec![("uri", s(&uri(path))), ("type", number(kind))]))
         .collect()
 }
+/// Whether there can be a package that was not there before: a new file (its folder may have held only
+/// files for another system), or one that was still empty.
+fn new_go_package(before: &Stamps, now: &Stamps) -> bool {
+    now.iter()
+        .any(|(path, (_, len))| *len > 0 && before.get(path).is_none_or(|(_, len)| *len == 0))
+}
 
 fn relay_triples(params: &Value) -> Vec<(Value, String, Value)> {
     params
@@ -461,11 +467,12 @@ fn folder(root: &Path) -> Value {
         ),
     ])
 }
+/// `python` is the interpreter to give to basedpyright (see `python.rs`).
 fn server_reply(
-    _language: lang::Lang,
     method: &str,
     params: Option<&Value>,
     root: &Path,
+    python: Option<&Path>,
 ) -> Result<Value, ()> {
     match method {
         "workspace/configuration" => Ok(array(
@@ -474,12 +481,12 @@ fn server_reply(
                 .and_then(Value::as_array)
                 .unwrap_or(&[])
                 .iter()
-                .map(|item| {
-                    if item.str_at("section") == Some("gopls") {
-                        obj(vec![("symbolScope", s("workspace"))])
-                    } else {
-                        Value::Null
+                .map(|item| match (item.str_at("section"), python) {
+                    (Some("gopls"), _) => obj(vec![("symbolScope", s("workspace"))]),
+                    (Some("python"), Some(program)) => {
+                        obj(vec![("pythonPath", s(&program.to_string_lossy()))])
                     }
+                    _ => Value::Null,
                 })
                 .collect(),
         )),
@@ -499,16 +506,17 @@ fn reader(
     pending: Arc<Mutex<Pending>>,
     state: Arc<Mutex<State>>,
     dead: Arc<AtomicBool>,
-    context: (PathBuf, lang::Lang),
+    context: (PathBuf, lang::Lang, Option<PathBuf>),
     relay: Arc<Mutex<Option<Relay>>>,
 ) {
-    let (root, language) = context;
+    let (root, language, python) = context;
     let mut reader = BufReader::new(stdout);
     while let Ok(Some(msg)) = read_message(&mut reader) {
         if let Some(method) = msg.str_at("method") {
             if let Some(id) = msg.get("id") {
                 lock(&state).requests.insert(method.to_string());
-                let answer = match server_reply(language, method, msg.get("params"), &root) {
+                let answer = match server_reply(method, msg.get("params"), &root, python.as_deref())
+                {
                     Ok(v) => obj(vec![
                         ("jsonrpc", s("2.0")),
                         ("id", id.clone()),
@@ -673,6 +681,14 @@ impl Client {
             .map_err(|e| Error::Other(e.to_string()))?;
         let mut cmd = Command::new(&command.program);
         cmd.args(&command.args);
+        cmd.envs(command.env.iter().map(|(k, v)| (k, v)));
+        let python = command
+            .env
+            .iter()
+            .any(|(key, _)| *key == crate::python::ENV)
+            .then(crate::daemon::program)
+            .transpose()
+            .map_err(|e| Error::Other(e.to_string()))?;
         cmd.current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -715,7 +731,7 @@ impl Client {
                 root.to_path_buf(),
             );
             let relay = relay.clone();
-            std::thread::spawn(move || reader(stdout, o, p, s, d, (r, language), relay));
+            std::thread::spawn(move || reader(stdout, o, p, s, d, (r, language, python), relay));
         }
         let c = Arc::new(Self {
             language,
@@ -1056,10 +1072,26 @@ impl Client {
                 return;
             }
             if self.language == lang::Lang::Go {
+                if new_go_package(&watched.1, &now) {
+                    self.reload_folder(&watched.0);
+                }
                 self.apply_watched(&now);
             }
         }
         watched.1 = now;
+    }
+    /// gopls 0.25 does not look for packages in a folder that it did not know. Taken out and put in
+    /// again, the project is loaded anew inside gopls, and the next request waits for that (0.1 s; 1.4 s
+    /// with 1,500 packages, measured).
+    fn reload_folder(&self, root: &Path) {
+        let folders = || array(vec![folder(root)]);
+        let _ = self.notify(
+            "workspace/didChangeWorkspaceFolders",
+            obj(vec![(
+                "event",
+                obj(vec![("added", folders()), ("removed", folders())]),
+            )]),
+        );
     }
     /// gopls 0.25 puts such a message aside for a moment and would answer from the old text; any
     /// event of an editor makes it take the changes in first (`didModifyFiles` in its
@@ -1073,6 +1105,8 @@ impl Client {
         let source = files
             .keys()
             .filter(|path| path.extension().is_some_and(|ext| ext == "go"))
+            // Not a link: it can lead out of the project or to a device that never ends.
+            .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()))
             .find_map(|path| Some((path, std::fs::read_to_string(path).ok()?)));
         if let Some((path, text)) = source {
             let uri = s(&uri(path));
@@ -1462,20 +1496,43 @@ mod tests {
     }
     #[test]
     fn configuration_reply() {
-        let params = json::parse(r#"{"items":[{"section":"gopls"},{"section":"other"}]}"#).unwrap();
-        let result = server_reply(
-            lang::Lang::Go,
-            "workspace/configuration",
-            Some(&params),
-            Path::new("."),
-        );
+        let params = json::parse(
+            r#"{"items":[{"section":"gopls"},{"section":"other"},{"section":"python"}]}"#,
+        )
+        .unwrap();
+        let reply = |python| {
+            let method = "workspace/configuration";
+            server_reply(method, Some(&params), Path::new("."), python)
+        };
+        let gopls = || obj(vec![("symbolScope", s("workspace"))]);
         assert_eq!(
-            result,
-            Ok(array(vec![
-                obj(vec![("symbolScope", s("workspace"))]),
-                Value::Null
-            ]))
+            reply(None),
+            Ok(array(vec![gopls(), Value::Null, Value::Null]))
         );
+        let python = obj(vec![("pythonPath", s("/bin/tocapu"))]);
+        assert_eq!(
+            reply(Some(Path::new("/bin/tocapu"))),
+            Ok(array(vec![gopls(), Value::Null, python]))
+        );
+    }
+    #[test]
+    fn a_new_go_file_can_be_a_new_package() {
+        let time = std::time::SystemTime::UNIX_EPOCH;
+        let stamps = |files: &[(&str, u64)]| -> Stamps {
+            files
+                .iter()
+                .map(|(name, len)| (PathBuf::from(name), (time, *len)))
+                .collect()
+        };
+        let before = stamps(&[("a/a.go", 5), ("b/b.go", 0)]);
+        for (now, new) in [
+            (stamps(&[("a/a.go", 9), ("b/b.go", 0)]), false),
+            (stamps(&[("a/a.go", 5)]), false),
+            (stamps(&[("a/a.go", 5), ("b/b.go", 7)]), true),
+            (stamps(&[("a/a.go", 5), ("c/c.go", 7)]), true),
+        ] {
+            assert_eq!(new_go_package(&before, &now), new, "{now:?}");
+        }
     }
     #[test]
     fn flycheck_progress() {

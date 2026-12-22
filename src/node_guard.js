@@ -1,0 +1,29 @@
+// Loaded by Node before a language server (`--require`, src/lang.rs). A tsconfig.json can name modules
+// that the server loads and runs; only code of the server's own installation may be loaded here.
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { Module } = require('module');
+
+const real = (file) => {
+    try {
+        file = fs.realpathSync.native(file);
+    } catch {
+        file = path.resolve(file);
+    }
+    return process.platform === 'win32' ? file.toLowerCase() : file;
+};
+const roots = (process.env.TOCAPU_NODE_ROOTS || '')
+    .split(path.delimiter)
+    .filter(Boolean)
+    .map((root) => real(root) + path.sep);
+const load = Module.prototype.load;
+Module.prototype.load = function (file) {
+    // Node only parses a .json file.
+    if (path.extname(file) !== '.json' && !roots.some((root) => real(file).startsWith(root))) {
+        throw new Error(
+            `tocapu does not load ${file}: it is not part of the language server. For projects you trust, write "typescript.use_project = true" in the config of tocapu`,
+        );
+    }
+    return load.apply(this, arguments);
+};

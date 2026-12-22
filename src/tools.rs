@@ -270,44 +270,55 @@ fn recovery(failures: &[Instant], now: Instant) -> Recovery {
 /// not answer holds up its own file and no other project.
 #[derive(Default)]
 struct WriteLocks {
-    held: Mutex<Vec<PathBuf>>,
+    /// Who holds a lock or waits for one, in the order of arrival, and the last number given out.
+    /// The first of those that exclude each other holds it, so that new edits of single files cannot
+    /// keep a rename of the project waiting.
+    queue: Mutex<(Vec<(u64, PathBuf)>, u64)>,
     freed: std::sync::Condvar,
 }
 struct WriteGuard<'a> {
     locks: &'a WriteLocks,
-    path: PathBuf,
+    number: u64,
 }
 impl WriteLocks {
     fn acquire(&self, path: &Path, deadline: Instant) -> Result<WriteGuard<'_>, String> {
-        let mut held = lock(&self.held);
-        while held.iter().any(|h| contains(h, path) || contains(path, h)) {
+        let mut queue = lock(&self.queue);
+        queue.1 += 1;
+        let number = queue.1;
+        queue.0.push((number, path.to_path_buf()));
+        // From here on dropping it takes the place in the queue back.
+        let guard = WriteGuard {
+            locks: self,
+            number,
+        };
+        while queue
+            .0
+            .iter()
+            .take_while(|(other, _)| *other != number)
+            .any(|(_, other)| contains(other, path) || contains(path, other))
+        {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                drop(queue);
                 return Err(format!(
                     "another edit in {} is still running; nothing was changed; call again",
                     path.display()
                 ));
             }
-            held = self
+            queue = self
                 .freed
-                .wait_timeout(held, left)
+                .wait_timeout(queue, left)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
-        held.push(path.to_path_buf());
-        Ok(WriteGuard {
-            locks: self,
-            path: path.to_path_buf(),
-        })
+        Ok(guard)
     }
 }
 impl Drop for WriteGuard<'_> {
     fn drop(&mut self) {
-        let mut held = lock(&self.locks.held);
-        if let Some(i) = held.iter().position(|h| *h == self.path) {
-            held.swap_remove(i);
-        }
-        drop(held);
+        lock(&self.locks.queue)
+            .0
+            .retain(|(number, _)| *number != self.number);
         self.locks.freed.notify_all();
     }
 }
@@ -569,9 +580,10 @@ impl Tools {
             waiting = Some(start.clone());
             let shared = self.shared.clone();
             let thread_key = key.clone();
+            let session = self.root.clone().unwrap_or_else(|_| root.to_path_buf());
             let handle = std::thread::spawn(move || {
                 let limit = if language == Lang::Kotlin { 180 } else { 60 };
-                let result = crate::lang::locate(language, &thread_key.0, &shared.home)
+                let result = crate::lang::locate(language, &thread_key.0, &session, &shared.home)
                     .map_err(Error::Other)
                     .and_then(|command| {
                         Client::start(
@@ -3731,7 +3743,7 @@ pub fn probe(file: &str, project: Option<PathBuf>, home: PathBuf) -> Result<(), 
         &home,
         Lang::Rust,
         Instant::now() + Duration::from_secs(45),
-        crate::lang::locate(Lang::Rust, &server, &home)?,
+        crate::lang::locate(Lang::Rust, &server, &root, &home)?,
     )
     .map_err(|e| e.to_string())?;
     println!(
@@ -4400,7 +4412,31 @@ mod tests {
             drop(file);
             assert!(project.join().unwrap());
         });
-        assert!(lock(&locks.held).is_empty());
+        assert!(lock(&locks.queue).0.is_empty());
+    }
+
+    #[test]
+    fn a_waiting_rename_goes_before_later_edits() {
+        let locks = WriteLocks::default();
+        let soon = || Instant::now() + Duration::from_millis(50);
+        let first = locks.acquire(Path::new("/p/one.rs"), soon()).unwrap();
+        std::thread::scope(|s| {
+            let project = s.spawn(|| {
+                locks
+                    .acquire(Path::new("/p"), Instant::now() + Duration::from_secs(10))
+                    .is_ok()
+            });
+            while lock(&locks.queue).0.len() < 2 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // The file is free, but the rename came before.
+            assert!(locks.acquire(Path::new("/p/two.rs"), soon()).is_err());
+            assert!(locks.acquire(Path::new("/q/two.rs"), soon()).is_ok());
+            drop(first);
+            assert!(project.join().unwrap());
+        });
+        assert!(locks.acquire(Path::new("/p/two.rs"), soon()).is_ok());
+        assert!(lock(&locks.queue).0.is_empty());
     }
 
     #[test]

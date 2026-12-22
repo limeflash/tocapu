@@ -271,7 +271,7 @@ fn toml_edit(s: &str, agent: &str, entry: Option<&str>) -> String {
 }
 /// Replaces a file in one step. It keeps its permissions (these files can hold tokens), and a link
 /// stays a link: the file it leads to is the one that changes.
-fn write_file(path: &Path, data: &str) -> Result<(), String> {
+pub fn write_file(path: &Path, data: &str) -> Result<(), String> {
     let target = match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => crate::tools::canonical(path)
             .map_err(|e| format!("{} is a link that leads nowhere: {e}", path.display()))?,
@@ -581,7 +581,7 @@ pub fn doctor(user: &Path, home: &Path, write: bool) -> Result<(), String> {
     let root = std::env::current_dir().map_err(|e| e.to_string())?;
     let mut found = Vec::new();
     for l in lang::Lang::ALL {
-        match lang::locate(l, &root, home) {
+        match lang::locate(l, &root, &root, home) {
             Ok(cmd) => {
                 println!(
                     "{}: {} ({})",

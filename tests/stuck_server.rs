@@ -2,13 +2,15 @@
 //! The daemon is real; the language server is this same program (hence `harness = false`). It knows
 //! its part by a file in the project it is started in: on Windows the daemon is started through WMI
 //! and has nothing of this program's environment.
+mod common;
+use common::{Cleanup, Front, tocapu};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const MARK: &str = "fake-language-server";
+const INSERT: &str =
+    r#"{"name":"total","path":"src/lib.rs","where":"before","text":"fn added() {}"}"#;
 
 fn main() {
     if Path::new(MARK).is_file() {
@@ -32,7 +34,7 @@ fn main() {
 
     let mut first = Front::start(&stuck, &home);
     let mut second = Front::start(&works, &home);
-    first.insert();
+    first.call("insert", INSERT);
     // The first edit now holds its lock and waits for a server that reads nothing.
     let start = Instant::now();
     while !status(&home).contains("not reading its input") {
@@ -43,7 +45,7 @@ fn main() {
         );
         std::thread::sleep(Duration::from_millis(200));
     }
-    second.insert();
+    second.call("insert", INSERT);
     let answer = second
         .lines
         .recv_timeout(Duration::from_secs(20))
@@ -59,6 +61,9 @@ fn main() {
 
     let out = tocapu(&["stop", "--home", &home.display().to_string()]);
     assert!(out.contains("daemon stopped"), "{out}");
+    // The servers are gone when `stop` returns, the stuck one too: it held this lock.
+    let mark = std::fs::File::open(stuck.join(MARK)).unwrap();
+    assert!(mark.try_lock().is_ok(), "the stuck server still runs");
     drop((first, second, cleanup));
     println!("test a_stuck_server_holds_up_no_other_project ... ok");
 }
@@ -71,79 +76,15 @@ fn project(dir: &Path, name: &str, text: &str) -> PathBuf {
     std::fs::write(root.join(MARK), "").unwrap();
     root
 }
-fn tocapu(args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_tocapu"))
-        .args(args)
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
 fn status(home: &Path) -> String {
     tocapu(&["status", "--home", &home.display().to_string()])
-}
-
-/// The daemon outlives the program that started it: it is stopped here, also when the test fails.
-struct Cleanup(PathBuf, PathBuf);
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        tocapu(&["stop", "--home", &self.1.display().to_string()]);
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-struct Front {
-    child: Child,
-    input: ChildStdin,
-    lines: mpsc::Receiver<String>,
-}
-impl Front {
-    fn start(project: &Path, home: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tocapu"))
-            .args(["mcp", "--home"])
-            .arg(home)
-            .arg("--project")
-            .arg(project)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let input = child.stdin.take().unwrap();
-        let output = BufReader::new(child.stdout.take().unwrap());
-        let (tx, lines) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in output.lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut front = Self {
-            child,
-            input,
-            lines,
-        };
-        front.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"test"},"capabilities":{}}}"#);
-        front.lines.recv_timeout(Duration::from_secs(20)).unwrap();
-        front
-    }
-    fn send(&mut self, line: &str) {
-        writeln!(self.input, "{line}").unwrap();
-    }
-    fn insert(&mut self) {
-        self.send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"insert","arguments":{"name":"total","path":"src/lib.rs","where":"before","text":"fn added() {}"}}}"#);
-    }
-}
-impl Drop for Front {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 /// Knows `initialize` and one function, `total`, on the last line of `src/lib.rs`. In the project
 /// `stuck` it reads nothing after `initialize`.
 fn fake_server() {
+    let mark = std::fs::File::open(MARK).unwrap();
+    mark.lock().unwrap();
     let mut input = BufReader::new(std::io::stdin());
     let root = std::env::current_dir().unwrap();
     while let Some(message) = read_message(&mut input) {

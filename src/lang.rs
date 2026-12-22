@@ -153,11 +153,21 @@ pub struct ServerCommand {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub tsserver: Option<PathBuf>,
+    pub env: Vec<(&'static str, std::ffi::OsString)>,
 }
 /// An empty or relative entry of PATH means the current directory, which is a project here: a
 /// program that lies in a repository must not be started because of its name.
 fn on_path(exe: &str) -> Option<PathBuf> {
     in_dirs(&std::env::var_os("PATH")?, exe).next()
+}
+pub fn python() -> Option<PathBuf> {
+    // The order of basedpyright: on Windows `python3` can be a stub that opens the shop.
+    let names: &[&str] = if cfg!(windows) {
+        &["python"]
+    } else {
+        &["python3", "python"]
+    };
+    names.iter().find_map(|name| on_path(&exe(name)))
 }
 fn in_dirs(dirs: &std::ffi::OsStr, exe: &str) -> impl Iterator<Item = PathBuf> {
     std::env::split_paths(dirs)
@@ -221,7 +231,13 @@ fn xcrun_find(name: &str) -> Option<PathBuf> {
 fn xcrun_find(_name: &str) -> Option<PathBuf> {
     None
 }
-pub fn locate(language: Lang, root: &Path, home: &Path) -> Result<ServerCommand, String> {
+/// Where the language server for `root` is. `session` is the folder the agent works in.
+pub fn locate(
+    language: Lang,
+    root: &Path,
+    session: &Path,
+    home: &Path,
+) -> Result<ServerCommand, String> {
     let (key, hint) = match language {
         Lang::Rust => ("rust_analyzer", "rustup component add rust-analyzer"),
         Lang::Go => ("gopls", "go install golang.org/x/tools/gopls@latest"),
@@ -282,7 +298,7 @@ pub fn locate(language: Lang, root: &Path, home: &Path) -> Result<ServerCommand,
                 .ok_or_else(missing)?
         }
         Lang::Vue => {
-            let ts = locate(Lang::TypeScript, root, home)?;
+            let ts = locate(Lang::TypeScript, root, session, home)?;
             tsserver = ts.tsserver;
             if tsserver.is_none() {
                 return Err("TypeScript's tsserver was not found (TypeScript 7 ships none). Install it with: npm install -g typescript-language-server typescript@6".into());
@@ -322,8 +338,11 @@ pub fn locate(language: Lang, root: &Path, home: &Path) -> Result<ServerCommand,
             // repository.
             let use_project = config_flag(home, "typescript.use_project") == Some(true);
             let own = use_project.then(|| root.join("node_modules"));
-            tsserver = [package.join(".."), package.join("node_modules")]
+            // `package` can be a link into a store; its neighbours are beside the link or in the store.
+            let beside = package.parent().map(Path::to_path_buf);
+            tsserver = beside
                 .into_iter()
+                .chain([package.join(".."), package.join("node_modules")])
                 .chain(own)
                 .map(|modules| modules.join("typescript/lib/tsserver.js"))
                 .find(|p| p.is_file());
@@ -338,10 +357,25 @@ pub fn locate(language: Lang, root: &Path, home: &Path) -> Result<ServerCommand,
             args.push("--stdio".into());
             on_path(&exe("node")).ok_or_else(missing)?
         }
-        Lang::Rust => match configured.filter(|p| p.is_file()) {
-            Some(program) => program,
-            None => rust_analyzer(root)?,
-        },
+        Lang::Rust => {
+            let rustup = rustup();
+            // Whichever analyzer runs, it starts the `cargo` and `rustc` of this toolchain.
+            if config_flag(home, "rust.use_project_toolchain") != Some(true)
+                && let Some(toolchain) = rustup
+                    .as_ref()
+                    .and_then(|rustup| project_toolchain(rustup, root, session))
+            {
+                return Err(format!(
+                    "the project's rust-toolchain file names a toolchain inside the project ({}); nothing of it is started. For projects you trust, write `rust.use_project_toolchain = true` in {}",
+                    toolchain.display(),
+                    home.join("config").display()
+                ));
+            }
+            match configured.filter(|p| p.is_file()) {
+                Some(program) => program,
+                None => rust_analyzer(rustup.as_deref(), root)?,
+            }
+        }
         Lang::Go => configured
             .filter(|p| p.is_file())
             .or_else(|| {
@@ -376,11 +410,74 @@ pub fn locate(language: Lang, root: &Path, home: &Path) -> Result<ServerCommand,
                 .ok_or_else(missing)?
         }
     };
+    let env = match language {
+        Lang::TypeScript | Lang::Vue
+            if config_flag(home, "typescript.use_project") != Some(true) =>
+        {
+            let vue = vue_package(home);
+            let server = args.first().map(PathBuf::from);
+            let typescript = tsserver.as_ref().and_then(|p| p.parent()?.parent());
+            let packages = [
+                server.as_deref().and_then(package_of),
+                typescript,
+                vue.as_deref(),
+            ];
+            node_guard(home, packages.into_iter().flatten())?
+        }
+        Lang::Python if config_flag(home, "python.use_project") != Some(true) => {
+            vec![(crate::python::ENV, root.join(".venv").into())]
+        }
+        _ => Vec::new(),
+    };
     Ok(ServerCommand {
         program,
         args,
         tsserver,
+        env,
     })
+}
+fn package_of(file: &Path) -> Option<&Path> {
+    file.ancestors()
+        .skip(1)
+        .find(|p| p.join("package.json").is_file())
+}
+/// Makes Node load only code of the given packages and of what is installed with them: a project can
+/// name modules in its `tsconfig.json` (`vueCompilerOptions.plugins`), and the Vue tools run them.
+fn node_guard<'a>(
+    home: &Path,
+    packages: impl Iterator<Item = &'a Path>,
+) -> Result<Vec<(&'static str, std::ffi::OsString)>, String> {
+    let roots = packages.map(|package| {
+        let real = crate::tools::canonical(package).unwrap_or_else(|_| package.to_path_buf());
+        // The outermost `node_modules` holds the packages it needs, in a store of pnpm too.
+        real.ancestors()
+            .filter(|p| p.file_name().is_some_and(|name| name == "node_modules"))
+            .last()
+            .unwrap_or(&real)
+            .to_path_buf()
+    });
+    let roots = std::env::join_paths(roots).map_err(|e| e.to_string())?;
+    let guard = std::path::absolute(home.join("node-guard.js")).map_err(|e| e.to_string())?;
+    let text = include_str!("node_guard.js");
+    let there = || std::fs::read_to_string(&guard).is_ok_and(|s| s == text);
+    if !there()
+        && let Err(e) = crate::agents::write_file(&guard, text)
+        // Another server that starts at the same time may have written it.
+        && !there()
+    {
+        return Err(format!("cannot write {}: {e}", guard.display()));
+    }
+    let path = guard
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('"', "\\\"");
+    // What the user has there comes first and stays free.
+    let mut options = std::env::var_os("NODE_OPTIONS").unwrap_or_default();
+    options.push(format!(" --require \"{path}\""));
+    Ok(vec![
+        ("NODE_OPTIONS", options),
+        ("TOCAPU_NODE_ROOTS", roots),
+    ])
 }
 
 pub fn no_window(command: &mut Command) {
@@ -393,16 +490,53 @@ pub fn no_window(command: &mut Command) {
     let _ = command;
 }
 
-/// Whether a program belongs to the repository that `root` is in.
-fn in_repository(program: &Path, root: &Path) -> bool {
-    let Ok(root) = std::fs::canonicalize(root) else {
+/// Whether `path` lies in one of the folders. A folder that holds the user's home is no project, even
+/// with a `.git` of its own (dotfiles).
+fn inside<'a>(
+    path: &Path,
+    folders: impl Iterator<Item = &'a Path>,
+    user_home: Option<&Path>,
+) -> bool {
+    let Ok(path) = std::fs::canonicalize(path) else {
         return true;
     };
-    let repository = root
-        .ancestors()
-        .find(|p| p.join(".git").exists())
-        .unwrap_or(&root);
-    std::fs::canonicalize(program).map_or(true, |p| p.starts_with(repository))
+    let user_home = user_home.and_then(|p| std::fs::canonicalize(p).ok());
+    folders
+        .filter_map(|folder| std::fs::canonicalize(folder).ok())
+        .filter(|folder| !user_home.as_ref().is_some_and(|h| h.starts_with(folder)))
+        .any(|folder| path.starts_with(folder))
+}
+/// The toolchain and the file that names it, from an answer of `rustup show active-toolchain`, if it
+/// was chosen by a path: `/a/tc (overridden by '/a/rust-toolchain.toml')`. rustup takes no relative
+/// path there (1.29). A toolchain with a name is one the user installed or linked.
+fn toolchain_path(answer: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+    let line = answer.lines().next()?.trim();
+    let (path, file) = match line.split_once(" (overridden by '") {
+        Some((path, file)) => (path, file.strip_suffix("')").map(PathBuf::from)),
+        None => (line.rsplit_once(" (").map_or(line, |(path, _)| path), None),
+    };
+    let path = PathBuf::from(path);
+    path.is_absolute().then_some((path, file))
+}
+/// The toolchain of this folder if it is a part of the project.
+fn project_toolchain(rustup: &Path, root: &Path, session: &Path) -> Option<PathBuf> {
+    let (toolchain, file) =
+        toolchain_path(&ask_rustup(rustup, root, &["show", "active-toolchain"])?)?;
+    let repository = root.ancestors().find(|p| p.join(".git").exists());
+    let folders = [
+        Some(root),
+        Some(session),
+        repository,
+        file.as_deref().and_then(Path::parent),
+    ];
+    #[allow(deprecated)]
+    let user_home = std::env::home_dir();
+    inside(
+        &toolchain,
+        folders.into_iter().flatten(),
+        user_home.as_deref(),
+    )
+    .then_some(toolchain)
 }
 /// rustup puts itself in place of every tool; started in a project, it runs the tool of the toolchain
 /// that the project names, wherever that is.
@@ -410,28 +544,28 @@ fn rustup_proxy(program: &Path, rustup: &Path) -> bool {
     let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
     size(program).is_some() && size(program) == size(rustup)
 }
-pub fn rust_analyzer(root: &Path) -> Result<PathBuf, String> {
+fn cargo_bin() -> Option<PathBuf> {
     #[allow(deprecated)]
-    let cargo_bin = std::env::home_dir().map(|home| home.join(".cargo").join("bin"));
+    std::env::home_dir().map(|home| home.join(".cargo").join("bin"))
+}
+fn rustup() -> Option<PathBuf> {
     // An agent started from the desktop may have no ~/.cargo/bin in its PATH.
-    let rustup = on_path(&exe("rustup")).or_else(|| {
-        let path = cargo_bin.as_ref()?.join(exe("rustup"));
+    on_path(&exe("rustup")).or_else(|| {
+        let path = cargo_bin()?.join(exe("rustup"));
         path.is_file().then_some(path)
-    });
-    if let Some(rustup) = &rustup
-        && let Some(path) = rustup_which(rustup, root)
-    {
-        // `path = …` in rust-toolchain.toml can name a folder of the repository.
-        if in_repository(&path, root) {
-            return Err(format!(
-                "the project's rust-toolchain file names a rust-analyzer inside the project ({}); it is not started. For a project you trust, name a rust-analyzer in ~/.tocapu/config (rust_analyzer = …)",
-                path.display()
-            ));
-        }
+    })
+}
+fn rust_analyzer(rustup: Option<&Path>, root: &Path) -> Result<PathBuf, String> {
+    // The rust-analyzer of the toolchain that rustup chooses for this folder.
+    let chosen = rustup
+        .and_then(|rustup| ask_rustup(rustup, root, &["which", "rust-analyzer"]))
+        .map(|answer| PathBuf::from(answer.trim()))
+        .filter(|path| path.is_file());
+    if let Some(path) = chosen {
         return Ok(path);
     }
     let name = exe("rust-analyzer");
-    cargo_bin
+    cargo_bin()
         .map(|dir| dir.join(&name))
         .filter(|p| p.is_file())
         .into_iter()
@@ -439,16 +573,16 @@ pub fn rust_analyzer(root: &Path) -> Result<PathBuf, String> {
             &std::env::var_os("PATH").unwrap_or_default(),
             &name,
         ))
-        .find(|p| !rustup.as_ref().is_some_and(|r| rustup_proxy(p, r)))
+        .find(|p| !rustup.is_some_and(|r| rustup_proxy(p, r)))
         .ok_or_else(|| {
             "rust-analyzer was not found. Install it with: rustup component add rust-analyzer"
                 .into()
         })
 }
-/// The rust-analyzer of the toolchain that rustup chooses for this folder.
-fn rustup_which(rustup: &Path, root: &Path) -> Option<PathBuf> {
+/// What rustup answers in this folder, if it succeeds.
+fn ask_rustup(rustup: &Path, root: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new(rustup);
-    cmd.args(["which", "rust-analyzer"])
+    cmd.args(args)
         .current_dir(root)
         .env("RUSTUP_AUTO_INSTALL", "0")
         .stdout(Stdio::piped())
@@ -462,8 +596,7 @@ fn rustup_which(rustup: &Path, root: &Path) -> Option<PathBuf> {
                 use std::io::Read;
                 let mut output = String::new();
                 child.stdout.take()?.read_to_string(&mut output).ok()?;
-                let path = PathBuf::from(output.trim());
-                return (status.success() && path.is_file()).then_some(path);
+                return status.success().then_some(output);
             }
             Ok(None) if start.elapsed() < Duration::from_secs(5) => {
                 std::thread::sleep(Duration::from_millis(20))
@@ -540,17 +673,124 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
-    fn a_program_of_the_repository_is_known() {
+    fn a_toolchain_of_the_project_is_known() {
         let dir = temp("repo");
-        for sub in ["repo/.git", "repo/crates/one", "repo/tools", "other"] {
+        for sub in [
+            "home/repo/crates/one",
+            "home/repo/tc",
+            "home/tc",
+            "home/.git",
+        ] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
-        for file in ["repo/tools/ra", "other/ra"] {
-            std::fs::write(dir.join(file), "").unwrap();
+        let home = dir.join("home");
+        let one = home.join("repo/crates/one");
+        let repo = home.join("repo");
+        let known = |path: &str, folders: &[&PathBuf]| {
+            inside(
+                &dir.join(path),
+                folders.iter().map(|p| p.as_path()),
+                Some(&home),
+            )
+        };
+        // The crate is the root; the toolchain file or the session's folder is above it.
+        assert!(!known("home/repo/tc", &[&one]));
+        assert!(known("home/repo/tc", &[&one, &repo]));
+        // `.git` in the user's home makes it no project.
+        assert!(!known("home/tc", &[&one, &repo, &home, &dir]));
+        assert!(known("home/repo/none", &[&one]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn rustup_tells_a_toolchain_named_by_path() {
+        for named in [
+            "stable-aarch64-apple-darwin (default)\n",
+            "mine (overridden by '/p/rust-toolchain.toml')\n",
+            "",
+        ] {
+            assert_eq!(toolchain_path(named), None, "{named}");
         }
-        let root = dir.join("repo/crates/one");
-        assert!(in_repository(&dir.join("repo/tools/ra"), &root));
-        assert!(!in_repository(&dir.join("other/ra"), &root));
+        let root = if cfg!(windows) { "C:/p" } else { "/p" };
+        assert_eq!(
+            toolchain_path(&format!(
+                "{root}/a (b)/tc (overridden by '{root}/a (b)/rust-toolchain.toml')\n"
+            )),
+            Some((
+                PathBuf::from(format!("{root}/a (b)/tc")),
+                Some(PathBuf::from(format!("{root}/a (b)/rust-toolchain.toml")))
+            ))
+        );
+        assert_eq!(
+            toolchain_path(&format!("{root}/tc (some new reason)")),
+            Some((PathBuf::from(format!("{root}/tc")), None))
+        );
+    }
+    #[test]
+    fn node_loads_no_code_of_the_project() {
+        let Some(node) = on_path(&exe("node")) else {
+            return;
+        };
+        let dir = temp("guard it");
+        let package = dir.join("global/node_modules/server");
+        let project = dir.join("project");
+        for folder in [&package, &dir.join("global/node_modules/other"), &project] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let write = |path: &str, text: &str| std::fs::write(dir.join(path), text).unwrap();
+        write(
+            "global/node_modules/other/index.js",
+            "module.exports = 'other'",
+        );
+        write("project/plugin.js", "module.exports = 'plugin'");
+        write("project/package.json", r#"{"version":"3"}"#);
+        write(
+            "global/node_modules/server/main.js",
+            "const load = (f) => { try { return require(f) } catch (e) { return e.message } };
+             console.log(load('other'));
+             console.log(load(process.cwd() + '/package.json').version);
+             console.log(load(process.cwd() + '/plugin.js'));
+             if (!process.argv[2]) require('child_process').fork(__filename, ['child']);",
+        );
+        let env = node_guard(&dir.join("home"), [package.as_path()].into_iter()).unwrap();
+        let out = Command::new(node)
+            .arg(package.join("main.js"))
+            .current_dir(&project)
+            .envs(env)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 6, "{out:?}");
+        // The second three come from a child process, as tsserver is.
+        for part in lines.chunks(3) {
+            assert_eq!(part[..2], ["other", "3"]);
+            assert!(part[2].contains("typescript.use_project = true"), "{text}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn typescript_is_found_beside_a_link_into_a_store() {
+        if on_path(&exe("node")).is_none() {
+            return;
+        }
+        let dir = temp("store");
+        let store = dir.join("store/typescript-language-server");
+        let lib = dir.join("global/typescript/lib");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(store.join("package.json"), r#"{"bin":"cli.js"}"#).unwrap();
+        std::fs::write(store.join("cli.js"), "").unwrap();
+        std::fs::write(lib.join("tsserver.js"), "").unwrap();
+        let link = dir.join("global/typescript-language-server");
+        std::os::unix::fs::symlink(&store, &link).unwrap();
+        std::fs::write(
+            dir.join("config"),
+            format!("typescript_server = {}\n", link.display()),
+        )
+        .unwrap();
+        let found = locate(Lang::TypeScript, &dir, &dir, &dir).unwrap();
+        assert_eq!(found.tsserver, Some(lib.join("tsserver.js")));
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
@@ -579,7 +819,7 @@ mod tests {
         let config = format!("typescript_server = {}\n", package.display());
         let write = |extra: &str| {
             std::fs::write(dir.join("config"), format!("{config}{extra}")).unwrap();
-            locate(Lang::TypeScript, &dir, &dir)
+            locate(Lang::TypeScript, &dir, &dir, &dir)
         };
         if on_path(&exe("node")).is_none() {
             return;
