@@ -790,6 +790,25 @@ fn server_reply(
                     (Some("python"), Some(program)) => {
                         obj(vec![("pythonPath", s(&program.to_string_lossy()))])
                     }
+                    (Some("bashIde"), _) => {
+                        // bash-language-server (5.6) starts `shellcheck` and `shfmt` by their
+                        // names, with the project as the working folder: it gets the shellcheck
+                        // tocapu found on the user's PATH, by its absolute path, or none (the
+                        // shellcheck of a project folder would otherwise run on Windows, where
+                        // a name is looked up in the working folder first). `shfmt` serves
+                        // formatting only, which tocapu does not ask for, and the explainshell
+                        // service, to which hover sends the command line, is off.
+                        let shellcheck = lang::shellcheck();
+                        obj(vec![
+                            (
+                                "shellcheckPath",
+                                shellcheck
+                                    .as_deref()
+                                    .map_or_else(|| s(""), |p| s(&p.to_string_lossy())),
+                            ),
+                            ("shfmt", obj(vec![("path", s(""))])),
+                        ])
+                    }
                     (Some("intelephense"), _) => {
                         // Intelephense (1.14.4) diagnoses an open or changed document 1 s after
                         // the last change by default; set to run on save it diagnoses at once

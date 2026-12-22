@@ -178,6 +178,11 @@ pub struct ServerCommand {
 fn on_path(exe: &str) -> Option<PathBuf> {
     in_dirs(&std::env::var_os("PATH")?, exe).next()
 }
+/// The `shellcheck` of the user's PATH (bash-language-server is given it by its absolute
+/// path: a bare name would be looked up in the project's folder on Windows).
+pub fn shellcheck() -> Option<PathBuf> {
+    on_path(&exe("shellcheck"))
+}
 pub fn python() -> Option<PathBuf> {
     // The order of basedpyright: on Windows `python3` can be a stub that opens the shop.
     let names: &[&str] = if cfg!(windows) {

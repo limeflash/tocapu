@@ -1103,6 +1103,58 @@ mod tests {
         assert!(err.contains("position outside file"), "{err}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_followed_to_the_file_it_names() {
+        let dir = Dir::new("plan-links");
+        let a = dir.file("src/a.php", "<?php class Foo {}\n");
+        let inside = dir.file("lib/b.php", "<?php new Foo();\n");
+        let elsewhere = Dir::new("plan-links-outside");
+        let outside = elsewhere.file("c.php", "<?php new Foo();\n");
+        let link = dir.0.join("src/link.php");
+        std::os::unix::fs::symlink(&inside, &link).unwrap();
+        let escape = dir.0.join("src/escape.php");
+        std::os::unix::fs::symlink(&outside, &escape).unwrap();
+        let root = crate::tools::canonical(&dir.0).unwrap();
+        let read = |path: &Path| crate::tools::project_text(&root, path);
+        // A link to a file of the project: the edit lands in the file, keyed by what it is.
+        let made = plan(
+            &[
+                location(&link, range(0, 10, 13)),
+                location(&a, range(0, 12, 15)),
+            ],
+            &dir.0,
+            &a,
+            range(0, 12, 15),
+            "Foo",
+            "FooZz",
+            "utf-16",
+            read,
+        )
+        .unwrap();
+        assert_eq!(made.edits.len(), 2);
+        assert_eq!(made.edits[&inside].len(), 1);
+        assert!(!made.edits.contains_key(&link));
+        // A link out of the project: the file it names is outside the root, nothing changes.
+        let why = plan(
+            &[location(&escape, range(0, 10, 13))],
+            &dir.0,
+            &a,
+            range(0, 12, 15),
+            "Foo",
+            "FooZz",
+            "utf-16",
+            read,
+        )
+        .unwrap_err();
+        assert!(why.contains("outside the project root"), "{why}");
+        assert!(why.contains("nothing was changed"), "{why}");
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "<?php new Foo();\n"
+        );
+    }
+
     #[test]
     fn files_that_move_with_their_class() {
         let d = Dir::new("moved-file");
@@ -1134,6 +1186,24 @@ mod tests {
                 .unwrap_err()
                 .contains("exists")
         );
+        // A link of the new name, even a dangling one, is a file that exists: refused, so that
+        // the rename never replaces a link (unix).
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(d.0.join("src/Other.php")).unwrap();
+            std::os::unix::fs::symlink(d.0.join("nowhere.php"), d.0.join("src/Other.php")).unwrap();
+            let why = moved_file(&file, "UserResponse", "Other").unwrap_err();
+            assert!(why.contains("Other.php") && why.contains("exists"), "{why}");
+            std::fs::remove_file(d.0.join("src/Other.php")).unwrap();
+            // A link to the very file is that file under another name: the rename goes
+            // ahead and replaces the link.
+            std::os::unix::fs::symlink(&file, d.0.join("src/Other.php")).unwrap();
+            assert_eq!(
+                moved_file(&file, "UserResponse", "Other").unwrap(),
+                Some(file.with_file_name("Other.php"))
+            );
+            std::fs::remove_file(d.0.join("src/Other.php")).unwrap();
+        }
         // A read-only folder: the file could not be renamed there.
         let folder = d.0.join("ro");
         std::fs::create_dir_all(&folder).unwrap();
