@@ -248,12 +248,15 @@ fn flutter_dart(flutter: &Path) -> Option<PathBuf> {
 }
 #[cfg(target_os = "macos")]
 fn xcrun_find(name: &str) -> Option<PathBuf> {
-    let output = Command::new(on_path("xcrun")?)
+    // The shim that finds the toolchain the user selected (`xcode-select`), never an `xcrun`
+    // that `PATH` names in a project; what it prints is a program only as an absolute path
+    // of an existing file.
+    let output = Command::new("/usr/bin/xcrun")
         .args(["--find", name])
         .output()
         .ok()?;
-    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    (output.status.success() && path.is_file()).then_some(path)
+    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+    (output.status.success() && path.is_absolute() && path.is_file()).then_some(path)
 }
 #[cfg(not(target_os = "macos"))]
 fn xcrun_find(_name: &str) -> Option<PathBuf> {

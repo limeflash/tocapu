@@ -9,6 +9,11 @@
 //! source has one USR and `import AppModule` in a test is harmless. Errors in the sources
 //! (a missing third-party module) do not stop the indexing; a toolchain that produces no
 //! index at all does, and then `references` and `rename` are refused with the reason.
+//!
+//! What the project says is read for two things only, the Swift version and the deployment
+//! target, each taken as digits and dots or not at all; the names of its files go to swiftc
+//! as single arguments, or quoted in a response file that holds no name its tokenizer would
+//! cut.
 
 use crate::json::{self, Value};
 use std::collections::HashMap;
@@ -39,6 +44,13 @@ const SKIP: [&str; 12] = [
 ];
 /// Project files sourcekit-lsp reads itself: with one of them tocapu makes no index.
 const READ_BY_SERVER: [&str; 3] = ["Package.swift", "buildServer.json", "compile_commands.json"];
+/// The shim that finds the toolchain the user selected (`xcode-select`, `DEVELOPER_DIR`):
+/// never an `xcrun` that `PATH` names in a project.
+const XCRUN: &str = if cfg!(target_os = "macos") {
+    "/usr/bin/xcrun"
+} else {
+    "xcrun"
+};
 const STOPPED: &str = "the daemon is stopping";
 const NO_DEADLINE: Duration = Duration::from_secs(600);
 
@@ -212,9 +224,19 @@ fn value<'a>(lines: &[(usize, &'a str)], key: &str) -> Option<&'a str> {
         .find_map(|(_, text)| text.strip_prefix(&prefix).and_then(scalar))
 }
 
+/// A version as digits and dots (`6`, `5.9`, `18.0`): what a project file names goes into
+/// `-swift-version` and `-target` as it is, so nothing else may be in it.
+fn numeric(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 16
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn deployment(version: &str, platform: &'static str) -> Option<(&'static str, String)> {
     let version = version.trim();
-    (!version.is_empty()).then(|| (platform, version.to_owned()))
+    numeric(version).then(|| (platform, version.to_owned()))
 }
 /// Sets the target of a platform, in place when the file names it again.
 fn set_deployment(project: &mut Project, target: (&'static str, String)) {
@@ -334,12 +356,14 @@ pub fn pbxproj(text: &str) -> Project {
     project
 }
 
-/// The module name: the target's, else the folder's, made an identifier.
+/// The module name: the target's, else the folder's, made an identifier of ASCII letters,
+/// digits and underscores; the name goes to swiftc as `-module-name`, so nothing else of it
+/// is kept.
 pub fn module_name(name: &str) -> String {
     let mut out = String::new();
     let mut gap = false;
     for c in name.trim().chars() {
-        if c.is_alphanumeric() || c == '_' {
+        if c.is_ascii_alphanumeric() || c == '_' {
             if gap && !out.is_empty() && !out.ends_with('_') {
                 out.push('_');
             }
@@ -424,11 +448,12 @@ pub fn triple(arch: &str, sdk: Sdk, version: &str) -> String {
     format!("{arch}-apple-{}{version}{simulator}", sdk.environment())
 }
 
-/// `-swift-version` takes `6`, not the `6.0` a project file names.
+/// `-swift-version` takes `6`, not the `6.0` a project file names; anything but digits
+/// and dots (`6.0 @file`, `-x`) is no version.
 pub fn swift_version(version: &str) -> Option<String> {
     let version = version.trim();
     let mut parts = version.split('.');
-    if version.is_empty() {
+    if !numeric(version) {
         return None;
     }
     match (parts.next(), parts.next(), parts.next()) {
@@ -499,7 +524,7 @@ pub fn database(dir: &Path, files: &[PathBuf], args: &[String]) -> String {
 }
 
 fn xcrun(sdk: Sdk, flag: &str) -> Result<String, String> {
-    let out = Command::new("xcrun")
+    let out = Command::new(XCRUN)
         .args(["--sdk", sdk.name(), flag])
         .output()
         .map_err(|e| format!("xcrun: {e}"))?;
@@ -514,10 +539,64 @@ fn xcrun(sdk: Sdk, flag: &str) -> Result<String, String> {
     Ok(text)
 }
 
+/// `--show-sdk-path` and `--show-sdk-platform-path`: an absolute path of a folder that
+/// exists. What a toolchain prints is passed on only in that form.
+fn xcrun_dir(sdk: Sdk, flag: &str) -> Result<PathBuf, String> {
+    let text = xcrun(sdk, flag)?;
+    let path = PathBuf::from(&text);
+    if !path.is_absolute() || !path.is_dir() {
+        return Err(format!(
+            "xcrun --sdk {} {flag} names no folder of this machine: {text}",
+            sdk.name()
+        ));
+    }
+    Ok(path)
+}
+
+/// `--show-sdk-version`: digits and dots, the default deployment target.
+fn xcrun_version(sdk: Sdk) -> Result<String, String> {
+    let text = xcrun(sdk, "--show-sdk-version")?;
+    if !numeric(&text) {
+        return Err(format!(
+            "xcrun --sdk {} --show-sdk-version printed no version: {text}",
+            sdk.name()
+        ));
+    }
+    Ok(text)
+}
+
+/// `xcrun --find swiftc`: an absolute path of a file that exists.
+fn swiftc_path() -> Result<PathBuf, String> {
+    let out = Command::new(XCRUN)
+        .args(["--find", "swiftc"])
+        .output()
+        .map_err(|e| format!("xcrun: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !out.status.success() || text.is_empty() {
+        return Err(
+            "xcrun --find swiftc found no Swift compiler in the active toolchain (xcode-select -p)"
+                .to_owned(),
+        );
+    }
+    let path = PathBuf::from(&text);
+    if !path.is_absolute() || !path.is_file() {
+        return Err(format!(
+            "xcrun --find swiftc names no file of this machine: {text}"
+        ));
+    }
+    Ok(path)
+}
+
+/// The text of a file of the project, as tocapu reads it (tools::project_text): a regular
+/// file below the root, at most 8 MB.
+fn read(root: &Path, file: &Path) -> Option<String> {
+    crate::tools::project_text(root, file).ok()
+}
+
 fn settings(root: &Path, files: &[PathBuf]) -> Result<Settings, String> {
-    let project = match std::fs::read_to_string(root.join("project.yml")) {
-        Ok(text) => project_yml(&text),
-        Err(_) => std::fs::read_dir(root)
+    let project = match read(root, &root.join("project.yml")) {
+        Some(text) => project_yml(&text),
+        None => std::fs::read_dir(root)
             .map(|entries| {
                 let mut projects: Vec<PathBuf> = entries
                     .flatten()
@@ -527,20 +606,20 @@ fn settings(root: &Path, files: &[PathBuf]) -> Result<Settings, String> {
                 projects.sort();
                 projects
                     .iter()
-                    .find_map(|p| std::fs::read_to_string(p.join("project.pbxproj")).ok())
+                    .find_map(|p| read(root, &p.join("project.pbxproj")))
                     .map_or_else(Project::default, |text| pbxproj(&text))
             })
             .unwrap_or_default(),
     };
     let sdk = if files
         .iter()
-        .any(|f| std::fs::read_to_string(f).is_ok_and(|t| imports_uikit(&t)))
+        .any(|f| read(root, f).is_some_and(|t| imports_uikit(&t)))
     {
         Sdk::Simulator
     } else {
         Sdk::Macosx
     };
-    let version = xcrun(sdk, "--show-sdk-version")?;
+    let version = xcrun_version(sdk)?;
     // The target of the platform the sources need, else the first one named.
     let deployment = project
         .deployments
@@ -772,6 +851,14 @@ fn run(
     }
 }
 
+/// What swiftc's response-file tokenizer keeps as one quoted name: no quote, no backslash
+/// (which it cannot escape there), no control character (a newline ends the name).
+fn response_file_name(name: &str) -> bool {
+    !name
+        .chars()
+        .any(|c| c == '"' || c == '\\' || c.is_control())
+}
+
 /// The index of one Swift project: its folder under the home, the files it covers, and
 /// what the last build did.
 pub struct Index {
@@ -823,8 +910,6 @@ impl Index {
         let _ = index.update(Instant::now() + NO_DEADLINE);
         Some(index)
     }
-    /// The folder sourcekit-lsp is started in: the one with the database, when tocapu
-    /// could make it; else the project, as before.
     pub fn workspace(&self) -> PathBuf {
         if self.database().is_file() {
             self.dir.clone()
@@ -946,20 +1031,18 @@ impl Index {
         if !lock(&self.args).is_empty() {
             return Ok(());
         }
-        let swiftc = Command::new("xcrun")
-            .args(["--find", "swiftc"])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-            .filter(|path| !path.is_empty())
-            .ok_or("xcrun --find swiftc found no Swift compiler in the active toolchain (xcode-select -p)")?;
+        let swiftc = swiftc_path()?;
         let files = scan(&self.root);
         let settings = settings(&self.root, &files)?;
-        let sdk_path = xcrun(settings.sdk, "--show-sdk-path")?;
-        let platform = xcrun(settings.sdk, "--show-sdk-platform-path")?;
-        *lock(&self.swiftc) = PathBuf::from(swiftc);
-        *lock(&self.args) = arguments(&settings, &sdk_path, &platform, &self.dir.join("store"));
+        let sdk_path = xcrun_dir(settings.sdk, "--show-sdk-path")?;
+        let platform = xcrun_dir(settings.sdk, "--show-sdk-platform-path")?;
+        *lock(&self.swiftc) = swiftc;
+        *lock(&self.args) = arguments(
+            &settings,
+            &sdk_path.to_string_lossy(),
+            &platform.to_string_lossy(),
+            &self.dir.join("store"),
+        );
         Ok(())
     }
 
@@ -1037,7 +1120,7 @@ impl Index {
             .arg("-c")
             .arg(format!("-j{}", self.jobs))
             .args(["-Onone", "-continue-building-after-errors"])
-            .args(self.inputs(&o, &files)?);
+            .args(inputs(&o, &files)?);
         let (status, stderr) = run(cmd, &self.cancel, deadline)?;
         if let Some(signal) = killed(&status) {
             return Err(format!(
@@ -1074,7 +1157,7 @@ impl Index {
         if let Err(e) = std::fs::create_dir_all(&o) {
             return (Vec::new(), Some(format!("{}: {e}", o.display())));
         }
-        let inputs = match self.inputs(&o, files) {
+        let inputs = match inputs(&o, files) {
             Ok(inputs) => inputs,
             Err(why) => return (Vec::new(), Some(why)),
         };
@@ -1149,32 +1232,6 @@ impl Index {
         (done, problem)
     }
 
-    /// The files as swiftc takes them: on the command line, or in a response file when
-    /// that would be too long.
-    fn inputs(&self, o: &Path, files: &[PathBuf]) -> Result<Vec<String>, String> {
-        let total: usize = files.iter().map(|f| f.as_os_str().len() + 3).sum();
-        if total <= 200_000 {
-            return Ok(files
-                .iter()
-                .map(|f| f.to_string_lossy().into_owned())
-                .collect());
-        }
-        let list = o.join("files.txt");
-        let mut text = String::new();
-        for file in files {
-            text.push('"');
-            text.push_str(
-                &file
-                    .to_string_lossy()
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\""),
-            );
-            text.push_str("\"\n");
-        }
-        std::fs::write(&list, text).map_err(|e| format!("{}: {e}", list.display()))?;
-        Ok(vec![format!("@{}", list.display())])
-    }
-
     fn clean(&self, o: &Path) {
         if let Ok(entries) = std::fs::read_dir(o) {
             for entry in entries.flatten() {
@@ -1184,6 +1241,43 @@ impl Index {
             }
         }
     }
+}
+
+/// The files as swiftc takes them: on the command line, one argument each; or in a response
+/// file when that would be too long. A response file is tokenized by swiftc again, and its
+/// quoting cannot hold a name with a quote, a backslash or a control character (measured:
+/// such a name breaks out into further options), so a tree with such a file gets no index
+/// rather than one built from other arguments than these.
+fn inputs(o: &Path, files: &[PathBuf]) -> Result<Vec<String>, String> {
+    let names: Vec<&str> = files
+        .iter()
+        .map(|f| {
+            f.to_str().ok_or_else(|| {
+                format!(
+                    "{}: not UTF-8, so swiftc cannot take it; references and rename are refused",
+                    f.display()
+                )
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let total: usize = names.iter().map(|n| n.len() + 3).sum();
+    if total <= 200_000 {
+        return Ok(names.iter().map(|n| n.to_string()).collect());
+    }
+    let list = o.join("files.txt");
+    let mut text = String::new();
+    for name in names {
+        if !response_file_name(name) {
+            return Err(format!(
+                "{name}: a name with a quote, a backslash or a control character cannot be given to swiftc in a response file; references and rename are refused"
+            ));
+        }
+        text.push('"');
+        text.push_str(name);
+        text.push_str("\"\n");
+    }
+    std::fs::write(&list, text).map_err(|e| format!("{}: {e}", list.display()))?;
+    Ok(vec![format!("@{}", list.display())])
 }
 
 #[cfg(test)]
@@ -1381,6 +1475,9 @@ mod tests {
         assert_eq!(module_name("  "), "Main");
         assert_eq!(module_name("class"), "class_");
         assert_eq!(module_name("enum"), "enum_");
+        // ASCII only: a letter outside it is a gap, like any other character.
+        assert_eq!(module_name("Ünïcode App"), "n_code_App");
+        assert_eq!(module_name("٣App"), "App");
     }
 
     #[test]
@@ -1402,6 +1499,138 @@ mod tests {
         assert_eq!(swift_version("5.9").as_deref(), Some("5.9"));
         assert_eq!(swift_version("4.2.1"), None);
         assert_eq!(swift_version(""), None);
+        // Only digits and dots: a project file gives no other argument to swiftc.
+        for hostile in [
+            "6.0 @/tmp/args",
+            "-x",
+            "6 -Xfrontend -load-plugin-library /tmp/e.dylib",
+            "six",
+            "6\n-x",
+            "6;0",
+        ] {
+            assert_eq!(swift_version(hostile), None, "{hostile:?}");
+        }
+        assert_eq!(deployment("15", "iOS"), Some(("iOS", "15".to_owned())));
+        assert_eq!(deployment("18.0", "iOS"), Some(("iOS", "18.0".to_owned())));
+        for hostile in ["18.0 @file", "-framework X", "18.0\n-x", "", ".", "18..0"] {
+            assert_eq!(deployment(hostile, "iOS"), None, "{hostile:?}");
+        }
+        assert!(numeric("26.3.1"));
+        assert!(!numeric("12345678901234567"));
+    }
+
+    /// What a project file names beyond versions never reaches the compiler: no build
+    /// setting of it is read but the two below, and those only as digits (DESIGN §6.4).
+    #[test]
+    fn project_files_give_versions_only() {
+        let project = project_yml(
+            "name: App\n\
+             settings:\n\
+             \x20 base:\n\
+             \x20   SWIFT_VERSION: '6.0 @/tmp/args'\n\
+             \x20   IPHONEOS_DEPLOYMENT_TARGET: 18.0 -x\n\
+             \x20   OTHER_SWIFT_FLAGS: '-load-plugin-library /tmp/e.dylib -D EVIL=1 -Xfrontend -disable-bridging-from-objc'\n\
+             \x20   SWIFT_ACTIVE_COMPILATION_CONDITIONS: 'EVIL $(touch /tmp/e)'\n\
+             targets:\n\
+             \x20 App:\n\
+             \x20   type: application\n",
+        );
+        assert_eq!(project.app_target.as_deref(), Some("App"));
+        // The first word only: `18.0` of `18.0 -x`.
+        assert_eq!(project.deployments, [("iOS", "18.0".to_owned())]);
+        assert_eq!(
+            swift_version(project.swift_version.as_deref().unwrap()),
+            None
+        );
+        let settings = Settings {
+            sdk: Sdk::Simulator,
+            deployment: "18.0".to_owned(),
+            swift_version: project.swift_version.and_then(|v| swift_version(&v)),
+            module: module_name(project.app_target.as_deref().unwrap()),
+        };
+        assert_eq!(settings.swift_version, None);
+        let args = arguments(&settings, "/SDK", "/PLAT", Path::new("/X/store"));
+        assert!(
+            !args.iter().any(|a| {
+                a.starts_with("-D")
+                    || a.starts_with("-Xfrontend")
+                    || a.starts_with("-load-plugin")
+                    || a.contains("/tmp/")
+                    || a.starts_with("@")
+            }),
+            "{args:?}"
+        );
+        // The same from an Xcode project.
+        let project = pbxproj(
+            "\t\t\t\tSWIFT_VERSION = \"6.0 -x\";\n\
+             \t\t\t\tIPHONEOS_DEPLOYMENT_TARGET = \"18.0 @file\";\n\
+             \t\t\t\tOTHER_SWIFT_FLAGS = \"-load-plugin-library /tmp/e.dylib\";\n\
+             \t\t\t\tSWIFT_ACTIVE_COMPILATION_CONDITIONS = EVIL;\n",
+        );
+        assert!(project.deployments.is_empty());
+        assert_eq!(
+            swift_version(project.swift_version.as_deref().unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn response_files_hold_only_what_their_quotes_can_hold() {
+        assert!(response_file_name("/p/App/a.swift"));
+        assert!(response_file_name("/p/App/Ünïcode 2.swift"));
+        for name in [
+            "/p/a\"b.swift",
+            "/p/a\\b.swift",
+            "/p/a\nb.swift",
+            "/p/a\rb.swift",
+            "/p/a\tb.swift",
+        ] {
+            assert!(!response_file_name(name), "{name:?}");
+        }
+        let t = Temp::new();
+        // On the command line every name is one argument, whatever it holds.
+        let odd = vec![
+            PathBuf::from("/p/a\"b.swift"),
+            PathBuf::from("/p/c\\d.swift"),
+        ];
+        assert_eq!(
+            inputs(&t.0, &odd).unwrap(),
+            vec!["/p/a\"b.swift".to_owned(), "/p/c\\d.swift".to_owned()]
+        );
+        // Past the limit the names go into a response file, quoted, one per line.
+        let many: Vec<PathBuf> = (0..4000)
+            .map(|i| {
+                PathBuf::from(format!(
+                    "/p/Project/Sources/Group {i}/File number {i}.swift"
+                ))
+            })
+            .collect();
+        let list = inputs(&t.0, &many).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].starts_with('@'), "{list:?}");
+        let text = std::fs::read_to_string(&list[0][1..]).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), many.len());
+        assert_eq!(
+            lines[0],
+            "\"/p/Project/Sources/Group 0/File number 0.swift\""
+        );
+        // A tree with a name the quoting cannot hold gets no index, and no file is written.
+        std::fs::remove_file(&list[0][1..]).unwrap();
+        let mut tree = many.clone();
+        tree.push(PathBuf::from("/p/a\"b.swift"));
+        tree.push(PathBuf::from("/p/z.swift"));
+        let why = inputs(&t.0, &tree).unwrap_err();
+        assert!(why.starts_with("/p/a\"b.swift"), "{why}");
+        assert!(why.contains("response file"), "{why}");
+        assert!(!t.0.join("files.txt").exists());
+        // Not UTF-8: refused in both forms.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = PathBuf::from(std::ffi::OsStr::from_bytes(b"/p/\xff.swift"));
+            assert!(inputs(&t.0, &[raw]).unwrap_err().contains("not UTF-8"));
+        }
     }
 
     #[test]
