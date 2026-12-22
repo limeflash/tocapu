@@ -679,6 +679,9 @@ impl Client {
                     .join(format!("{}-{hash:016x}.log", language.name())),
             )
             .map_err(|e| Error::Other(e.to_string()))?;
+        if matches!(language, lang::Lang::TypeScript | lang::Lang::Vue) && !command.env.is_empty() {
+            lang::write_node_guard(home).map_err(Error::Other)?;
+        }
         let mut cmd = Command::new(&command.program);
         cmd.args(&command.args);
         cmd.envs(command.env.iter().map(|(k, v)| (k, v)));

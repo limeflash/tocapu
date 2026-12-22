@@ -436,12 +436,31 @@ pub fn locate(
         env,
     })
 }
+/// Absolute, because Node runs in the project.
+fn guard_file(home: &Path) -> Result<PathBuf, String> {
+    std::path::absolute(home.join("node-guard.js")).map_err(|e| e.to_string())
+}
+/// Written when a server starts, not when `tocapu doctor` looks where it is.
+pub fn write_node_guard(home: &Path) -> Result<(), String> {
+    let guard = guard_file(home)?;
+    let text = include_str!("node_guard.js");
+    let there = || std::fs::read_to_string(&guard).is_ok_and(|s| s == text);
+    if !there()
+        && let Err(e) = crate::agents::write_file(&guard, text)
+        // Another server that starts at the same time may have written it.
+        && !there()
+    {
+        return Err(format!("cannot write {}: {e}", guard.display()));
+    }
+    Ok(())
+}
 fn package_of(file: &Path) -> Option<&Path> {
     file.ancestors()
         .skip(1)
         .find(|p| p.join("package.json").is_file())
 }
-/// Makes Node load only code of the given packages and of what is installed with them: a project can
+/// Makes Node load only code of the given packages and of what is installed beside them (the user's
+/// global packages, where npm and yarn may put what the servers need): a project can
 /// name modules in its `tsconfig.json` (`vueCompilerOptions.plugins`), and the Vue tools run them.
 fn node_guard<'a>(
     home: &Path,
@@ -457,16 +476,7 @@ fn node_guard<'a>(
             .to_path_buf()
     });
     let roots = std::env::join_paths(roots).map_err(|e| e.to_string())?;
-    let guard = std::path::absolute(home.join("node-guard.js")).map_err(|e| e.to_string())?;
-    let text = include_str!("node_guard.js");
-    let there = || std::fs::read_to_string(&guard).is_ok_and(|s| s == text);
-    if !there()
-        && let Err(e) = crate::agents::write_file(&guard, text)
-        // Another server that starts at the same time may have written it.
-        && !there()
-    {
-        return Err(format!("cannot write {}: {e}", guard.display()));
-    }
+    let guard = guard_file(home)?;
     let path = guard
         .to_string_lossy()
         .replace('\\', "/")
@@ -751,7 +761,10 @@ mod tests {
              console.log(load(process.cwd() + '/plugin.js'));
              if (!process.argv[2]) require('child_process').fork(__filename, ['child']);",
         );
-        let env = node_guard(&dir.join("home"), [package.as_path()].into_iter()).unwrap();
+        let home = dir.join("home");
+        let env = node_guard(&home, [package.as_path()].into_iter()).unwrap();
+        assert!(!home.exists());
+        write_node_guard(&home).unwrap();
         let out = Command::new(node)
             .arg(package.join("main.js"))
             .current_dir(&project)
@@ -841,10 +854,19 @@ mod tests {
         assert!(write("").is_err());
         let found = write("typescript.use_project = true\n").unwrap().tsserver;
         assert_eq!(found, Some(own.join("tsserver.js")));
+        let guarded = |extra: &str| {
+            write(extra)
+                .unwrap()
+                .env
+                .iter()
+                .any(|e| e.0 == "NODE_OPTIONS")
+        };
+        assert!(!guarded("typescript.use_project = true\n"));
         let lib = dir.join("global/typescript/lib");
         std::fs::create_dir_all(&lib).unwrap();
         std::fs::write(lib.join("tsserver.js"), "").unwrap();
         assert!(write("").unwrap().tsserver.is_some());
+        assert!(guarded(""));
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

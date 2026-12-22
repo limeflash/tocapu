@@ -1,5 +1,5 @@
 // Loaded by Node before a language server (`--require`, src/lang.rs). A tsconfig.json can name modules
-// that the server loads and runs; only code of the server's own installation may be loaded here.
+// that the server loads and runs; only code from where the servers are installed may be loaded here.
 'use strict';
 const fs = require('fs');
 const path = require('path');

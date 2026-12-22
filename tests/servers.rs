@@ -54,8 +54,13 @@ fn a_toolchain_of_the_project_needs_the_users_word() {
     );
     let own = home.join(format!("own-analyzer{exe}"));
     write(&own, "");
+    // The user's home, with its own `.git` for the dotfiles, holds it all.
+    let user = home.parent().unwrap().to_owned();
+    std::fs::create_dir_all(user.join(".git")).unwrap();
     let doctor = || {
         let out = Command::new(env!("CARGO_BIN_EXE_tocapu"))
+            .env("HOME", &user)
+            .env("USERPROFILE", &user)
             .args(["doctor", "--home"])
             .arg(&home)
             .current_dir(&one)
@@ -78,6 +83,20 @@ fn a_toolchain_of_the_project_needs_the_users_word() {
         let line = doctor();
         assert!(line.contains("rust.use_project_toolchain = true"), "{line}");
     }
+    // One outside the project is the user's, although it lies in the same `.git`.
+    let toolchain = |path: &Path| {
+        write(
+            &project.join("rust-toolchain.toml"),
+            &format!("[toolchain]\npath = {}\n", quoted(path)),
+        )
+    };
+    write(&home.join("config"), "");
+    write(&user.join(format!("tc/bin/rust-analyzer{exe}")), "");
+    write(&user.join("tc/lib/x"), "");
+    toolchain(&user.join("tc"));
+    let line = doctor();
+    assert!(!line.contains("missing"), "{line}");
+    toolchain(&project.join("tc"));
     write(&home.join("config"), "rust.use_project_toolchain = true\n");
     let line = doctor();
     assert!(!line.contains("missing"), "{line}");

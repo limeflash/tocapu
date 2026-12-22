@@ -141,6 +141,15 @@ impl State {
         }
         let _ = crate::pipe::connect(&self.home, Duration::from_millis(100));
     }
+    /// Keeps the connection of `stop` open: it ends with this process, and that is how `stop` sees that
+    /// all is over.
+    fn wait_for_end(&self) {
+        while !self.ended.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        // The process is gone by then, unless the daemon runs inside another program (tests).
+        thread::sleep(Duration::from_millis(500));
+    }
 }
 fn object(fields: Vec<(&str, crate::json::Value)>) -> crate::json::Value {
     crate::json::Value::Obj(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
@@ -192,6 +201,9 @@ fn serve_connection(mut conn: crate::pipe::Conn, state: Arc<State>) {
             ]),
         );
         state.shutdown();
+        if hello.str_at("kind") == Some("admin") {
+            state.wait_for_end();
+        }
         return;
     }
     match hello.str_at("kind").unwrap_or("") {
@@ -302,12 +314,7 @@ fn serve_connection(mut conn: crate::pipe::Conn, state: Arc<State>) {
             reply(&mut conn, object(vec![("text", string(&text))]));
             if hello.str_at("cmd") == Some("stop") {
                 state.shutdown();
-                // The connection ends with this process: that is how `stop` sees that all is over.
-                while !state.ended.load(Ordering::SeqCst) {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                // The process is gone by then, unless the daemon runs inside another program (tests).
-                thread::sleep(Duration::from_millis(500));
+                state.wait_for_end();
             }
         }
         _ => (),
@@ -591,6 +598,10 @@ mod tests {
             exchange(&mut newer, object(fields)).get("retire"),
             Some(&Value::Bool(true))
         );
+        // `tocapu stop` of an update: the connection ends when the daemon is done, not before.
+        let _ = pipe::read_line(&mut BufReader::new(newer));
+        let log = fs::read_to_string(home.join("logs/daemon.log")).unwrap();
+        assert!(log.trim_end().ends_with(" exit"), "{log}");
         drop(session);
         daemon.join().unwrap();
         let _ = fs::remove_dir_all(home); // Windows may still hold the log file

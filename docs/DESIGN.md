@@ -90,6 +90,7 @@ Everything is under one directory in the user's home: `~/.tocapu/` (`%USERPROFIL
 | Path | What | Written by |
 |---|---|---|
 | `config` | Optional. Lines of `key = value`: extra allowed roots, paths of language servers, limits. Absent means defaults | the user, `tocapu install`, `tocapu doctor --write` |
+| `node-guard.js` | Loaded by Node before the TypeScript and Vue servers (§6.4); written again if it differs | daemon |
 | `daemon.lock` | Empty. Held (an exclusive `File::try_lock`) by the running daemon for its whole life. On Windows a locked file cannot be read by others, hence the next row | daemon |
 | `daemon.pid` | The daemon's process id, build, and how it was started; for `status` and `doctor` | daemon |
 | `daemon.sock` | macOS: the Unix socket. If the path is longer than 100 bytes (the limit of `sun_path` on macOS is 104), `/tmp/tocapu-<uid>/daemon.sock` instead, in a directory created with mode 0700 and checked to be owned by the user | daemon |
@@ -710,7 +711,7 @@ Opening a project with a language server is not a passive act, and the user shou
 | Server | Runs code from the project | Control |
 |---|---|---|
 | rust-analyzer | build scripts (`build.rs`) and procedural macros of the project and of its dependencies, through `cargo`; `cargo check` on save. A `rust-toolchain.toml` can make rustup download a toolchain (§4.1) | `rust.run_build_code = false` in `config` turns off build scripts, proc macros and check on save (analysis is then poorer). `cargo` still runs, and with it a `rustc-wrapper` that the project's `.cargo/config.toml` names |
-| typescript-language-server, vue-language-server | by default the project's own TypeScript, and the modules that `vueCompilerOptions.plugins` in the chain of `tsconfig.json` names. tsserver takes its own plugins (`compilerOptions.plugins`) from the project only with `--allowLocalPluginLoads` (**source**: `tsserver.js` of TypeScript 6), which is not given | off by default: Node is started with `node_guard.js`, which lets it load code only from the installation of the servers; the Vue tools then go on without the plugin. `typescript.use_project = true` allows both |
+| typescript-language-server, vue-language-server | by default the project's own TypeScript, and the modules that `vueCompilerOptions.plugins` in the chain of `tsconfig.json` names. tsserver takes its own plugins (`compilerOptions.plugins`) from the project only with `--allowLocalPluginLoads` (**source**: `tsserver.js` of TypeScript 6), which is not given | off by default: Node is started with `node_guard.js`, which lets it load code only from where the servers are installed (the user's global packages: npm and yarn may put there what a server needs); the Vue tools then go on without the plugin. `typescript.use_project = true` allows both |
 | gopls | the `go` command, which honours `go.mod` (including downloading the toolchain it names) and `GOFLAGS` | none in the first version |
 | pyright, basedpyright | the Python interpreter it finds (the project's virtual environment), to ask for its search paths | off by default (§4.4); `python.use_project = true` allows it |
 
