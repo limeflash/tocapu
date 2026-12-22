@@ -5,8 +5,8 @@ use crate::{
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -225,7 +225,7 @@ pub struct Client {
     child: Mutex<Child>,
     #[cfg(windows)]
     job: Mutex<Option<Job>>,
-    out: Arc<Mutex<ChildStdin>>,
+    out: Outbox,
     pending: Arc<Mutex<Pending>>,
     pub state: Arc<Mutex<State>>,
     dead: Arc<AtomicBool>,
@@ -266,11 +266,81 @@ fn vue_project(text: &str) -> bool {
     text.contains("\"vue\"")
 }
 
-fn send(out: &Mutex<ChildStdin>, value: &Value) -> io::Result<()> {
-    let body = json::to_string(value);
-    let mut out = lock(out);
-    write!(out, "Content-Length: {}\r\n\r\n{}", body.len(), body)?;
-    out.flush()
+/// A server that has taken nothing of a message for this long is stuck: it is replaced on the next call.
+/// Twice the longest call, because a busy server with one thread reads nothing while it works.
+const STUCK: Duration = Duration::from_secs(120);
+/// Bytes that may wait for a server that does not read.
+const QUEUE_LIMIT: usize = 64 * 1024 * 1024;
+
+/// The messages on their way to one server. A thread of its own writes them, so that a server that
+/// stops reading its input holds up no caller: a pipe takes only some kilobytes, and a write to a
+/// full one has no deadline.
+#[derive(Clone)]
+struct Outbox {
+    queue: mpsc::Sender<Vec<u8>>,
+    /// When the piece being written now was begun.
+    writing: Arc<Mutex<Option<Instant>>>,
+    /// Bytes in the queue, with the message being written.
+    waiting: Arc<AtomicUsize>,
+    dead: Arc<AtomicBool>,
+}
+impl Outbox {
+    fn new(
+        mut stdin: impl Write + Send + 'static,
+        pending: Arc<Mutex<Pending>>,
+        dead: Arc<AtomicBool>,
+    ) -> Self {
+        let (queue, messages) = mpsc::channel::<Vec<u8>>();
+        let writing = Arc::new(Mutex::new(None));
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let (progress, left, failed) = (writing.clone(), waiting.clone(), dead.clone());
+        std::thread::spawn(move || {
+            for message in messages {
+                // In pieces, so that a large message to a slow server is seen to move.
+                for piece in message.chunks(16 * 1024) {
+                    *lock(&progress) = Some(Instant::now());
+                    if stdin.write_all(piece).is_err() {
+                        failed.store(true, Ordering::SeqCst);
+                        lock(&pending).clear();
+                        *lock(&progress) = None;
+                        return;
+                    }
+                }
+                let _ = stdin.flush();
+                *lock(&progress) = None;
+                left.fetch_sub(message.len(), Ordering::SeqCst);
+            }
+        });
+        Self {
+            queue,
+            writing,
+            waiting,
+            dead,
+        }
+    }
+    /// Never waits. The order of the calls is the order in which the server gets the messages.
+    fn send(&self, value: &Value) -> Result<(), Error> {
+        if self.dead.load(Ordering::SeqCst) {
+            return Err(Error::Stopped);
+        }
+        let body = json::to_string(value);
+        let message = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+        // A message of any size may go to a server that has read all before it.
+        let before = self.waiting.fetch_add(message.len(), Ordering::SeqCst);
+        if before != 0 && before.saturating_add(message.len()) > QUEUE_LIMIT {
+            self.waiting.fetch_sub(message.len(), Ordering::SeqCst);
+            return Err(Error::Other(
+                "the language server is not reading its input; call again".into(),
+            ));
+        }
+        self.queue
+            .send(message.into_bytes())
+            .map_err(|_| Error::Stopped)
+    }
+    /// How long the server has taken nothing of what is being written.
+    fn stalled(&self) -> Duration {
+        lock(&self.writing).map_or(Duration::ZERO, |since| since.elapsed())
+    }
 }
 
 fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
@@ -360,7 +430,7 @@ fn server_reply(
 }
 fn reader(
     stdout: impl Read,
-    out: Arc<Mutex<ChildStdin>>,
+    out: Outbox,
     pending: Arc<Mutex<Pending>>,
     state: Arc<Mutex<State>>,
     dead: Arc<AtomicBool>,
@@ -391,7 +461,7 @@ fn reader(
                         ),
                     ]),
                 };
-                let _ = send(&out, &answer);
+                let _ = out.send(&answer);
             } else if let Some(params) = msg.get("params") {
                 if method == "tsserver/request" {
                     for (id, command, args) in relay_triples(params) {
@@ -401,14 +471,11 @@ fn reader(
                             let body = relay
                                 .and_then(|f| f(&command, &args))
                                 .unwrap_or(Value::Null);
-                            let _ = send(
-                                &out,
-                                &obj(vec![
-                                    ("jsonrpc", s("2.0")),
-                                    ("method", s("tsserver/response")),
-                                    ("params", relay_response(id, body)),
-                                ]),
-                            );
+                            let _ = out.send(&obj(vec![
+                                ("jsonrpc", s("2.0")),
+                                ("method", s("tsserver/response")),
+                                ("params", relay_response(id, body)),
+                            ]));
                         });
                     }
                     continue;
@@ -561,10 +628,10 @@ impl Client {
             .stdout
             .take()
             .ok_or_else(|| Error::Other("server stdout unavailable".into()))?;
-        let out = Arc::new(Mutex::new(stdin));
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let state = Arc::new(Mutex::new(State::default()));
         let dead = Arc::new(AtomicBool::new(false));
+        let out = Outbox::new(stdin, pending.clone(), dead.clone());
         let relay = Arc::new(Mutex::new(None));
         {
             let (o, p, s, d, r) = (
@@ -740,21 +807,23 @@ impl Client {
         ))
     }
     pub fn alive(&self) -> bool {
-        !self.dead.load(Ordering::SeqCst) && lock(&self.child).try_wait().is_ok_and(|s| s.is_none())
+        !self.dead.load(Ordering::SeqCst)
+            && !self.stuck()
+            && lock(&self.child).try_wait().is_ok_and(|s| s.is_none())
+    }
+    /// The process runs, but no longer reads what it is sent.
+    pub fn stuck(&self) -> bool {
+        self.out.stalled() >= STUCK
     }
     pub fn set_relay(&self, relay: Relay) {
         *lock(&self.relay) = Some(relay);
     }
     pub fn notify(&self, method: &str, params: Value) -> Result<(), Error> {
-        send(
-            &self.out,
-            &obj(vec![
-                ("jsonrpc", s("2.0")),
-                ("method", s(method)),
-                ("params", params),
-            ]),
-        )
-        .map_err(|_| Error::Stopped)
+        self.out.send(&obj(vec![
+            ("jsonrpc", s("2.0")),
+            ("method", s(method)),
+            ("params", params),
+        ]))
     }
     pub fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, Error> {
         if !self.alive() {
@@ -763,19 +832,15 @@ impl Client {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         lock(&self.pending).insert(id, tx);
-        if send(
-            &self.out,
-            &obj(vec![
-                ("jsonrpc", s("2.0")),
-                ("id", number(id)),
-                ("method", s(method)),
-                ("params", params),
-            ]),
-        )
-        .is_err()
-        {
+        // Sent after the id is in `pending`: a server that dies meanwhile is seen here or empties the map.
+        if let Err(e) = self.out.send(&obj(vec![
+            ("jsonrpc", s("2.0")),
+            ("id", number(id)),
+            ("method", s(method)),
+            ("params", params),
+        ])) {
             lock(&self.pending).remove(&id);
-            return Err(Error::Stopped);
+            return Err(e);
         }
         match rx.recv_timeout(timeout) {
             Ok(msg) => {
@@ -1099,6 +1164,10 @@ impl Client {
         Err(Error::Timeout)
     }
     pub fn status_text(&self) -> String {
+        let stalled = self.out.stalled().as_secs();
+        if stalled >= 5 {
+            return format!("not reading its input for {stalled} s");
+        }
         let st = lock(&self.state);
         if !st.message.is_empty() {
             st.message.clone()
@@ -1375,6 +1444,86 @@ mod tests {
     #[test]
     fn uri_encoding() {
         assert!(uri(Path::new("/tmp/é space.rs")).ends_with("/tmp/%C3%A9%20space.rs"));
+    }
+    /// A server's input that takes nothing until the test lets it.
+    struct Gate(mpsc::Receiver<()>, Arc<Mutex<Vec<u8>>>);
+    impl Write for Gate {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.recv().map_err(|_| io::ErrorKind::BrokenPipe)?;
+            lock(&self.1).extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    #[test]
+    fn a_server_that_does_not_read_holds_up_no_sender() {
+        let (open, gate) = mpsc::channel();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let pending: Arc<Mutex<Pending>> = Arc::default();
+        let dead = Arc::new(AtomicBool::new(false));
+        let out = Outbox::new(Gate(gate, written.clone()), pending.clone(), dead.clone());
+        assert_eq!(out.stalled(), Duration::ZERO);
+        let big = "x".repeat(1_000_000);
+        let (tx, done) = mpsc::channel();
+        let sender = out.clone();
+        std::thread::spawn(move || {
+            for text in [big.as_str(), "second", "third"] {
+                sender.send(&s(text)).unwrap();
+            }
+            tx.send(()).unwrap();
+        });
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("send waited for the server");
+        until("the stall is not seen", || !out.stalled().is_zero());
+        assert!(matches!(
+            out.send(&s(&"x".repeat(QUEUE_LIMIT))),
+            Err(Error::Other(_))
+        ));
+
+        // Once it reads again, everything arrives, whole and in order.
+        for _ in 0..200 {
+            open.send(()).unwrap();
+        }
+        until("the messages did not arrive", || {
+            lock(&written).ends_with(b"\"third\"") && out.stalled().is_zero()
+        });
+        until("the queue is not counted down", || {
+            out.waiting.load(Ordering::SeqCst) == 0
+        });
+        let bytes = lock(&written).clone();
+        let mut input = bytes.as_slice();
+        for length in [1_000_000, 6, 5] {
+            let Ok(Some(Value::Str(text))) = read_message(&mut input) else {
+                panic!("a message is broken");
+            };
+            assert_eq!(text.len(), length);
+        }
+
+        // Its input closes: calls in flight end, later ones are refused.
+        let (tx, answer) = mpsc::channel();
+        lock(&pending).insert(1, tx);
+        drop(open);
+        for _ in 0..200 {
+            let _ = out.send(&s("late"));
+        }
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(dead.load(Ordering::SeqCst));
+        until("a dead server is shown as stuck", || {
+            out.stalled().is_zero()
+        });
+        assert!(matches!(out.send(&s("later")), Err(Error::Stopped)));
     }
     #[test]
     fn framing() {
