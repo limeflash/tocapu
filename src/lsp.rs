@@ -426,6 +426,10 @@ pub struct Client {
 /// A hash of the text as rust-analyzer has it. `None`: there is no such file.
 type ServerText = Option<u64>;
 fn server_text(path: &Path) -> ServerText {
+    // A file that became a link to a device counts as gone (`stamps`), and has no end.
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
     // It takes a file that is not UTF-8 as empty.
     let text = String::from_utf8(std::fs::read(path).ok()?).unwrap_or_default();
     Some(text_hash(&text))
@@ -2698,6 +2702,11 @@ mod tests {
         diagnostics_pushed(&mut st, file, &empty);
         assert!(st.diagnostics[file].is_empty());
         assert_eq!(st.diagnostic_pushes[file], 2);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_device_has_no_text() {
+        assert_eq!(server_text(Path::new("/dev/zero")), None);
     }
     #[test]
     fn folders_that_rust_analyzer_registers() {

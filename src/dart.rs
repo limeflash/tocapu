@@ -224,7 +224,11 @@ fn resolve_include(file: &Path, top: &Path, from: &Path, uri: &str) -> Option<Ta
             Ok(text) => text,
             Err(why) => return Some(Target::Unknown(why)),
         };
-        let json = crate::json::parse(&text).ok()?;
+        // What is not as pub writes it, the server may read in another way: not guessed at.
+        let odd = |what: &str| Some(Target::Unknown(format!("a package list that {what}")));
+        let Ok(json) = crate::json::parse(&text) else {
+            return odd("is not JSON");
+        };
         // `get` takes the first of two keys, Dart the last.
         let twice = |value: &Value| {
             let Value::Obj(members) = value else {
@@ -233,11 +237,14 @@ fn resolve_include(file: &Path, top: &Path, from: &Path, uri: &str) -> Option<Ta
             let mut seen = std::collections::BTreeSet::new();
             !members.iter().all(|(key, _)| seen.insert(key))
         };
-        let packages = json.get("packages")?.as_array()?;
-        if twice(&json) || packages.iter().any(twice) {
-            return Some(Target::Unknown(
-                "a package list that names a key twice".to_owned(),
-            ));
+        if twice(&json) {
+            return odd("names a key twice");
+        }
+        let Some(packages) = json.get("packages").and_then(Value::as_array) else {
+            return odd("has no list of packages");
+        };
+        if packages.iter().any(twice) {
+            return odd("names a key twice");
         }
         for package in packages {
             // An entry without what it needs is skipped: the search goes on.
@@ -269,6 +276,8 @@ fn resolve_include(file: &Path, top: &Path, from: &Path, uri: &str) -> Option<Ta
                 None if scheme_of(root_uri).is_some()
                     || root_uri.starts_with('/')
                     || Path::new(root_uri).is_absolute()
+                    // In a URI `a//../b` is `a/b`, in a path `b`.
+                    || root_uri.contains("//")
                     || root_uri.contains(['\\', '%', '?', '#']) =>
                 {
                     return Some(Target::Unknown(
@@ -284,6 +293,7 @@ fn resolve_include(file: &Path, top: &Path, from: &Path, uri: &str) -> Option<Ta
                 Some(Value::Str(lib))
                     if scheme_of(lib).is_none()
                         && !lib.starts_with('/')
+                        && !lib.contains("//")
                         && !lib.contains(['\\', '%', '?', '#'])
                         && !lib.split('/').any(|part| part == "..") =>
                 {
@@ -301,6 +311,10 @@ fn resolve_include(file: &Path, top: &Path, from: &Path, uri: &str) -> Option<Ta
     }
     if let Some(scheme) = scheme_of(uri) {
         return Some(Target::Unknown(format!("one with the scheme `{scheme}:`")));
+    }
+    // `//x/y` names a host, and `..` after an empty part takes that part away.
+    if uri.contains("//") {
+        return Some(Target::Unknown("one with an empty part".to_owned()));
     }
     if Path::new(uri).is_absolute() {
         if uri.split('/').any(|part| part == "." || part == "..") {
@@ -910,9 +924,9 @@ formatter:
             );
         }
         std::fs::write(&config, "not json").unwrap();
-        assert_eq!(declared_at(&t.0.join("pkg")), None);
+        assert!(declared_at(&t.0.join("pkg")).is_some());
         std::fs::write(&config, "{\"packages\": \"x\"}").unwrap();
-        assert_eq!(declared_at(&t.0.join("pkg")), None);
+        assert!(declared_at(&t.0.join("pkg")).is_some());
         std::fs::remove_file(&config).unwrap();
         assert_eq!(declared_at(&t.0.join("pkg")), None);
         // The list as a link to a device, or too large: a declaration, not a hang.
@@ -979,13 +993,21 @@ formatter:
             "\"file:///x\"",
             "\"/x\"",
             "\"l%69b/\"",
+            "\"lib//\"",
             "1",
         ] {
             let found = list(uri).unwrap_or_else(|| panic!("not refused: {uri}"));
             assert!(found.what.contains("packageUri"), "{uri}: {}", found.what);
         }
         // The package list and the server must mean the same folder.
-        for root in ["../../p%75b", "/pub", "../../pub?x", "../../pub#x", "x:pub"] {
+        for root in [
+            "../../p%75b",
+            "/pub",
+            "../../pub?x",
+            "../../pub#x",
+            "../../a//../pub",
+            "x:pub",
+        ] {
             t.write(
                 "proj3/.dart_tool/package_config.json",
                 &format!("{{\"packages\": [{{\"name\": \"pub\", \"rootUri\": \"{root}\"}}]}}"),
@@ -1000,11 +1022,21 @@ formatter:
         }
         for text in [
             r#"{"packages": [{"name": "pub", "rootUri": "../../none", "rootUri": "../../pub"}]}"#,
-            r#"{"packages": [], "packages": [{"name": "pub", "rootUri": "../../pub"}]}"#,
+            r#"{"packages": 0, "packages": [{"name": "pub", "rootUri": "../../pub"}]}"#,
         ] {
             t.write("proj3/.dart_tool/package_config.json", text);
             let found = declared_at(&t.0.join("proj3")).expect(text);
             assert!(found.what.contains("twice"), "{}", found.what);
+        }
+        for text in ["", "{", "[]", "{}", r#"{"packages": 0}"#] {
+            t.write("proj3/.dart_tool/package_config.json", text);
+            let found = declared_at(&t.0.join("proj3")).expect(text);
+            assert!(found.what.contains("package list"), "{}", found.what);
+        }
+        for uri in ["a//../pub/x.yaml", "//pub/x.yaml"] {
+            t.write("proj5/analysis_options.yaml", &format!("include: {uri}\n"));
+            let found = declared_at(&t.0.join("proj5")).expect(uri);
+            assert!(found.what.contains("empty part"), "{}", found.what);
         }
         for uri in [
             "lints/../pub/x.yaml",
