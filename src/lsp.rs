@@ -2,7 +2,7 @@ use crate::{
     json::{self, Value},
     lang,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -74,6 +74,9 @@ pub struct State {
     pub progress: String,
     pub progress_tokens: BTreeSet<String>,
     pub index_ended: Option<Instant>,
+    /// What the server registered last (`registered_folders`), and their files at that time.
+    folders: Vec<PathBuf>,
+    folder_files: Stamps,
     /// Set when the server was told files changed; cleared when an index run ends.
     pub index_expected: Option<Instant>,
     pub requests: BTreeSet<String>,
@@ -239,24 +242,29 @@ pub struct Client {
     index_required: bool,
     /// The project root and what its files looked like at the last call (see `watches`).
     watched: Mutex<(PathBuf, Stamps)>,
+    /// The last file that rust-analyzer was told of and may not have read yet.
+    unread: Mutex<Option<(PathBuf, Instant)>>,
     relay: Arc<Mutex<Option<Relay>>>,
 }
 
 /// Modification time and length of each watched file.
 type Stamps = HashMap<PathBuf, (std::time::SystemTime, u64)>;
 
-/// Servers that keep the old text of a closed file until the client says it changed: gopls and
-/// sourcekit-lsp; basedpyright sees a change but not a new file.
+/// Servers that keep the old text of a closed file until the client says it changed: gopls,
+/// sourcekit-lsp and rust-analyzer (as it is set here); basedpyright sees a change but not a new file.
 fn watches(language: lang::Lang) -> bool {
     matches!(
         language,
-        lang::Lang::Swift | lang::Lang::Go | lang::Lang::Python
+        lang::Lang::Swift | lang::Lang::Go | lang::Lang::Python | lang::Lang::Rust
     )
 }
 fn watched_file(language: lang::Lang, name: &str) -> bool {
     let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
     match language {
         lang::Lang::Swift => ext == "swift",
+        lang::Lang::Rust => {
+            ext == "rs" || matches!(name, "Cargo.toml" | "Cargo.lock" | "rust-analyzer.toml")
+        }
         lang::Lang::Go => ext == "go" || matches!(name, "go.mod" | "go.sum" | "go.work"),
         lang::Lang::Python => {
             matches!(ext, "py" | "pyi") || matches!(name, "pyproject.toml" | "pyrightconfig.json")
@@ -265,9 +273,25 @@ fn watched_file(language: lang::Lang, name: &str) -> bool {
     }
 }
 // ponytail: walks the project on each call; keep a watcher thread if a project is large enough to notice.
-fn stamps(root: &Path, language: lang::Lang) -> Stamps {
-    fn walk(dir: &Path, language: lang::Lang, out: &mut Stamps) {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+fn stamps<'a>(roots: impl IntoIterator<Item = &'a PathBuf>, language: lang::Lang) -> Stamps {
+    fn walk(dir: &Path, language: lang::Lang, seen: &mut HashSet<PathBuf>, out: &mut Stamps) {
+        // One root can be inside another.
+        if !seen.insert(dir.to_path_buf()) {
+            return;
+        }
+        let entries: Vec<_> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        // Cargo marks its target folder, under any name, but not one that was there before.
+        let holds =
+            |name| language == lang::Lang::Rust && entries.iter().any(|e| e.file_name() == name);
+        if holds("CACHEDIR.TAG") {
+            return;
+        }
+        let package = holds("Cargo.toml");
+        for entry in &entries {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             let Ok(kind) = entry.file_type() else {
@@ -276,9 +300,10 @@ fn stamps(root: &Path, language: lang::Lang) -> Stamps {
             if kind.is_dir() {
                 let skipped = name.starts_with('.')
                     || matches!(&*name, "node_modules" | "venv" | "__pycache__")
-                    || language == lang::Lang::Go && name == "vendor";
+                    || language == lang::Lang::Go && name == "vendor"
+                    || package && name == "target";
                 if !skipped {
-                    walk(&entry.path(), language, out);
+                    walk(&entry.path(), language, seen, out);
                 }
             } else if watched_file(language, &name)
                 && let Ok(meta) = entry.metadata()
@@ -288,9 +313,25 @@ fn stamps(root: &Path, language: lang::Lang) -> Stamps {
             }
         }
     }
-    let mut out = HashMap::new();
-    walk(root, language, &mut out);
+    let (mut seen, mut out) = (HashSet::new(), HashMap::new());
+    for root in roots {
+        walk(root, language, &mut seen, &mut out);
+    }
     out
+}
+/// The folders whose Rust files the server asks to be told about: also path dependencies outside the
+/// project and the output of build scripts.
+fn registered_folders(params: &Value) -> Vec<PathBuf> {
+    let list = |value: Option<&Value>| value.and_then(Value::as_array).unwrap_or(&[]).to_vec();
+    list(params.get("registrations"))
+        .iter()
+        .filter_map(|registration| registration.get("registerOptions"))
+        .flat_map(|options| list(options.get("watchers")))
+        .filter_map(|watcher| {
+            let folder = watcher.str_at("globPattern")?.strip_suffix("/**/*.rs")?;
+            Some(PathBuf::from(folder))
+        })
+        .collect()
 }
 /// The `changes` of `workspace/didChangeWatchedFiles`: 1 is created, 2 changed, 3 deleted.
 fn changed_files(before: &Stamps, now: &Stamps) -> Vec<Value> {
@@ -341,6 +382,8 @@ fn vue_project(text: &str) -> bool {
 /// A server that has taken nothing of a message for this long is stuck: it is replaced on the next call.
 /// Twice the longest call, because a busy server with one thread reads nothing while it works.
 const STUCK: Duration = Duration::from_secs(120);
+/// How long a call waits for rust-analyzer to read the files that it was told of.
+const UNREAD: Duration = Duration::from_secs(3);
 /// Bytes that may wait for a server that does not read.
 const QUEUE_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -516,6 +559,16 @@ fn reader(
         if let Some(method) = msg.str_at("method") {
             if let Some(id) = msg.get("id") {
                 lock(&state).requests.insert(method.to_string());
+                if language == lang::Lang::Rust && method == "client/registerCapability" {
+                    let folders = registered_folders(msg.get("params").unwrap_or(&Value::Null));
+                    // Before the answer: the server reads these files next.
+                    let files = stamps(&folders, language);
+                    if !folders.is_empty() {
+                        let mut st = lock(&state);
+                        st.folders = folders;
+                        st.folder_files = files;
+                    }
+                }
                 let answer = match server_reply(method, msg.get("params"), &root, python.as_deref())
                 {
                     Ok(v) => obj(vec![
@@ -706,7 +759,7 @@ impl Client {
         }
         // Before the server reads them: a change from here on is reported to it.
         let before = if watches(language) {
-            stamps(root, language)
+            stamps([&root.to_path_buf()], language)
         } else {
             HashMap::new()
         };
@@ -754,6 +807,7 @@ impl Client {
             spawned,
             initialized: Mutex::new(Duration::ZERO),
             watched: Mutex::new((root.to_path_buf(), before)),
+            unread: Mutex::new(None),
             index_required: language == lang::Lang::Swift
                 || language == lang::Lang::Cpp
                     && [
@@ -829,7 +883,7 @@ impl Client {
                 "initializationOptions",
                 match language {
                     lang::Lang::Rust => obj(vec![
-                        ("files", obj(vec![("watcher", s("server"))])),
+                        ("files", obj(vec![("watcher", s("client"))])),
                         (
                             "workspace",
                             obj(vec![(
@@ -1079,9 +1133,21 @@ impl Client {
             return;
         }
         let mut watched = lock(&self.watched);
-        let now = stamps(&watched.0, self.language);
-        let changes = changed_files(&watched.1, &now);
+        let (folders, files) = {
+            let mut st = lock(&self.state);
+            (st.folders.clone(), std::mem::take(&mut st.folder_files))
+        };
+        for (path, stamp) in files {
+            watched.1.entry(path).or_insert(stamp);
+        }
+        let now = stamps(std::iter::once(&watched.0).chain(&folders), self.language);
+        let mut changes = changed_files(&watched.1, &now);
         if !changes.is_empty() {
+            let unread = if self.language == lang::Lang::Rust {
+                self.last_unread(&mut changes)
+            } else {
+                None
+            };
             let new_or_gone = now.len() != watched.1.len()
                 || now.keys().any(|path| !watched.1.contains_key(path));
             // Before the message: its answer may come at once.
@@ -1098,6 +1164,9 @@ impl Client {
                 // The old stamps stay, so the next call reports the same changes.
                 return;
             }
+            if let Some(path) = unread {
+                *lock(&self.unread) = Some((path, Instant::now()));
+            }
             if self.language == lang::Lang::Go {
                 if new_go_package(&watched.1, &now) {
                     self.reload_folder(&watched.0);
@@ -1106,6 +1175,47 @@ impl Client {
             }
         }
         watched.1 = now;
+    }
+    /// Puts last the change by which `has_read` can tell that all of them were taken in: the server
+    /// reads the files in this order, but not one that is open.
+    fn last_unread(&self, changes: &mut Vec<Value>) -> Option<PathBuf> {
+        let mut docs = lock(&self.docs);
+        let path_of = |change: &Value| decode_file_uri(change.str_at("uri")?);
+        for path in changes.iter().filter_map(path_of) {
+            if docs.contains_key(&path) && !path.exists() {
+                let doc = obj(vec![("uri", s(&uri(&path)))]);
+                let _ = self.notify("textDocument/didClose", obj(vec![("textDocument", doc)]));
+                docs.remove(&path);
+            }
+        }
+        let last = changes
+            .iter()
+            .position(|change| path_of(change).is_some_and(|path| !docs.contains_key(&path)))?;
+        let change = changes.remove(last);
+        let path = path_of(&change);
+        changes.push(change);
+        path
+    }
+    /// Whether the server's text of this file is the one on the disk.
+    fn has_read(&self, path: &Path, timeout: Duration) -> bool {
+        let plain = |text: &str| text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+        let answer = self.request(
+            "rust-analyzer/viewFileText",
+            obj(vec![("uri", s(&uri(path)))]),
+            timeout,
+        );
+        match (answer, std::fs::read_to_string(path)) {
+            // A server that does not know this request.
+            (Err(Error::Rpc(-32601, _)), _) => true,
+            (Ok(Value::Str(known)), Ok(text)) => plain(&known) == plain(&text),
+            // It is gone; other errors mean "ask again".
+            (Err(Error::Rpc(code, _)), Err(e)) => {
+                code != -32801 && e.kind() == io::ErrorKind::NotFound
+            }
+            // Not UTF-8, or not readable.
+            (_, Err(e)) => e.kind() != io::ErrorKind::NotFound,
+            _ => false,
+        }
     }
     /// gopls 0.25 does not look for packages in a folder that it did not know. Taken out and put in
     /// again, the project is loaded anew inside gopls, and the next request waits for that (0.1 s; 1.4 s
@@ -1212,7 +1322,27 @@ impl Client {
                 && (st.quiescent && st.health != "error"
                     || python && self.spawned.elapsed() > Duration::from_secs(5))
             {
-                return Ok(());
+                drop(st);
+                let unread = lock(&self.unread).clone();
+                let Some((path, told)) = unread else {
+                    return Ok(());
+                };
+                // Then the status is looked at again: by now it says so if the project is reloaded.
+                // A file that the server leaves out (`files.exclude`) is never read.
+                let left = deadline.saturating_duration_since(Instant::now());
+                if self.has_read(&path, left.min(UNREAD)) || told.elapsed() >= UNREAD {
+                    let mut unread = lock(&self.unread);
+                    if *unread == Some((path, told)) {
+                        *unread = None;
+                    }
+                } else if !self.alive() {
+                    return Err(Error::Stopped.to_string());
+                } else if left.is_zero() {
+                    return Err(Error::Timeout.to_string());
+                } else {
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+                continue;
             }
             if Instant::now() >= deadline {
                 return Err(loading_message(self.language, &st, self.spawned.elapsed()));
@@ -1552,6 +1682,23 @@ mod tests {
         assert!(!vue_project(r#"{"dependencies":{"vue-router":"4"}}"#));
     }
     #[test]
+    fn folders_that_rust_analyzer_registers() {
+        let params = json::parse(
+            r#"{"registrations":[{"id":"w","method":"workspace/didChangeWatchedFiles","registerOptions":{"watchers":[
+                {"globPattern":"/Users/me/acme/**/*.rs"},{"globPattern":"/Users/me/acme/**/*.md"},
+                {"globPattern":"C:\\work\\acme/**/*.rs"},{"globPattern":"/Users/me/acme/Cargo.toml"}]}},
+                {"id":"d","method":"textDocument/didSave"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            registered_folders(&params),
+            [
+                PathBuf::from("/Users/me/acme"),
+                PathBuf::from(r"C:\work\acme")
+            ]
+        );
+    }
+    #[test]
     fn configuration_reply() {
         let params = json::parse(
             r#"{"items":[{"section":"gopls"},{"section":"other"},{"section":"python"}]}"#,
@@ -1633,16 +1780,16 @@ mod tests {
             write(name, "1");
         }
         let go = lang::Lang::Go;
-        let before = stamps(&root, go);
+        let before = stamps([&root], go);
         assert_eq!(before.len(), 4);
-        assert!(changed_files(&before, &stamps(&root, go)).is_empty());
+        assert!(changed_files(&before, &stamps([&root], go)).is_empty());
         write("sub/changed.go", "longer");
         write("sub/new.go", "1");
         write("vendor/new.go", "1");
         write(".git/new.go", "1");
         write("b.py", "1");
         std::fs::remove_file(root.join("gone.go")).unwrap();
-        let mut found: Vec<_> = changed_files(&before, &stamps(&root, go))
+        let mut found: Vec<_> = changed_files(&before, &stamps([&root], go))
             .iter()
             .map(|change| {
                 let uri = change.str_at("uri").unwrap();
@@ -1653,8 +1800,30 @@ mod tests {
         found.sort();
         let expected = [("changed.go", 2), ("gone.go", 3), ("new.go", 1)];
         assert_eq!(found, expected.map(|(name, kind)| (name.to_string(), kind)));
-        assert_eq!(stamps(&root, lang::Lang::Python).len(), 2);
-        assert!(stamps(&root, lang::Lang::Rust).is_empty());
+        assert_eq!(stamps([&root], lang::Lang::Python).len(), 2);
+        assert!(stamps([&root], lang::Lang::Rust).is_empty());
+        // Of a target folder only what the server asks for, and `src/target` is no such folder.
+        for dir in ["target/out", "src/target", "marked/debug"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            write(&format!("{dir}/x.rs"), "1");
+        }
+        write("Cargo.toml", "1");
+        write("marked/CACHEDIR.TAG", "1");
+        let watched = |roots: &[PathBuf]| {
+            let mut found: Vec<_> = stamps(roots, lang::Lang::Rust).into_keys().collect();
+            found.sort();
+            found
+        };
+        let (manifest, module) = (root.join("Cargo.toml"), root.join("src/target/x.rs"));
+        assert_eq!(
+            watched(std::slice::from_ref(&root)),
+            [manifest.clone(), module.clone()]
+        );
+        let out = root.join("target/out");
+        assert_eq!(
+            watched(&[root.clone(), out.clone(), root.join("src")]),
+            [manifest, module, out.join("x.rs")]
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
