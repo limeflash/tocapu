@@ -391,6 +391,18 @@ fn split_comment(line: &str) -> (&str, &str) {
     (code, &comment[quote..])
 }
 
+/// Whether a line is a plain key of the top level, `linter:` or `linter: …`.
+fn starts_a_key(code: &str) -> bool {
+    code.split_once(':').is_some_and(|(key, rest)| {
+        !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            && !key.starts_with('-')
+            && (rest.is_empty() || rest.starts_with(BLANK))
+    })
+}
+
 /// Whether `text` has a YAML anchor, which could carry a key's name to another place.
 fn has_anchor(text: &str) -> bool {
     text.match_indices('&').any(|(i, _)| {
@@ -416,8 +428,8 @@ fn check(text: &str) -> Result<Vec<String>, String> {
         );
     }
     let mut found = Vec::new();
-    // What the include above still allows: nothing more indented, or the items of its list,
-    // all at the indentation of the first.
+    // What the include above still allows: the items of its list, all at the indentation of
+    // the first, or the next key.
     let mut after_include = false;
     let mut list = false;
     let mut indent: Option<&str> = None;
@@ -462,7 +474,8 @@ fn check(text: &str) -> Result<Vec<String>, String> {
             }
             continue;
         }
-        if after_include && code.starts_with(BLANK) {
+        // Within `{…}` a value can go on at the start of a line, too.
+        if after_include && !starts_a_key(code) && !["---", "..."].contains(&content) {
             return unclear("an include that goes on over several lines");
         }
         (after_include, list, indent) = (false, false, None);
@@ -638,6 +651,12 @@ mod tests {
             "include:\n  - a.yaml\n    evil.yaml\n",
             "include:\n  - a.yaml\n    - evil.yaml\n",
             "include:\n  - - evil.yaml\n",
+            "{\ninclude:\nevil.yaml}\n",
+            "{\ninclude:\n\"evil.yaml\"}\n",
+            "{\ninclude: a.yaml\nevil.yaml}\n",
+            "{\ninclude: a.yaml\n, x: 1}\n",
+            "--- {\ninclude:\n[evil.yaml]}\n",
+            "include: a.yaml\n'evil.yaml'\n",
             "include:\n  -\n    evil.yaml\n",
             "include:\n  - a.yaml: x\n",
             "include:\n  - {path: evil.yaml}\n",
@@ -705,6 +724,7 @@ formatter:
             "include:\n  - package:a/a.yaml\n  - package:b/b.yaml\nlinter:\n  rules:\n    - x\n",
             "include: missing.yaml\n",
             "include:\nlinter:\n",
+            "include: a.yaml\n---\n",
             "x: http://example.com/?a=1&b=2\n",
         ] {
             assert_eq!(beside(text), None, "{text:?}");
