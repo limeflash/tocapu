@@ -215,6 +215,18 @@ fn path_files(folder: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether a folder with setup.py, setup.cfg or requirements.txt is a project of its own: it
+/// has its own environment (`.venv`), or an installable package in `src/`, which only a
+/// server started in that folder puts on its search path.
+pub fn own_project(dir: &Path) -> bool {
+    let installable = ["setup.py", "setup.cfg"]
+        .iter()
+        .any(|m| dir.join(m).is_file());
+    installable && dir.join("src").is_dir()
+        || (installable || dir.join("requirements.txt").is_file())
+            && dir.join(".venv/pyvenv.cfg").is_file()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
