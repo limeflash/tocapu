@@ -470,7 +470,11 @@ fn a_program_that_c_flags_name_is_not_run() {
         tocapu(&["stop", "--home", &home.display().to_string()]);
         answer
     };
-    for tool in [tool.as_path(), Path::new("/usr/bin/make")] {
+    let make = Path::new("/usr/bin/make");
+    for tool in [tool.as_path(), make] {
+        if cfg!(windows) && tool == make {
+            continue;
+        }
         let arguments = [
             "clang",
             "-x",
@@ -497,8 +501,8 @@ fn a_program_that_c_flags_name_is_not_run() {
             assert!(!answer.contains("file not found"), "{answer}");
         }
         assert!(!mark.exists(), "{} ran", tool.display());
-        // Shows that the flag does run it. On Windows the test of the job object does (src/lsp.rs).
-        if cfg!(target_os = "macos") {
+        // Shows that the flag does run it.
+        if cfg!(any(target_os = "macos", windows)) {
             write(&home.join("config"), "cpp.use_project_tools = true\n");
             look();
             assert!(mark.exists(), "the user's word was not taken");

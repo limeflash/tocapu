@@ -240,7 +240,7 @@ pub fn clangd(
     })
 }
 
-/// Windows: once started, clangd is kept from starting processes (`Job::start_no_more` in `lsp.rs`),
+/// Windows: clangd is kept from starting processes from its first moment (`spawn_alone` in `lsp.rs`),
 /// but nothing there keeps it from loading a library, so one that a flag can make do that is refused.
 #[cfg(windows)]
 pub fn clangd(
@@ -254,7 +254,7 @@ pub fn clangd(
     let why = match loads_libraries(&command.program, home) {
         Ok(false) => return Ok(command),
         Ok(true) => "loads libraries that the flags of a project name (the clangd of the Swift toolchain does), and Windows cannot keep it from that. Name the clangd of LLVM as `clangd = …`".to_owned(),
-        Err(e) => format!("could not be asked whether the flags of a project make it load libraries ({e}). Call again"),
+        Err(e) => format!("could not be asked whether the flags of a project make it load libraries ({e}). If it is a shim that starts the real one, name that as `clangd = …`"),
     };
     Err(format!(
         "{} {why} or, for projects you trust, write `cpp.use_project_tools = true` in {}",
@@ -288,7 +288,14 @@ fn loads_libraries(program: &Path, home: &Path) -> std::io::Result<bool> {
             .arg(format!("--check={}", file.display()))
             .current_dir(&dir)
             .stdin(Stdio::null());
-        crate::lang::no_window(&mut command);
+        // As the server is started later: a shim that needs a process of its own fails here.
+        #[cfg(windows)]
+        {
+            command.stdout(Stdio::null()).stderr(Stdio::piped());
+            let (child, _job) = crate::lsp::spawn_alone(&mut command, home)?;
+            child.wait_with_output()
+        }
+        #[cfg(not(windows))]
         command.output()
     };
     let out = ask();
