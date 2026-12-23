@@ -243,3 +243,196 @@ fn a_vue_plugin_of_the_project_is_not_run() {
     look();
     assert!(mark.exists(), "the user's word was not taken");
 }
+
+/// The answer once the server is there; what is still loading is asked again.
+fn asked(front: &mut Front, tool: &str, arguments: &str) -> String {
+    for _ in 0..40 {
+        front.call(tool, arguments);
+        let answer = front.answer();
+        if !answer.contains("call again") {
+            return answer;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    panic!("{tool} {arguments}: never ready");
+}
+#[cfg(target_os = "macos")]
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_changed_swift_declaration_keeps_its_unchanged_callers() {
+    let (home, project, _cleanup) = place("swift-stale");
+    if !installed("swift", &home) {
+        return;
+    }
+    // Loose files: the folder beside is a part of the project.
+    let decl = project.join("one/decl.swift");
+    let caller = project.join("two/caller.swift");
+    write(&decl, "func greet(name: String) {}\n");
+    write(&caller, "func use() {\n    greet(name: \"x\")\n}\n");
+    write(&project.join("two/broken.swift"), "import Missing\n");
+    let mut front = Front::start(&project, &home);
+    let at = r#"{"name":"greet","path":"one/decl.swift"}"#;
+    let answer = asked(&mut front, "references", at);
+    assert!(answer.contains("two/caller.swift"), "{answer}");
+    write(&decl, "func greet(name: String, loud: Bool = false) {}\n");
+    let answer = asked(&mut front, "references", at);
+    assert!(answer.contains("two/caller.swift"), "{answer}");
+    // A body: nobody else is concerned, and its own uses are found.
+    write(
+        &caller,
+        "func use() {\n    // one line more\n    greet(name: \"x\")\n    greet(name: \"y\")\n}\n",
+    );
+    let answer = asked(&mut front, "references", at);
+    assert!(answer.contains("2 references"), "{answer}");
+    let answer = asked(
+        &mut front,
+        "rename",
+        r#"{"name":"greet","path":"one/decl.swift","new_name":"hail"}"#,
+    );
+    assert!(answer.contains("3 edits in 2 files"), "{answer}");
+    assert_eq!(read(&caller).matches("hail(name:").count(), 2);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn swift_targets_are_told_apart() {
+    let (home, project, _cleanup) = place("swift-targets");
+    if !installed("swift", &home) {
+        return;
+    }
+    write(
+        &project.join("project.yml"),
+        "name: App\ntargets:\n  App:\n    type: application\n    platform: macOS\n    sources: [App, Shared]\n  Ext:\n    type: app-extension\n    platform: macOS\n    sources: [Ext, Shared]\n  Tool:\n    type: tool\n    platform: macOS\n    sources: [Tool]\n",
+    );
+    write(
+        &project.join("Shared/s.swift"),
+        "func shared() -> Int { 1 }\n",
+    );
+    write(
+        &project.join("App/a.swift"),
+        "struct Tag { let a = shared() }\nlet appTag = Tag().a\n",
+    );
+    write(
+        &project.join("Ext/e.swift"),
+        "struct Tag { let e = shared() }\nlet extTag = Tag().e\n",
+    );
+    for (folder, name) in [("App", "appConfig"), ("Tool", "toolConfig")] {
+        write(
+            &project.join(folder).join("Config.swift"),
+            &format!("func {name}() {{}}\n"),
+        );
+        write(
+            &project.join(folder).join("use.swift"),
+            &format!("func use() {{ {name}() }}\n"),
+        );
+    }
+    let mut front = Front::start(&project, &home);
+    for (name, file, uses) in [
+        ("appConfig", "App/Config.swift", vec!["App/use.swift"]),
+        ("toolConfig", "Tool/Config.swift", vec!["Tool/use.swift"]),
+        (
+            "shared",
+            "Shared/s.swift",
+            vec!["App/a.swift", "Ext/e.swift"],
+        ),
+    ] {
+        let at = format!(r#"{{"name":"{name}","path":"{file}"}}"#);
+        let answer = asked(&mut front, "references", &at);
+        assert!(
+            answer.contains(&format!("{} reference", uses.len())),
+            "{answer}"
+        );
+        for file in uses {
+            assert!(answer.contains(file), "{answer}");
+        }
+    }
+    for file in ["App/a.swift", "Ext/e.swift", "Tool/use.swift"] {
+        let answer = asked(
+            &mut front,
+            "diagnostics",
+            &format!(r#"{{"path":"{file}"}}"#),
+        );
+        assert!(
+            !answer.contains("redeclaration") && !answer.contains("ambiguous"),
+            "{answer}"
+        );
+    }
+    // A file that is new since the start is known to the others of its target, and to no more.
+    write(
+        &project.join("App/late.swift"),
+        "func late() -> Int { 1 }\n",
+    );
+    for (file, known) in [("App/b.swift", true), ("Tool/b.swift", false)] {
+        write(&project.join(file), "let b: Int = late()\n");
+        let answer = asked(
+            &mut front,
+            "diagnostics",
+            &format!(r#"{{"path":"{file}"}}"#),
+        );
+        assert_eq!(!answer.contains("late"), known, "{answer}");
+    }
+    std::fs::remove_file(project.join("Tool/b.swift")).unwrap();
+    // A shared declaration lies in two builds; each line is edited once.
+    let answer = asked(
+        &mut front,
+        "rename",
+        r#"{"name":"shared","path":"Shared/s.swift","new_name":"common"}"#,
+    );
+    assert!(answer.contains("3 edits in 3 files"), "{answer}");
+}
+
+#[test]
+fn a_python_package_in_src_is_a_project_of_its_own() {
+    let (home, project, _cleanup) = place("python-src");
+    if !installed("python", &home) {
+        return;
+    }
+    std::fs::create_dir(project.join(".git")).unwrap();
+    write(&project.join("backend/setup.py"), "");
+    write(&project.join("backend/src/acme/__init__.py"), "");
+    write(
+        &project.join("backend/src/acme/core.py"),
+        "def total():\n    return 1\n",
+    );
+    write(
+        &project.join("backend/tests/test_core.py"),
+        "from acme.core import total\n\n\ndef test_total():\n    assert total() == 1\n",
+    );
+    let mut front = Front::start(&project, &home);
+    let answer = asked(
+        &mut front,
+        "rename",
+        r#"{"name":"total","path":"backend/src/acme/core.py","new_name":"whole"}"#,
+    );
+    assert!(answer.contains("3 edits in 2 files"), "{answer}");
+}
+
+#[test]
+fn a_go_package_called_cache_is_searched() {
+    let (home, project, _cleanup) = place("go-cache");
+    if !installed("go", &home) {
+        return;
+    }
+    write(&project.join("go.mod"), "module acme\n\ngo 1.22\n");
+    write(
+        &project.join("internal/cache/c.go"),
+        "package cache\n\n// Fetch: see oldFetch.\nfunc Fetch() int { return 1 }\n",
+    );
+    write(
+        &project.join("node_modules/x/x.go"),
+        "package x\n\n// Fetch\n",
+    );
+    let mut front = Front::start(&project, &home);
+    let answer = asked(&mut front, "find_symbol", r#"{"name":"Fetch"}"#);
+    assert!(answer.contains("internal/cache/c.go"), "{answer}");
+    let answer = asked(
+        &mut front,
+        "rename",
+        r#"{"name":"Fetch","path":"internal/cache/c.go","new_name":"Load"}"#,
+    );
+    assert!(answer.contains("not searched: node_modules/"), "{answer}");
+}

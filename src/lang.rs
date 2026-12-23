@@ -109,8 +109,9 @@ impl Lang {
             Self::Rust => &["Cargo.toml"],
             Self::Go => &["go.work", "go.mod"],
             Self::TypeScript | Self::Vue => &["tsconfig.json", "jsconfig.json", "package.json"],
-            // setup.py, setup.cfg and requirements.txt do not bound a project: a tool
-            // folder inside a repository has them and is imported as a package (tools.rs).
+            // setup.py, setup.cfg and requirements.txt bound a project only when the folder
+            // stands on its own (`python::own_project`): a tool folder inside a repository has
+            // them too and is imported as a package.
             Self::Python => &["pyproject.toml", "pyrightconfig.json"],
             Self::Cpp => &[
                 "compile_commands.json",
@@ -418,15 +419,8 @@ pub fn locate(
         // `dart language-server --protocol=lsp`; the SDK may be the one behind a `flutter` on PATH.
         Lang::Dart => {
             // The server runs the plugins the project's analysis_options.yaml names (dart.rs).
-            if config_flag(home, "dart.use_project_plugins") != Some(true)
-                && let Some(found) = crate::dart::declared(root)
-            {
-                return Err(format!(
-                    "{} names {}, and the Dart analysis server would run it; nothing is started. For projects you trust, write `dart.use_project_plugins = true` in {}",
-                    found.file.display(),
-                    found.what,
-                    home.join("config").display()
-                ));
+            if let Some(why) = crate::dart::refusal(root, home) {
+                return Err(why);
             }
             args.push("language-server".into());
             args.push("--protocol=lsp".into());

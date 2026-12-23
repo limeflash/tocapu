@@ -1307,7 +1307,22 @@ impl Client {
             return Ok(());
         };
         let changed = index.refresh(deadline)?;
-        if changed {
+        self.database_changed(changed);
+        self.settle_new_units(deadline.min(Instant::now() + Duration::from_secs(20)));
+        Ok(())
+    }
+    /// Tells the server of files that were added, removed or moved to another target, without
+    /// waiting for the index: diagnostics need no more.
+    pub fn refresh_database(&self) {
+        if let Some(index) = &self.index {
+            // Why it could not be written is what `references` says.
+            self.database_changed(index.refresh_database().unwrap_or(false));
+        }
+    }
+    fn database_changed(&self, changed: bool) {
+        if let Some(index) = &self.index
+            && changed
+        {
             // The server caches the database by its modification date; this makes sure.
             let _ = self.notify(
                 "workspace/didChangeWatchedFiles",
@@ -1320,8 +1335,6 @@ impl Client {
                 )]),
             );
         }
-        self.settle_new_units(deadline.min(Instant::now() + Duration::from_secs(20)));
-        Ok(())
     }
     /// Waits for the server to import the units written since its last one, if any.
     pub fn settle_new_units(&self, deadline: Instant) {
@@ -1893,9 +1906,11 @@ impl Client {
     }
     // ponytail: re-reads every open file (at most 64); compare size and mtime first if a profile shows it
     pub fn sync_open(&self) -> Result<Vec<PathBuf>, Error> {
+        // `watched` before `docs`, never while holding it: `outside_changes` takes them in
+        // this order, and the other way round two calls waited for each other for ever.
+        let root = lock(&self.watched).0.clone();
         let mut docs = lock(&self.docs);
         let paths: Vec<_> = docs.keys().cloned().collect();
-        let root = lock(&self.watched).0.clone();
         let mut changed = Vec::new();
         for path in paths {
             // A regular file below the root, at most 8 MB (tools::project_text); one
@@ -2747,6 +2762,56 @@ cat > /dev/null
             tsserver: None,
             env: vec![],
         }
+    }
+    /// `sync_open` (diagnostics) and `outside_changes` (references) of two sessions on one
+    /// project, while files change: neither waits for the other for ever.
+    #[cfg(unix)]
+    #[test]
+    fn two_sessions_do_not_block_each_other() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("two-sessions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        let client = Client::start(
+            &root,
+            &dir.join("home"),
+            lang::Lang::Go,
+            Instant::now() + Duration::from_secs(20),
+            fake_server(&dir),
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        for i in 0..20 {
+            let file = root.join(format!("f{i}.go"));
+            std::fs::write(&file, "package p\n").unwrap();
+            client.open(&file, "package p\n").unwrap();
+        }
+        let (done, finished) = mpsc::channel();
+        for session in 0..2 {
+            let (client, done, file) = (client.clone(), done.clone(), root.join("f0.go"));
+            std::thread::spawn(move || {
+                for i in 0..300 {
+                    if session == 0 {
+                        client.sync_open().unwrap();
+                    } else {
+                        std::fs::write(&file, format!("package p\n{}", "\n".repeat(i))).unwrap();
+                        client.outside_changes();
+                    }
+                }
+                done.send(()).unwrap();
+            });
+        }
+        for _ in 0..2 {
+            finished
+                .recv_timeout(Duration::from_secs(30))
+                .expect("two calls wait for each other");
+        }
+        client.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
     /// An open document that cannot be read any more is closed in the server like a
     /// deleted one, and the session goes on: a change to another document is still told.

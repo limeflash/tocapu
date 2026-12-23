@@ -5,8 +5,12 @@
 //! absolute `compilationDatabase.searchPaths` into the project did not work; opening the
 //! folder with the database did). The project itself is not written to.
 //!
-//! Every target's files go into one module, named after the app target, so a shared
-//! source has one USR and `import AppModule` in a test is harmless. Errors in the sources
+//! Targets that share sources or use each other go into one module, named after the app
+//! target, so a shared source has one USR and `import AppModule` in a test is harmless;
+//! targets that have nothing to do with each other are modules of their own (xcode.rs). After
+//! a change that other files can see, swiftc's incremental build finds the files that depend
+//! on it, whose references would name a declaration that is gone (measured: one more
+//! parameter gives a function another USR, and its unchanged callers keep the old one). Errors in the sources
 //! (a missing third-party module) do not stop the indexing; a toolchain that produces no
 //! index at all does, and then `references` and `rename` are refused with the reason.
 //!
@@ -18,12 +22,13 @@
 //! where it sees none of the project's, unless `swift.use_build_server = true` (§6.4).
 
 use crate::json::{self, Value};
-use std::collections::HashMap;
+use crate::xcode::{Group, Layout, Objects, Target, interface, layout};
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -71,7 +76,8 @@ fn array(items: Vec<Value>) -> Value {
 
 /// The folder tocapu takes as the Swift project of `file` (macOS): the nearest folder, up
 /// to the git root, that sourcekit-lsp reads by itself, else the nearest Xcode or XcodeGen
-/// project, else the file's own folder. Loose files are a project too: tocapu indexes them.
+/// project, else that git root (the session's without one): loose files are a project too, and
+/// those in the folders beside may use them.
 pub fn root(file: &Path, session: &Path) -> PathBuf {
     let start = if file.is_dir() {
         file.to_path_buf()
@@ -89,7 +95,7 @@ pub fn root(file: &Path, session: &Path) -> PathBuf {
             return dir;
         }
         if dir == stop {
-            return start;
+            return stop;
         }
         match dir.parent() {
             Some(parent) => dir = parent.to_path_buf(),
@@ -142,7 +148,8 @@ fn skipped(path: &Path, name: &str) -> bool {
         || path
             .extension()
             .is_some_and(|e| e == "xcodeproj" || e == "xcworkspace")
-        || path.join("Package.swift").is_file()
+        || READ_BY_SERVER.iter().any(|m| path.join(m).is_file())
+        || xcode_project(path)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +197,7 @@ pub struct Project {
     pub swift_version: Option<String>,
     /// The `application` target, whose name becomes the module name.
     pub app_target: Option<String>,
+    pub targets: Vec<Target>,
 }
 
 fn scalar(text: &str) -> Option<&str> {
@@ -297,8 +305,81 @@ pub fn project_yml(text: &str) -> Project {
                 project.app_target = Some(name.clone());
             }
         }
+        let starts: Vec<usize> = (0..targets.len())
+            .filter(|&i| targets[i].0 == indent)
+            .collect();
+        for (n, &at) in starts.iter().enumerate() {
+            let end = starts.get(n + 1).copied().unwrap_or(targets.len());
+            if let Some(name) = targets[at].1.strip_suffix(':').and_then(plain) {
+                let body = &targets[at + 1..end];
+                project.targets.push(Target {
+                    name: name.to_owned(),
+                    kind: value(body, "type").unwrap_or("").to_owned(),
+                    sources: items(body, "sources", "path"),
+                    needs: items(body, "dependencies", "target"),
+                });
+            }
+        }
     }
     project
+}
+
+/// A name or path as YAML has it: quoted, or up to a comment, spaces included.
+fn plain(text: &str) -> Option<&str> {
+    let text = text.trim();
+    if text.starts_with(['"', '\'']) {
+        return scalar(text);
+    }
+    let text = text.split(" #").next()?.trim();
+    (!text.is_empty() && !text.starts_with('#')).then_some(text)
+}
+
+/// The entries of the list `key` directly in `lines` (a target of project.yml): plain ones,
+/// and the `field` of those that are maps. Also `key: one` and `key: [one, two]`.
+fn items(lines: &[(usize, &str)], key: &str, field: &str) -> Vec<String> {
+    let Some(&(indent, _)) = lines.first() else {
+        return Vec::new();
+    };
+    let Some((at, rest)) = lines.iter().enumerate().find_map(|(i, (n, text))| {
+        let rest = text.strip_prefix(key)?.strip_prefix(':')?;
+        (*n == indent).then_some((i, rest.trim()))
+    }) else {
+        return Vec::new();
+    };
+    let own = |text: &str| plain(text).map(str::to_owned);
+    if let Some(list) = rest.strip_prefix('[') {
+        let list = list.split(']').next().unwrap_or("");
+        return list.split(',').filter_map(own).collect();
+    }
+    if let Some(one) = own(rest) {
+        return vec![one];
+    }
+    let mut out = Vec::new();
+    // The indentation of the dashes, and of the fields behind them.
+    let mut dash = None;
+    let mut fields = 0;
+    for (n, text) in &lines[at + 1..] {
+        let item = text
+            .strip_prefix('-')
+            .filter(|t| t.starts_with(' ') || t.is_empty());
+        if *n < indent || *n == indent && item.is_none() {
+            break;
+        }
+        let named = |text: &str| own(text.strip_prefix(field)?.strip_prefix(':')?);
+        match item {
+            Some(item) if *dash.get_or_insert(*n) == *n => {
+                let entry = item.trim_start();
+                fields = n + text.len() - entry.len();
+                let map = entry.split_once(':').is_some_and(|(k, v)| {
+                    (v.is_empty() || v.starts_with(' ')) && !k.starts_with(['"', '\''])
+                });
+                out.extend(if map { named(entry) } else { own(entry) });
+            }
+            _ if *n == fields => out.extend(named(text)),
+            _ => {}
+        }
+    }
+    out
 }
 
 pub fn pbxproj(text: &str) -> Project {
@@ -322,38 +403,13 @@ pub fn pbxproj(text: &str) -> Project {
             }
         }
     }
-    let section = text
-        .split("/* Begin PBXNativeTarget section */")
-        .nth(1)
-        .and_then(|rest| rest.split("/* End PBXNativeTarget section */").next());
-    if let Some(section) = section {
-        let mut object: Option<String> = None;
-        for line in section.lines() {
-            match &mut object {
-                Some(body) => {
-                    if line.trim() == "};" {
-                        if body.contains("productType = \"com.apple.product-type.application\";") {
-                            project.app_target = ["name", "productName"].iter().find_map(|key| {
-                                body.lines().find_map(|l| {
-                                    l.trim().strip_prefix(key)?.strip_prefix(" = ").map(|v| {
-                                        v.trim_end_matches(';').trim_matches('"').to_owned()
-                                    })
-                                })
-                            });
-                        }
-                        object = None;
-                    } else {
-                        body.push_str(line);
-                        body.push('\n');
-                    }
-                }
-                None => {
-                    if line.trim_end().ends_with("= {") {
-                        object = Some(String::new());
-                    }
-                }
-            }
-        }
+    if let Some(objects) = Objects::parse(text) {
+        project.targets = objects.targets();
+        project.app_target = project
+            .targets
+            .iter()
+            .find(|t| t.kind == "application")
+            .map(|t| t.name.clone());
     }
     project
 }
@@ -499,30 +555,38 @@ pub fn arguments(settings: &Settings, sdk_path: &str, platform: &str, store: &Pa
     args
 }
 
-/// compile_commands.json: one entry per file, each naming the whole module, so that the
-/// server type-checks an open file against the others (with the file alone, every
-/// sibling type is "not found").
-pub fn database(dir: &Path, files: &[PathBuf], args: &[String]) -> String {
-    let all: Vec<String> = files
-        .iter()
-        .map(|file| file.to_string_lossy().into_owned())
-        .collect();
-    let entries: Vec<Value> = files
-        .iter()
-        .map(|file| {
-            let mut arguments = args.to_vec();
-            arguments.extend(all.iter().cloned());
-            obj(vec![
-                ("directory", s(&dir.to_string_lossy())),
-                ("file", s(&file.to_string_lossy())),
-                (
-                    "arguments",
-                    array(arguments.into_iter().map(Value::Str).collect()),
-                ),
-            ])
-        })
-        .collect();
+/// The compilation database: each file with the names of the files compiled with it, given
+/// as one response file per group (a list in every entry grew with the square of the files:
+/// 126 MB for 1,000). `lists` are the arguments that name the files of each group.
+pub fn database(dir: &Path, views: &[Group], lists: &[Vec<String>], args: &[String]) -> String {
+    let mut seen = BTreeSet::new();
+    let mut entries = Vec::new();
+    for (group, list) in views.iter().zip(lists) {
+        let arguments: Vec<Value> = in_module(args, &group.module)
+            .into_iter()
+            .chain(list.iter().cloned())
+            .map(Value::Str)
+            .collect();
+        for file in &group.files {
+            // The first target with a file is the one it is shown in.
+            if seen.insert(file) {
+                entries.push(obj(vec![
+                    ("directory", s(&dir.to_string_lossy())),
+                    ("file", s(&file.to_string_lossy())),
+                    ("arguments", array(arguments.clone())),
+                ]));
+            }
+        }
+    }
     json::to_string(&Value::Arr(entries))
+}
+/// `arguments` for another module.
+fn in_module(args: &[String], module: &str) -> Vec<String> {
+    let mut args = args.to_vec();
+    if let Some(at) = args.iter().position(|a| a == "-module-name") {
+        args[at + 1] = module.to_owned();
+    }
+    args
 }
 
 fn xcrun(sdk: Sdk, flag: &str) -> Result<String, String> {
@@ -595,8 +659,8 @@ fn read(root: &Path, file: &Path) -> Option<String> {
     crate::tools::project_text(root, file).ok()
 }
 
-fn settings(root: &Path, files: &[PathBuf]) -> Result<Settings, String> {
-    let project = match read(root, &root.join("project.yml")) {
+fn project(root: &Path) -> Project {
+    match read(root, &root.join("project.yml")) {
         Some(text) => project_yml(&text),
         None => std::fs::read_dir(root)
             .map(|entries| {
@@ -612,7 +676,11 @@ fn settings(root: &Path, files: &[PathBuf]) -> Result<Settings, String> {
                     .map_or_else(Project::default, |text| pbxproj(&text))
             })
             .unwrap_or_default(),
-    };
+    }
+}
+
+fn settings(root: &Path, files: &[PathBuf]) -> Result<Settings, String> {
+    let project = project(root);
     let sdk = if files
         .iter()
         .any(|f| read(root, f).is_some_and(|t| imports_uikit(&t)))
@@ -641,15 +709,24 @@ fn settings(root: &Path, files: &[PathBuf]) -> Result<Settings, String> {
     })
 }
 
-/// Modification time and length of each indexed file, as the index last saw them.
-type Stamps = HashMap<PathBuf, (SystemTime, u64)>;
+/// What the index last saw of a file: modification time, length, and `interface` of its text
+/// (0 where that is not known).
+type Stamp = (SystemTime, u64, u64);
+type Stamps = HashMap<PathBuf, Stamp>;
 
-fn stamps(files: &[PathBuf]) -> Stamps {
+/// The stamps of the files now; the text is read again only where `before` has another one.
+fn stamps(root: &Path, files: &[PathBuf], before: &Stamps) -> Stamps {
     files
         .iter()
         .filter_map(|file| {
             let meta = std::fs::metadata(file).ok()?;
-            Some((file.clone(), (meta.modified().ok()?, meta.len())))
+            let (time, len) = (meta.modified().ok()?, meta.len());
+            let seen = before
+                .get(file)
+                .filter(|(t, l, _)| (*t, *l) == (time, len))
+                .map(|s| s.2)
+                .unwrap_or_else(|| read(root, file).and_then(|t| interface(&t)).unwrap_or(0));
+            Some((file.clone(), (time, len, seen)))
         })
         .collect()
 }
@@ -657,7 +734,7 @@ fn stamps(files: &[PathBuf]) -> Stamps {
 fn stamps_text(stamps: &Stamps) -> String {
     let entries: Vec<(String, Value)> = stamps
         .iter()
-        .map(|(file, (time, len))| {
+        .map(|(file, (time, len, seen))| {
             let since = time
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap_or_default();
@@ -667,6 +744,8 @@ fn stamps_text(stamps: &Stamps) -> String {
                     Value::Num(since.as_secs() as f64),
                     Value::Num(f64::from(since.subsec_nanos())),
                     Value::Num(*len as f64),
+                    // A number here holds 53 bits only.
+                    s(&format!("{seen:x}")),
                 ]),
             )
         })
@@ -681,24 +760,29 @@ fn parse_stamps(text: &str) -> Stamps {
     entries
         .into_iter()
         .filter_map(|(file, stamp)| {
-            let parts = stamp.as_array()?;
-            let (Value::Num(secs), Value::Num(nanos), Value::Num(len)) =
-                (parts.first()?, parts.get(1)?, parts.get(2)?)
+            let [
+                Value::Num(secs),
+                Value::Num(nanos),
+                Value::Num(len),
+                Value::Str(seen),
+            ] = stamp.as_array()?
             else {
                 return None;
             };
             let time = SystemTime::UNIX_EPOCH + Duration::new(*secs as u64, *nanos as u32);
-            Some((PathBuf::from(file), (time, *len as u64)))
+            let seen = u64::from_str_radix(seen, 16).ok()?;
+            Some((PathBuf::from(file), (time, *len as u64, seen)))
         })
         .collect()
 }
 
+pub fn hash_bytes(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325u64, |hash, b| {
+        (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+    })
+}
 fn hash(path: &Path) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    for b in path.to_string_lossy().bytes() {
-        hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
-    }
-    hash
+    hash_bytes(path.to_string_lossy().as_bytes())
 }
 
 /// The first error lines of swiftc's output, for the reason of a failure.
@@ -755,8 +839,6 @@ fn killed(status: &ExitStatus) -> Option<i32> {
 }
 
 struct Running {
-    file: PathBuf,
-    object: PathBuf,
     child: Child,
     stderr: Option<JoinHandle<Vec<u8>>>,
 }
@@ -795,14 +877,16 @@ fn prepare(mut cmd: Command) -> Result<(Child, JoinHandle<Vec<u8>>), String> {
 }
 
 impl Running {
-    fn spawn(cmd: Command, file: PathBuf, object: PathBuf) -> Result<Self, String> {
+    fn spawn(cmd: Command) -> Result<Self, String> {
         let (child, stderr) = prepare(cmd)?;
         Ok(Self {
-            file,
-            object,
             child,
             stderr: Some(stderr),
         })
+    }
+    fn kill(&mut self) {
+        kill_tree(&mut self.child);
+        let _ = self.stderr.take().map(JoinHandle::join);
     }
     /// `None` while it runs. A cancelled job is killed and says so.
     fn poll(&mut self, cancel: &AtomicBool) -> Option<Result<(ExitStatus, String), String>> {
@@ -817,16 +901,14 @@ impl Running {
             }
             Ok(None) => {
                 if cancel.load(AtomicOrdering::SeqCst) {
-                    kill_tree(&mut self.child);
-                    let _ = self.stderr.take().map(JoinHandle::join);
+                    self.kill();
                     Some(Err(STOPPED.to_owned()))
                 } else {
                     None
                 }
             }
             Err(e) => {
-                kill_tree(&mut self.child);
-                let _ = self.stderr.take().map(JoinHandle::join);
+                self.kill();
                 Some(Err(e.to_string()))
             }
         }
@@ -839,15 +921,14 @@ fn run(
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Result<(ExitStatus, String), String> {
-    let mut job = Running::spawn(cmd, PathBuf::new(), PathBuf::new())?;
+    let mut job = Running::spawn(cmd)?;
     loop {
         if let Some(result) = job.poll(cancel) {
             return result;
         }
         if Instant::now() >= deadline {
-            kill_tree(&mut job.child);
-            let _ = job.stderr.take().map(JoinHandle::join);
-            return Err("swiftc ran past the deadline; call again".to_owned());
+            job.kill();
+            return Err("swiftc did not end within 10 minutes".to_owned());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -874,12 +955,31 @@ pub struct Index {
     /// Why the index could not be built; `None` when it exists.
     outcome: Mutex<Option<String>>,
     retry_at: Mutex<Instant>,
-    building: Mutex<()>,
+    /// The modules built target by target: together they declare one name twice.
+    split: Mutex<BTreeSet<String>>,
+    runs: Mutex<Runs>,
+    ran: Condvar,
+    /// Held from the look at the folder to the write of the database, so that an older look
+    /// does not overwrite a newer one.
+    writing: Mutex<()>,
+    /// The database changed since the server was last told.
+    database_changed: AtomicBool,
     /// Units were written since the server last read them; it imports them in the
     /// background, so answers right after that are partial until it is done.
     fresh: AtomicBool,
     /// Shared with the start that began this index, so that one signal ends both.
     cancel: Arc<AtomicBool>,
+}
+
+/// The updates of an index, one at a time, each on a thread of its own: a call that waits for
+/// one can give up at its deadline, and the update goes on.
+#[derive(Default)]
+struct Runs {
+    running: bool,
+    begun: u64,
+    since: Option<Instant>,
+    ended: u64,
+    result: Option<Result<(), String>>,
 }
 
 /// What names a build server (BSP) in `dir`: a `buildServer.json`, or a `.bsp` folder with a
@@ -988,11 +1088,15 @@ impl Index {
             stamps: Mutex::new(stamps),
             outcome: Mutex::new(None),
             retry_at: Mutex::new(Instant::now()),
-            building: Mutex::new(()),
+            split: Mutex::new(BTreeSet::new()),
+            runs: Mutex::new(Runs::default()),
+            ran: Condvar::new(),
+            writing: Mutex::new(()),
+            database_changed: AtomicBool::new(false),
             fresh: AtomicBool::new(false),
             cancel,
         });
-        let _ = index.update(Instant::now() + NO_DEADLINE);
+        let _ = index.update();
         // Without a database the server would run in the project itself, and find the
         // build server there.
         if let Some(file) = server
@@ -1040,36 +1144,78 @@ impl Index {
         self.cancel.store(true, AtomicOrdering::SeqCst);
     }
 
-    /// Brings the index in line with the folder; says whether the database changed. One
-    /// builder at a time: a second call waits for the first, up to its deadline.
-    pub fn refresh(&self, deadline: Instant) -> Result<bool, String> {
-        let _guard = loop {
-            match self.building.try_lock() {
-                Ok(guard) => break guard,
-                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    if Instant::now() >= deadline {
-                        return Err(
-                            "the Swift index is being updated by another call; call again"
-                                .to_owned(),
-                        );
-                    }
-                    std::thread::sleep(
-                        Duration::from_millis(20)
-                            .min(deadline.saturating_duration_since(Instant::now())),
-                    );
-                }
+    /// Brings the index in line with the folder; says whether the database changed since the
+    /// last call that was told. The update that counts began after this call, so it sees what
+    /// was written before.
+    pub fn refresh(self: &Arc<Self>, deadline: Instant) -> Result<bool, String> {
+        let mut runs = lock(&self.runs);
+        let wanted = runs.begun + 1;
+        while runs.ended < wanted {
+            if !runs.running {
+                runs.running = true;
+                runs.begun += 1;
+                runs.since = Some(Instant::now());
+                let index = Arc::clone(self);
+                std::thread::spawn(move || {
+                    let run = std::panic::AssertUnwindSafe(|| index.update());
+                    let result = std::panic::catch_unwind(run)
+                        .unwrap_or_else(|_| Err("the update of the Swift index failed".to_owned()));
+                    let mut runs = lock(&index.runs);
+                    runs.running = false;
+                    runs.ended = runs.begun;
+                    runs.result = Some(result);
+                    index.ran.notify_all();
+                });
             }
-        };
-        let result = self.update(deadline);
-        if let Err(why) = &result
-            && why != STOPPED
-            && !self.has_units()
-        {
-            // Nothing to answer from: the refusal stands, and a new build is tried in a minute.
-            self.failed(why.clone());
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(format!(
+                    "the Swift index is being updated ({} s so far); call again",
+                    runs.since.map_or(0, |t| t.elapsed().as_secs())
+                ));
+            }
+            runs = match self.ran.wait_timeout(runs, left) {
+                Ok((runs, _)) => runs,
+                Err(e) => e.into_inner().0,
+            };
         }
-        result
+        if let Some(Err(why)) = &runs.result {
+            return Err(why.clone());
+        }
+        Ok(self.database_changed())
+    }
+
+    /// Whether the database changed since this was last asked.
+    fn database_changed(&self) -> bool {
+        self.database_changed.swap(false, AtomicOrdering::SeqCst)
+    }
+
+    /// Brings the database alone in line with the folder, without a build: enough for the
+    /// diagnostics of a file, which the server makes from the sources. Says whether it changed.
+    pub fn refresh_database(&self) -> Result<bool, String> {
+        if !lock(&self.args).is_empty() {
+            self.look()?;
+        }
+        Ok(self.database_changed())
+    }
+
+    /// The Swift files there are now, and how they are compiled; the database says so after.
+    fn look(&self) -> Result<(Vec<PathBuf>, Layout), String> {
+        let _writing = lock(&self.writing);
+        let files = scan(&self.root);
+        let layout = self.plan(&files)?;
+        self.write_database(&layout)?;
+        Ok((files, layout))
+    }
+
+    fn plan(&self, files: &[PathBuf]) -> Result<Layout, String> {
+        let targets = project(&self.root).targets;
+        let module = {
+            let args = lock(&self.args);
+            let at = args.iter().position(|a| a == "-module-name");
+            at.map_or_else(String::new, |at| args[at + 1].clone())
+        };
+        layout(&self.root, files, &targets, &module, &lock(&self.split))
     }
 
     fn failed(&self, why: String) -> String {
@@ -1078,57 +1224,95 @@ impl Index {
         why
     }
 
-    fn update(&self, deadline: Instant) -> Result<bool, String> {
-        if self.cancel.load(AtomicOrdering::SeqCst) {
-            return Err(STOPPED.to_owned());
-        }
-        self.resolve().map_err(|why| self.failed(why))?;
-        if self.problem().is_some() {
+    fn update(&self) -> Result<(), String> {
+        // A file written during a build (swiftc says so): once more, with what it is now.
+        for _ in 0..3 {
+            if self.cancel.load(AtomicOrdering::SeqCst) {
+                return Err(STOPPED.to_owned());
+            }
+            self.resolve().map_err(|why| self.failed(why))?;
             // A failed build is tried again a minute later; until then the refusal stands.
-            if Instant::now() >= *lock(&self.retry_at) {
-                self.full(deadline)?;
-            } else {
-                return Ok(false);
+            if self.problem().is_some() && Instant::now() < *lock(&self.retry_at) {
+                return Ok(());
+            }
+            match self.bring_up() {
+                Ok(()) => {
+                    *lock(&self.outcome) = None;
+                    return Ok(());
+                }
+                Err(why) if why == MODIFIED => {}
+                Err(why) if why == STOPPED => return Err(why),
+                Err(why) => return Err(self.failed(why)),
             }
         }
-        let files = scan(&self.root);
-        let now = stamps(&files);
-        let database_changed = self.write_database(&files)?;
-        if !self.indexed() {
-            self.full(deadline)?;
-            return Ok(database_changed);
-        }
-        let work: Vec<PathBuf> = {
-            let previous = lock(&self.stamps);
-            now.iter()
-                .filter(|(path, stamp)| previous.get(*path) != Some(*stamp))
-                .map(|(path, _)| path.clone())
-                .collect()
-        };
-        let removed = lock(&self.stamps).keys().any(|p| !now.contains_key(p));
-        if !work.is_empty() || removed {
-            let (done, problem) = self.reindex(&work, &files, deadline);
-            if !done.is_empty() {
-                self.fresh.store(true, AtomicOrdering::SeqCst);
+        Err("Swift files change while they are indexed; call again".to_owned())
+    }
+
+    fn bring_up(&self) -> Result<(), String> {
+        let (files, mut layout) = self.look()?;
+        let before = lock(&self.stamps).clone();
+        // Before any build: what is written during one is seen as a change by the next call.
+        let now = stamps(&self.root, &files, &before);
+        let mut all = !self.indexed();
+        if all {
+            // Of another toolchain, other settings, or an earlier tocapu.
+            for old in ["store", "b", "o"] {
+                let _ = std::fs::remove_dir_all(self.dir.join(old));
             }
-            let mut stamps = lock(&self.stamps);
-            stamps.retain(|path, _| now.contains_key(path));
-            for path in done {
-                if let Some(stamp) = now.get(&path) {
-                    stamps.insert(path, *stamp);
+            lock(&self.split).clear();
+            layout = self.plan(&files)?;
+        }
+        let changed: Vec<&PathBuf> = files
+            .iter()
+            .filter(|f| all || before.get(*f) != now.get(*f))
+            .collect();
+        let gone = before.keys().any(|f| !now.contains_key(f));
+        let same = std::fs::read_to_string(self.dir.join("layout.json"))
+            .is_ok_and(|text| text == layout_text(&layout));
+        if changed.is_empty() && !gone && same {
+            return Ok(());
+        }
+        let inside = !all
+            && !gone
+            && same
+            && changed.iter().all(|f| {
+                let seen = |stamps: &Stamps| stamps.get(*f).map(|s| s.2);
+                seen(&now) != Some(0) && seen(&now) == seen(&before)
+            });
+        all |= gone || !same;
+        if inside {
+            self.index_files(&layout, &changed)?;
+        } else {
+            let mut groups: Vec<Group> = layout.builds.clone();
+            groups.retain(|g| all || changed.iter().any(|f| g.files.contains(f)));
+            let mut divided = false;
+            for group in &groups {
+                let twice = self.build(group)?;
+                if twice && layout.joined.contains(&group.name) {
+                    divided |= lock(&self.split).insert(group.name.clone());
                 }
             }
-            drop(stamps);
-            std::fs::write(
-                self.dir.join("stamps.json"),
-                stamps_text(&lock(&self.stamps)),
-            )
-            .map_err(|e| format!("{}: {e}", self.dir.display()))?;
-            if let Some(problem) = problem {
-                return Err(problem);
+            if divided {
+                layout = self.plan(&files)?;
+                for group in layout.builds.iter().filter(|g| !groups.contains(g)) {
+                    self.build(group)?;
+                }
             }
         }
-        Ok(database_changed)
+        self.fresh.store(true, AtomicOrdering::SeqCst);
+        if !self.has_units() {
+            return Err("swiftc indexed nothing".to_owned());
+        }
+        self.forget(&layout);
+        let write = |name: &str, text: String| {
+            std::fs::write(self.dir.join(name), text)
+                .map_err(|e| format!("{}: {e}", self.dir.display()))
+        };
+        write("settings.json", self.settings_text())?;
+        write("layout.json", layout_text(&layout))?;
+        write("stamps.json", stamps_text(&now))?;
+        *lock(&self.stamps) = now;
+        Ok(())
     }
 
     fn resolve(&self) -> Result<(), String> {
@@ -1150,16 +1334,21 @@ impl Index {
         Ok(())
     }
 
-    fn command(&self) -> Command {
+    fn command(&self, group: &Group) -> Command {
         let mut cmd = Command::new(lock(&self.swiftc).clone());
-        cmd.args(lock(&self.args).iter().skip(1).cloned().collect::<Vec<_>>());
+        cmd.args(in_module(&lock(&self.args)[1..], &group.module));
         cmd
     }
 
     fn settings_text(&self) -> String {
-        json::to_string(&Value::Arr(
-            lock(&self.args).iter().cloned().map(Value::Str).collect(),
-        ))
+        // The version of what tocapu keeps in the folder.
+        let version = s("2");
+        let args = lock(&self.args)
+            .iter()
+            .cloned()
+            .map(Value::Str)
+            .collect::<Vec<_>>();
+        json::to_string(&array(std::iter::once(version).chain(args).collect()))
     }
 
     /// True when the store has units from an earlier run with these settings, and tocapu
@@ -1183,168 +1372,235 @@ impl Index {
         })
     }
 
-    fn write_database(&self, files: &[PathBuf]) -> Result<bool, String> {
-        let text = database(&self.dir, files, &lock(&self.args));
+    fn write_database(&self, layout: &Layout) -> Result<(), String> {
+        let folder = self.dir.join("lists");
+        std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let mut lists = Vec::new();
+        let mut kept = BTreeSet::new();
+        for group in &layout.views {
+            let list = match response_file(&group.files) {
+                Ok(text) => {
+                    // Another list has another name: the server sees that it changed.
+                    let list = folder.join(format!("{:016x}.txt", hash_bytes(text.as_bytes())));
+                    if !list.is_file() {
+                        std::fs::write(&list, text)
+                            .map_err(|e| format!("{}: {e}", list.display()))?;
+                    }
+                    let argument = format!("@{}", list.display());
+                    kept.insert(list);
+                    vec![argument]
+                }
+                Err(_) => inputs(&folder, &group.files)?,
+            };
+            lists.push(list);
+        }
+        let text = database(&self.dir, &layout.views, &lists, &lock(&self.args));
         let path = self.database();
         if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
-            return Ok(false);
+            return Ok(());
         }
-        std::fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
         let tmp = self.dir.join("compile_commands.json.tmp");
         std::fs::write(&tmp, &text).map_err(|e| format!("{}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(true)
-    }
-
-    /// Indexes every file with one swiftc (`-c`, `-j` half the cores); the units land in
-    /// the store, the objects are thrown away.
-    fn full(&self, deadline: Instant) -> Result<(), String> {
-        match self.build_all(deadline) {
-            Ok(()) => {
-                *lock(&self.outcome) = None;
-                self.fresh.store(true, AtomicOrdering::SeqCst);
-                Ok(())
+        self.database_changed.store(true, AtomicOrdering::SeqCst);
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            if !kept.contains(&entry.path()) {
+                let _ = std::fs::remove_file(entry.path());
             }
-            Err(why) => Err(if why == STOPPED {
-                why
-            } else {
-                self.failed(why)
-            }),
         }
+        Ok(())
     }
 
-    fn build_all(&self, deadline: Instant) -> Result<(), String> {
-        let o = self.dir.join("o");
-        std::fs::create_dir_all(&o).map_err(|e| format!("{}: {e}", o.display()))?;
+    /// The folder of a group's build, and the object swiftc would write for `file` there: a
+    /// unit of the index is named by it, so a file indexed again replaces its unit.
+    fn build_dir(&self, group: &Group) -> PathBuf {
+        let name = hash_bytes(group.name.as_bytes());
+        self.dir.join("b").join(format!("{name:016x}"))
+    }
+    fn object(&self, group: &Group, file: &Path) -> PathBuf {
+        let name = hash_bytes(group.name.as_bytes());
+        let object = format!("{name:016x}-{:016x}.o", hash(file));
+        self.build_dir(group).join(object)
+    }
+
+    /// Indexes a group with one swiftc (`-j` half the cores), which compiles only what
+    /// changed and what depends on it. Says whether it declares one name twice.
+    fn build(&self, group: &Group) -> Result<bool, String> {
+        let dir = self.build_dir(group);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         std::fs::create_dir_all(self.dir.join("store"))
             .map_err(|e| format!("{}: {e}", self.dir.display()))?;
-        let files = scan(&self.root);
-        let mut cmd = self.command();
-        cmd.current_dir(&o)
-            .arg("-c")
+        let master = dir.join("master.swiftdeps");
+        let output = |object: Option<PathBuf>, deps: PathBuf| {
+            let mut out = vec![("swift-dependencies", s(&deps.to_string_lossy()))];
+            out.extend(object.map(|o| ("object", s(&o.to_string_lossy()))));
+            obj(out)
+        };
+        let mut map = vec![(String::new(), output(None, master.clone()))];
+        for file in &group.files {
+            let object = self.object(group, file);
+            let deps = object.with_extension("swiftdeps");
+            map.push((
+                file.to_string_lossy().into_owned(),
+                output(Some(object), deps),
+            ));
+        }
+        let map_file = dir.join("map.json");
+        std::fs::write(&map_file, json::to_string(&Value::Obj(map)))
+            .map_err(|e| format!("{}: {e}", map_file.display()))?;
+        let mut cmd = self.command(group);
+        cmd.current_dir(&dir)
+            .args(["-c", "-incremental", "-output-file-map"])
+            .arg(&map_file)
             .arg(format!("-j{}", self.jobs))
             .args(["-Onone", "-continue-building-after-errors"])
-            .args(inputs(&o, &files)?);
-        let (status, stderr) = run(cmd, &self.cancel, deadline)?;
+            .args(inputs(&dir, &group.files)?);
+        // Until it ends well, the next build trusts nothing of this one.
+        let priors = dir.join("master.priors");
+        let result = run(cmd, &self.cancel, Instant::now() + NO_DEADLINE);
+        let failed = |why: String| {
+            let _ = std::fs::remove_file(&priors);
+            Err(why)
+        };
+        let (status, stderr) = match result {
+            Ok(result) => result,
+            Err(why) => return failed(why),
+        };
+        if stderr.lines().any(modified) {
+            return failed(MODIFIED.to_owned());
+        }
         if let Some(signal) = killed(&status) {
-            return Err(format!(
+            return failed(format!(
                 "swiftc was killed by signal {signal}: {}",
                 first_errors(&stderr)
             ));
         }
         if let Some(error) = toolchain_error(&stderr) {
-            return Err(format!("swiftc: {error}"));
+            return failed(format!("swiftc: {error}"));
         }
-        if !self.has_units() {
-            return Err(format!("swiftc indexed nothing: {}", first_errors(&stderr)));
+        if !status.success() {
+            // A file with an error leaves no word of what depends on it.
+            let _ = std::fs::remove_file(&priors);
         }
-        *lock(&self.stamps) = stamps(&files);
-        std::fs::write(self.dir.join("settings.json"), self.settings_text())
-            .and_then(|()| {
-                let text = stamps_text(&lock(&self.stamps));
-                std::fs::write(self.dir.join("stamps.json"), text)
-            })
-            .map_err(|e| format!("{}: {e}", self.dir.display()))?;
-        self.clean(&o);
-        Ok(())
+        // An object must be there for swiftc to skip its file; nobody reads it.
+        for file in &group.files {
+            let object = self.object(group, file);
+            if std::fs::metadata(&object).is_ok_and(|m| m.len() > 0) {
+                let _ = std::fs::write(&object, "");
+            }
+        }
+        Ok(stderr.contains("error: invalid redeclaration of ")
+            || stderr.contains("' is ambiguous for type lookup in this context"))
     }
 
-    /// Re-indexes the given files, at most `jobs` swiftc at a time; returns the files that
-    /// were done and, when the rest could not be, why.
-    fn reindex(
-        &self,
-        work: &[PathBuf],
-        files: &[PathBuf],
-        deadline: Instant,
-    ) -> (Vec<PathBuf>, Option<String>) {
-        let o = self.dir.join("o");
-        if let Err(e) = std::fs::create_dir_all(&o) {
-            return (Vec::new(), Some(format!("{}: {e}", o.display())));
-        }
-        let inputs = match inputs(&o, files) {
-            Ok(inputs) => inputs,
-            Err(why) => return (Vec::new(), Some(why)),
-        };
-        let mut waiting: Vec<PathBuf> = work.to_vec();
-        waiting.reverse();
-        let mut running: Vec<Running> = Vec::new();
-        let mut done = Vec::new();
-        let mut problem: Option<String> = None;
-        let mut n = 0;
-        while problem.is_none() && !(waiting.is_empty() && running.is_empty()) {
-            while problem.is_none() && running.len() < self.jobs && !waiting.is_empty() {
-                if Instant::now() >= deadline {
-                    problem = Some(format!(
-                        "{} Swift file(s) still to index; call again",
-                        waiting.len() + running.len()
-                    ));
-                    break;
-                }
-                let Some(file) = waiting.pop() else { break };
-                n += 1;
-                let object = o.join(format!("one-{n}.o"));
-                let mut cmd = self.command();
-                cmd.args(["-index-file", "-index-file-path"])
-                    .arg(&file)
+    /// Indexes the given files again, each alone (at most `jobs` swiftc at a time): enough
+    /// when no other file can see what changed in them.
+    fn index_files(&self, layout: &Layout, changed: &[&PathBuf]) -> Result<(), String> {
+        let mut waiting = Vec::new();
+        for group in &layout.builds {
+            let dir = self.build_dir(group);
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let inputs = inputs(&dir, &group.files)?;
+            for file in changed.iter().filter(|f| group.files.contains(f)) {
+                let mut cmd = self.command(group);
+                cmd.current_dir(&dir)
+                    .args(["-index-file", "-index-file-path"])
+                    .arg(file)
                     .arg("-o")
-                    .arg(&object)
+                    .arg(self.object(group, file))
                     .args(&inputs);
-                match Running::spawn(cmd, file, object) {
+                waiting.push(cmd);
+            }
+        }
+        let mut running: Vec<Running> = Vec::new();
+        let mut problem: Option<String> = None;
+        while problem.is_none() && !(waiting.is_empty() && running.is_empty()) {
+            while running.len() < self.jobs
+                && let Some(cmd) = waiting.pop()
+            {
+                match Running::spawn(cmd) {
                     Ok(job) => running.push(job),
                     Err(why) => problem = Some(why),
                 }
             }
-            let mut i = 0;
-            while i < running.len() {
-                match running[i].poll(&self.cancel) {
-                    Some(Ok((status, stderr))) => {
-                        let job = running.swap_remove(i);
-                        let _ = std::fs::remove_file(&job.object);
+            running.retain_mut(|job| {
+                let Some(result) = job.poll(&self.cancel) else {
+                    return true;
+                };
+                match result {
+                    Ok((_, stderr)) if stderr.lines().any(modified) => {
+                        problem = Some(MODIFIED.to_owned());
+                    }
+                    Ok((status, stderr)) => {
                         if let Some(signal) = killed(&status) {
                             problem = Some(format!(
-                                "{}: swiftc exited with signal {signal}: {}",
-                                job.file.display(),
+                                "swiftc was killed by signal {signal}: {}",
                                 first_errors(&stderr)
                             ));
                         } else if let Some(error) = toolchain_error(&stderr) {
                             problem = Some(format!("swiftc: {error}"));
-                        } else {
-                            done.push(job.file);
                         }
                     }
-                    Some(Err(why)) => {
-                        let job = running.swap_remove(i);
-                        let _ = std::fs::remove_file(&job.object);
-                        problem = Some(why);
-                    }
-                    None => i += 1,
+                    Err(why) => problem = Some(why),
                 }
-            }
-            if problem.is_some() {
-                for job in &mut running {
-                    kill_tree(&mut job.child);
-                    let _ = job.stderr.take().map(JoinHandle::join);
-                    let _ = std::fs::remove_file(&job.object);
-                }
-                break;
-            }
-            if !running.is_empty() {
-                std::thread::sleep(Duration::from_millis(50));
+                false
+            });
+            if !running.is_empty() && problem.is_none() {
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
-        self.clean(&o);
-        (done, problem)
+        for mut job in running {
+            job.kill();
+        }
+        problem.map_or(Ok(()), Err)
     }
 
-    fn clean(&self, o: &Path) {
-        if let Ok(entries) = std::fs::read_dir(o) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|t| t.is_file()) {
-                    let _ = std::fs::remove_file(entry.path());
+    /// Takes away the units of groups that are no more and of files that left one.
+    fn forget(&self, layout: &Layout) {
+        let mut kept = BTreeSet::new();
+        let mut folders = BTreeSet::new();
+        for group in &layout.builds {
+            folders.insert(self.build_dir(group));
+            for file in &group.files {
+                let object = self.object(group, file);
+                kept.extend(object.file_name().map(|n| n.to_string_lossy().into_owned()));
+            }
+        }
+        let list = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+        for entry in list(&self.dir.join("b")) {
+            if !folders.contains(&entry.path()) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        for level in list(&self.dir.join("store")) {
+            for unit in list(&level.path().join("units")) {
+                let name = unit.file_name().to_string_lossy().into_owned();
+                // `<group>-<file>.o-<hash>`; the units of system modules are named otherwise.
+                if let Some((object, _)) = name.rsplit_once('-')
+                    && object.len() == 35
+                    && object.ends_with(".o")
+                    && !kept.contains(object)
+                {
+                    let _ = std::fs::remove_file(unit.path());
                 }
             }
         }
     }
+}
+
+const MODIFIED: &str = "a file was modified during the build";
+/// `error: input file 'x' was modified during the build`: no fault of the toolchain.
+fn modified(line: &str) -> bool {
+    line.contains("error: input file '") && line.ends_with("' was modified during the build")
+}
+
+/// The names of the groups with their files: another text, and everything is looked at again.
+fn layout_text(layout: &Layout) -> String {
+    let group = |g: &Group| {
+        let files = g.files.iter().map(|f| s(&f.to_string_lossy())).collect();
+        array(vec![s(&g.name), s(&g.module), array(files)])
+    };
+    json::to_string(&array(layout.builds.iter().map(group).collect()))
 }
 
 /// The files as swiftc takes them: on the command line, one argument each; or in a response
@@ -1368,20 +1624,26 @@ fn inputs(o: &Path, files: &[PathBuf]) -> Result<Vec<String>, String> {
     if total <= 200_000 {
         return Ok(names.iter().map(|n| n.to_string()).collect());
     }
+    let text = response_file(files)?;
     let list = o.join("files.txt");
+    std::fs::write(&list, text).map_err(|e| format!("{}: {e}", list.display()))?;
+    Ok(vec![format!("@{}", list.display())])
+}
+fn response_file(files: &[PathBuf]) -> Result<String, String> {
     let mut text = String::new();
-    for name in names {
+    for file in files {
+        let name = file.to_str().unwrap_or("\0");
         if !response_file_name(name) {
             return Err(format!(
-                "{name}: a name with a quote, a backslash or a control character cannot be given to swiftc in a response file; references and rename are refused"
+                "{}: a name with a quote, a backslash or a control character cannot be given to swiftc in a response file; references and rename are refused",
+                file.display()
             ));
         }
         text.push('"');
         text.push_str(name);
         text.push_str("\"\n");
     }
-    std::fs::write(&list, text).map_err(|e| format!("{}: {e}", list.display()))?;
-    Ok(vec![format!("@{}", list.display())])
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -1599,7 +1861,7 @@ mod tests {
             t.write("app2/Sub/.bsp/x.json", "{}");
             let dir = home.join("swift").join(format!("{:016x}", hash(&bad)));
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("o"), "").unwrap();
+            std::fs::write(dir.join("b"), "").unwrap();
             let index = Index::start(&bad, &home, cancel()).unwrap().unwrap();
             assert!(index.problem().is_some());
             assert_eq!(index.workspace(), dir);
@@ -1633,12 +1895,12 @@ mod tests {
         let a = t.write("pkg/Sources/App/a.swift", "");
         t.write("pkg/Package.swift", "// swift-tools-version:5.9\n");
         assert_eq!(root(&a, &session), t.0.join("pkg"));
-        // The file's own folder when nothing above says otherwise.
+        // Loose files: the session's root, or the git root below.
         let b = t.write("loose/crates/capture/helper/main.swift", "");
-        assert_eq!(root(&b, &session), t.0.join("loose/crates/capture/helper"));
+        assert_eq!(root(&b, &session), session);
         assert_eq!(
             root(&t.0.join("loose/crates/capture/helper"), &session),
-            t.0.join("loose/crates/capture/helper")
+            session
         );
         // XcodeGen, Xcode, and a database or build server someone keeps in the project.
         let c = t.write("gen/ios/App/c.swift", "");
@@ -1654,7 +1916,7 @@ mod tests {
         let f = t.write("git/sub/f.swift", "");
         std::fs::create_dir_all(t.0.join("git/.git")).unwrap();
         t.write("Package.swift", "// swift-tools-version:5.9\n");
-        assert_eq!(root(&f, &session), t.0.join("git/sub"));
+        assert_eq!(root(&f, &session), t.0.join("git"));
         t.write("git/sub/buildServer.json", "{}");
         assert_eq!(root(&f, &session), t.0.join("git/sub"));
         t.write("git/buildServer.json", "{}");
@@ -1677,6 +1939,10 @@ mod tests {
             "r/node_modules/n.swift",
             "r/nested/Package.swift",
             "r/nested/n.swift",
+            "r/other/project.yml",
+            "r/other/o.swift",
+            "r/third/compile_commands.json",
+            "r/third/t.swift",
             "r/deep/deeper/deepest/c.swift",
         ] {
             t.write(path, "");
@@ -1746,8 +2012,62 @@ mod tests {
         assert_eq!(project.app_target.as_deref(), Some("App"));
         assert_eq!(project.swift_version, None);
         assert_eq!(
-            project_yml("targets:\n  A:\n    type: framework\n"),
-            Project::default()
+            project_yml("targets:\n  A:\n    type: framework\n").app_target,
+            None
+        );
+    }
+
+    #[test]
+    fn project_yml_targets() {
+        let project = project_yml(
+            "name: App\n\
+             targets:\n\
+             \x20 App:\n\
+             \x20   type: application\n\
+             \x20   sources:\n\
+             \x20     - App\n\
+             \x20     - path: My Code # shared\n\
+             \x20       excludes:\n\
+             \x20         - path: Not This\n\
+             \x20         - Nor This\n\
+             \x20     - buildPhase: sources\n\
+             \x20       path: 'Late'\n\
+             \x20     - \"C: x\"\n\
+             \x20   dependencies:\n\
+             \x20   - package: P\n\
+             \x20   - target: Core\n\
+             \x20     embed: true\n\
+             \x20   info:\n\
+             \x20     sources: [No]\n\
+             \x20 \"Core\":\n\
+             \x20   type: framework\n\
+             \x20   sources: [Core, 'Core 2']\n\
+             \x20 One:\n\
+             \x20   sources: ../One\n\
+             \x20 None:\n\
+             schemes:\n\
+             \x20 App:\n\
+             \x20   sources: [No]\n",
+        );
+        let target = |name: &str, kind: &str, sources: &[&str], needs: &[&str]| Target {
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            sources: sources.iter().map(|s| s.to_string()).collect(),
+            needs: needs.iter().map(|s| s.to_string()).collect(),
+        };
+        assert_eq!(
+            project.targets,
+            [
+                target(
+                    "App",
+                    "application",
+                    &["App", "My Code", "Late", "C: x"],
+                    &["Core"]
+                ),
+                target("Core", "framework", &["Core", "Core 2"], &[]),
+                target("One", "", &["../One"], &[]),
+                target("None", "", &[], &[]),
+            ]
         );
     }
 
@@ -1755,10 +2075,12 @@ mod tests {
     fn pbxproj_values() {
         let project = pbxproj(
             "// !$*UTF8*$!\n\
-             {\n\
+             { objects = {\n\
+             \x20 X = {\n\
              \x20 IPHONEOS_DEPLOYMENT_TARGET = 16.4;\n\
              \x20 SWIFT_VERSION = 5.0;\n\
              \x20 MACOSX_DEPLOYMENT_TARGET = 13.0;\n\
+             };\n\
              /* Begin PBXNativeTarget section */\n\
              \x20   AA /* App */ = {\n\
              \x20     isa = PBXNativeTarget;\n\
@@ -1771,7 +2093,7 @@ mod tests {
              \x20     productType = \"com.apple.product-type.bundle.unit-test\";\n\
              \x20   };\n\
              /* End PBXNativeTarget section */\n\
-             }\n",
+             }; }\n",
         );
         assert_eq!(
             project.deployments,
@@ -1986,7 +2308,14 @@ mod tests {
         );
 
         let files = vec![PathBuf::from("/p/a.swift"), PathBuf::from("/p/b.swift")];
-        let text = database(Path::new("/X"), &files, &args);
+        let group = |module: &str, files: &[PathBuf]| Group {
+            name: module.to_owned(),
+            module: module.to_owned(),
+            files: files.to_vec(),
+        };
+        let views = [group("One", &files), group("Two", &files[1..])];
+        let lists = [vec!["@/X/1".to_owned()], vec!["@/X/2".to_owned()]];
+        let text = database(Path::new("/X"), &views, &lists, &args);
         let Ok(Value::Arr(entries)) = json::parse(&text) else {
             panic!("not a JSON array: {text}");
         };
@@ -1998,11 +2327,10 @@ mod tests {
                 panic!("no arguments: {entry:?}");
             };
             let names: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
-            let expected: Vec<String> = args
-                .iter()
-                .cloned()
-                .chain(files.iter().map(|f| f.to_string_lossy().into_owned()))
-                .collect();
+            // The first group with the file, named by one argument.
+            let mut expected = args.clone();
+            expected[2] = "One".to_owned();
+            expected.push("@/X/1".to_owned());
             assert_eq!(names, expected);
         }
     }
@@ -2015,11 +2343,12 @@ mod tests {
             (
                 SystemTime::UNIX_EPOCH + Duration::new(1_700_000_005, 123),
                 42,
+                u64::MAX - 1,
             ),
         );
         stamps.insert(
             PathBuf::from("/p/Ü/b.swift"),
-            (SystemTime::UNIX_EPOCH + Duration::new(5, 0), 0),
+            (SystemTime::UNIX_EPOCH + Duration::new(5, 0), 0, 0),
         );
         assert_eq!(parse_stamps(&stamps_text(&stamps)), stamps);
         assert!(parse_stamps("{\"/p/a.swift\": [1, 2]}").is_empty());
@@ -2050,5 +2379,9 @@ mod tests {
             Some("error: unable to load standard library".to_owned())
         );
         assert_eq!(toolchain_error(""), None);
+        assert!(modified(
+            "error: input file '/a/b.swift' was modified during the build"
+        ));
+        assert!(!modified("/a/b.swift:1:1: error: no such module 'A'"));
     }
 }

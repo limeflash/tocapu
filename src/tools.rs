@@ -265,7 +265,9 @@ pub fn server_root(file: &Path, session: &Path, language: Lang) -> (PathBuf, boo
     let stop = git_above.as_deref().unwrap_or(session);
     loop {
         let markers = language.markers();
-        if markers.iter().any(|m| dir.join(m).is_file()) {
+        if markers.iter().any(|m| dir.join(m).is_file())
+            || language == Lang::Python && crate::python::own_project(dir)
+        {
             if nearest.is_none() {
                 nearest = Some(dir.to_path_buf());
             }
@@ -292,7 +294,8 @@ pub fn server_root(file: &Path, session: &Path, language: Lang) -> (PathBuf, boo
         }
     }
     let found = workspace.or(nearest);
-    // Only pyproject.toml and pyrightconfig.json bound a Python root: a tool folder inside
+    // pyproject.toml and pyrightconfig.json bound a Python root, setup.py and requirements.txt
+    // only with an environment or a `src/` of their own: a tool folder inside
     // a repository that has setup.py or requirements.txt is imported as a package from the
     // repository root (`tools.audio`), and a server started in it would never see
     // the tests beside it. With neither, the git root (the `stop` directory) is the root.
@@ -699,6 +702,19 @@ impl Tools {
                     );
                     continue;
                 }
+                // The project may name a plugin since the start: the server is stopped then.
+                if language == Lang::Dart
+                    && e.client.is_some()
+                    && let Some(why) = crate::dart::refusal(root, &self.shared.home)
+                {
+                    let client = e.client.take();
+                    drop(map);
+                    if let Some(client) = client {
+                        self.shared.event("stopped (a plugin is named)", &key);
+                        client.stop();
+                    }
+                    return Err(Error::Other(why));
+                }
                 if let Some(c) = &e.client {
                     if c.alive() {
                         e.last_call = now;
@@ -990,6 +1006,8 @@ impl Tools {
             let mut trees = BTreeMap::new();
             let mut notices = Vec::new();
             let mut limited = false;
+            let mut answered = false;
+            let mut refused = Vec::new();
             for language in Lang::ALL {
                 if scan_sources(&file, language).is_empty() {
                     continue;
@@ -1022,8 +1040,19 @@ impl Tools {
                         ));
                         continue;
                     }
-                    Err(e) => return Err(e),
+                    // One language that cannot answer does not take the others with it; one
+                    // that is still starting is asked again.
+                    Err(e) if e.contains("call again") => return Err(e),
+                    Err(e) => {
+                        refused.push(e.clone());
+                        notices.push(format!(
+                            "{} files were not searched: {e}",
+                            files_word(language)
+                        ));
+                        continue;
+                    }
                 };
+                answered = true;
                 // Without a project model the workspace search answers nothing; a file's own
                 // symbols still come from its outline, so the agent is pointed at `path`.
                 if let Some(problem) = client.model_problem() {
@@ -1109,6 +1138,9 @@ impl Tools {
                     trees.insert(path, entry);
                 }
             }
+            if !answered && let Some(why) = refused.into_iter().next() {
+                return Err(why);
+            }
             let (mut output, bodies) =
                 format_directory_trees(root, &trees, name, substring, filter, max, body, limited);
             self.remember_bodies(&bodies);
@@ -1156,6 +1188,7 @@ impl Tools {
             .client(&server, semantic(language), deadline)
             .map_err(|e| e.to_string())?;
         client.wait_loaded(deadline)?;
+        client.refresh_database();
         let sent_at = Instant::now();
         let before_sync = push_count(&client, &file);
         let changed = client.sync_open().map_err(|e| e.to_string())?;
@@ -1584,7 +1617,7 @@ impl Tools {
             let result = client
                 .rename_request("textDocument/rename", rename_params.clone(), deadline)
                 .map_err(|e| format!("not renamed: {e}"))?;
-            let files = rename_files(root, client, &result, encoding)?;
+            let files = rename_files(root, client, &result, encoding, None)?;
             let mismatch = files.iter().find_map(|f| {
                 f.edits.iter().find_map(|e| {
                     let (a, b) = crate::edit::range_bytes(&f.text, e.range, encoding).ok()?;
@@ -1712,7 +1745,7 @@ impl Tools {
             changes.push((crate::lsp::uri(path), Value::Arr(list)));
         }
         let result = Value::Obj(vec![("changes".into(), Value::Obj(changes))]);
-        let files = rename_files(root, client, &result, encoding)?;
+        let files = rename_files(root, client, &result, encoding, Some(&plan.texts))?;
         notes.push(format!(
             "built from references: {} offers no rename",
             language.display()
@@ -2125,14 +2158,9 @@ impl Tools {
         // The server renames what it resolved; a mention in a comment or a string stays,
         // and so does a use it did not see. Read for, never claimed complete.
         // Intelephense selects `$name`; the scan looks for the name without it.
-        let scan = match scan.join() {
-            Ok(scan) => scan,
-            Err(_) => Scan {
-                leftovers: leftover_lines(root, language, &scan_fallback),
-                uses: Vec::new(),
-                file_lines: Vec::new(),
-            },
-        };
+        let scan = scan
+            .join()
+            .unwrap_or_else(|_| scan_names(root, language, &scan_fallback, None, None));
         // A use of the old member name that was not edited is asked of the server first:
         // one whose definition the server gives is a use of another class's member.
         let uses = resolved_uses(
@@ -2153,6 +2181,9 @@ impl Tools {
             &scan.leftovers,
             listed_elsewhere,
         ));
+        if let Some(note) = format_unread(&scan.unread) {
+            notes.push(note);
+        }
         for note in notes {
             output.push('\n');
             output.push_str(&note);
@@ -2228,6 +2259,7 @@ impl Tools {
             .client(&server, semantic(language), deadline)
             .map_err(|e| e.to_string())?;
         client.wait_loaded(deadline)?;
+        client.refresh_database();
         let sent_at = Instant::now();
         let before_sync = push_count(&client, &file);
         let changed = client.sync_open().map_err(|e| e.to_string())?;
@@ -2875,7 +2907,7 @@ fn file_language(file: &Path) -> Result<Lang, String> {
     })
 }
 /// Folders that hold dependencies or output, never the project's own sources.
-pub(crate) const SKIP_DIRS: [&str; 12] = [
+const SKIP_DIRS: [&str; 9] = [
     ".git",
     "node_modules",
     "target",
@@ -2883,12 +2915,19 @@ pub(crate) const SKIP_DIRS: [&str; 12] = [
     ".venv",
     "venv",
     "__pycache__",
-    "site-packages",
     "dist",
     "build",
-    "cache",
-    "var",
 ];
+/// Whether a folder is left out: one of those, a Python environment under any name, or the
+/// `var` and `cache` a PHP framework writes beside composer.json (elsewhere those names are
+/// a project's own: Go's `internal/cache`).
+fn skipped_dir(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    SKIP_DIRS.contains(&name.as_ref())
+        || path.join("pyvenv.cfg").is_file()
+        || matches!(name.as_ref(), "var" | "cache")
+            && path.with_file_name("composer.json").is_file()
+}
 fn scan_sources(dir: &Path, language: Lang) -> Vec<PathBuf> {
     fn visit(dir: &Path, language: Lang, depth: usize, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -2901,10 +2940,7 @@ fn scan_sources(dir: &Path, language: Lang) -> Vec<PathBuf> {
             };
             if kind.is_file() && Lang::from_path(&path) == Some(language) {
                 out.push(path);
-            } else if kind.is_dir()
-                && depth < 3
-                && !SKIP_DIRS.contains(&entry.file_name().to_string_lossy().as_ref())
-            {
+            } else if kind.is_dir() && depth < 3 && !skipped_dir(&path) {
                 visit(&path, language, depth + 1, out);
             }
         }
@@ -2921,10 +2957,9 @@ fn scan_sources(dir: &Path, language: Lang) -> Vec<PathBuf> {
 fn format_leftovers(language: Lang, leftovers: &[(String, u64)], listed_apart: bool) -> String {
     if leftovers.is_empty() {
         return if listed_apart {
-            "no other line below the project root still holds the old name as a whole word"
-                .to_owned()
+            "no other line that was searched still holds the old name as a whole word".to_owned()
         } else {
-            "no line below the project root still holds the old name as a whole word".to_owned()
+            "no line that was searched still holds the old name as a whole word".to_owned()
         };
     }
     let scope = if language == Lang::Php {
@@ -2945,6 +2980,15 @@ fn format_leftovers(language: Lang, leftovers: &[(String, u64)], listed_apart: b
         "old name still in {} lines ({scope}): {list}",
         leftovers.len()
     )
+}
+/// What the scan did not search, said with its result: the old name may still be there.
+fn format_unread(unread: &[String]) -> Option<String> {
+    let first = unread.iter().take(8).cloned().collect::<Vec<_>>();
+    let more = match unread.len() - first.len() {
+        0 => String::new(),
+        n => format!(" · and {n} more"),
+    };
+    (!first.is_empty()).then(|| format!("not searched: {}{more}", first.join(" · ")))
 }
 /// The possible uses of a renamed PHP member that stay, first in the answer: up to
 /// `USES_LISTED` `file:line` with the line, then the count of the rest.
@@ -2988,6 +3032,8 @@ struct Scan {
     uses: Vec<UseSite>,
     /// PHP: lines that hold the old file name of a renamed class-like as text.
     file_lines: Vec<(String, u64)>,
+    /// What was not searched: folders left out, links, files that cannot be read.
+    unread: Vec<String>,
 }
 /// A line that may use a renamed PHP method, property or constant: `->old(`, `::old`,
 /// `'old'` in a callable.
@@ -3009,6 +3055,7 @@ const USES_LISTED: usize = 20;
 /// behind (comments, strings, uses the server did not see). Every file is read, so this is
 /// not bounded the way the server's answer is. For PHP the templates and configuration
 /// files a name may be written in are read too, without case, as PHP itself spells names.
+#[cfg(test)]
 fn leftover_lines(root: &Path, language: Lang, name: &str) -> Vec<(String, u64)> {
     let mut out = scan_names(root, language, name, None, None).leftovers;
     out.sort();
@@ -3041,6 +3088,8 @@ fn scan_names(
         scan: &mut Scan,
     ) {
         let Ok(entries) = std::fs::read_dir(dir) else {
+            scan.unread
+                .push(format!("{}/ (not readable)", relative(root, dir)));
             return;
         };
         for entry in entries.flatten() {
@@ -3057,10 +3106,12 @@ fn scan_names(
                     continue;
                 }
                 // A regular file below the root, at most 8 MB (tools::project_text).
+                let rel = relative(root, &path);
                 let Ok(text) = project_text(root, &path) else {
+                    scan.unread
+                        .push(format!("{rel} (not UTF-8, too large or not readable)"));
                     continue;
                 };
-                let rel = relative(root, &path);
                 let member = member.filter(|_| Lang::from_path(&path) == Some(Lang::Php));
                 let mut start = 0;
                 for (n, line) in text.split_inclusive('\n').enumerate() {
@@ -3073,11 +3124,12 @@ fn scan_names(
                     let file_line = file_name_here
                         && file_name.is_some_and(|f| crate::php::holds_file_name(content, f));
                     if let Some(first) = uses.first() {
+                        let indent = content.len() - content.trim_start().len();
                         scan.uses.push(UseSite {
                             path: path.clone(),
                             rel: rel.clone(),
                             line: line_number,
-                            text: content.trim().to_owned(),
+                            text: shortened(content.trim(), first - indent),
                             byte: start + first,
                         });
                     } else if !file_line && names && has_word(content, name, language == Lang::Php)
@@ -3089,10 +3141,18 @@ fn scan_names(
                     }
                     start += line.len();
                 }
-            } else if kind.is_dir()
-                && !SKIP_DIRS.contains(&entry.file_name().to_string_lossy().as_ref())
+            } else if kind.is_dir() {
+                if !skipped_dir(&path) {
+                    visit(&path, root, language, name, member, file_name, scan);
+                } else if entry.file_name() != ".git" {
+                    scan.unread.push(format!("{}/", relative(root, &path)));
+                }
+            } else if kind.is_symlink()
+                && (scanned_for_names(&path, language)
+                    || std::fs::metadata(&path).is_ok_and(|m| m.is_dir()))
             {
-                visit(&path, root, language, name, member, file_name, scan);
+                scan.unread
+                    .push(format!("{} (link)", relative(root, &path)));
             }
         }
     }
@@ -3100,13 +3160,30 @@ fn scan_names(
         leftovers: Vec::new(),
         uses: Vec::new(),
         file_lines: Vec::new(),
+        unread: Vec::new(),
     };
     visit(root, root, language, name, member, file_name, &mut scan);
     scan.leftovers.sort();
     scan.file_lines.sort();
+    scan.unread.sort();
     scan
 }
 
+/// At most 200 characters of `line` around byte `at`: a minified file is one line.
+fn shortened(line: &str, at: usize) -> String {
+    if line.chars().count() <= 200 {
+        return line.to_owned();
+    }
+    let before = line[..at].chars().rev().take(80).map(char::len_utf8);
+    let start = at - before.sum::<usize>();
+    let text: String = line[start..].chars().take(200).collect();
+    let cut = start + text.len() < line.len();
+    format!(
+        "{}{text}{}",
+        if start > 0 { "…" } else { "" },
+        if cut { "…" } else { "" }
+    )
+}
 /// The possible uses that stay in the answer: `textDocument/definition` at each name;
 /// one the server resolves is a use of another class's member and is left out, unless it
 /// resolves to the renamed symbol itself (a use the references missed). Bounded by
@@ -4526,9 +4603,7 @@ impl PhpWalk<'_> {
             let Ok((a, _)) = crate::edit::range_bytes(&text, range, self.encoding) else {
                 continue;
             };
-            let line_start = text[..a].rfind('\n').map_or(0, |p| p + 1);
-            let line = text[line_start..].lines().next().unwrap_or("");
-            let Some(child) = crate::php::child_declaration(line, a - line_start) else {
+            let Some(child) = crate::php::child_declaration(&text, a) else {
                 continue;
             };
             let Ok((_, tree)) = self.symbols(tools, &path) else {
@@ -4537,7 +4612,7 @@ impl PhpWalk<'_> {
             let Some(symbol) = php_find_class(tree.as_array().unwrap_or(&[]), &|symbol| {
                 symbol
                     .str_at("name")
-                    .is_some_and(|n| n.eq_ignore_ascii_case(child))
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&child))
             }) else {
                 continue;
             };
@@ -4615,6 +4690,7 @@ fn rename_files(
     client: &Client,
     result: &Value,
     encoding: &str,
+    planned: Option<&BTreeMap<PathBuf, String>>,
 ) -> Result<Vec<RenameFile>, String> {
     let mut entries: Vec<(&str, Option<u64>, &[Value])> = Vec::new();
     if let Some(changes) = result.get("documentChanges").and_then(Value::as_array) {
@@ -4697,6 +4773,14 @@ fn rename_files(
             let (bom, text) = crate::edit::read_source(&file).map_err(|e| fail(&e))?;
             if crate::edit::fingerprint(&file).map_err(|e| fail(&e))? != fingerprint {
                 return Err(fail("file changed while reading"));
+            }
+            // Ranges tocapu worked out itself hold for the text it read then.
+            if let Some(texts) = planned
+                && texts
+                    .get(&file)
+                    .is_none_or(|t| t.strip_prefix('\u{feff}').unwrap_or(t) != text)
+            {
+                return Err(fail("file changed during the rename; call again"));
             }
             grouped.insert(
                 file.clone(),
@@ -6624,6 +6708,7 @@ let b = OldName
         std::fs::write(t.0.join("templates/x.twig"), "{{ OldName }}\n").unwrap();
         std::fs::write(t.0.join("docs/OldName.md"), "OldName\n").unwrap();
         std::fs::write(t.0.join("var/cache/c.php"), "OldName\n").unwrap();
+        std::fs::write(t.0.join("composer.json"), "{}").unwrap();
         std::fs::write(
             t.0.join("src/big.yml"),
             format!("{}\n", "a".repeat(8_000_001)),
@@ -6655,7 +6740,7 @@ let b = OldName
                 &leftover_lines(&t.0, Lang::Swift, "Nothing"),
                 false
             ),
-            "no line below the project root still holds the old name as a whole word"
+            "no line that was searched still holds the old name as a whole word"
         );
         let note = format_leftovers(
             Lang::Php,
@@ -6804,7 +6889,7 @@ let b = OldName
         // A remaining-names line after lines listed apart says so.
         assert_eq!(
             format_leftovers(Lang::Php, &[], true),
-            "no other line below the project root still holds the old name as a whole word"
+            "no other line that was searched still holds the old name as a whole word"
         );
         assert_eq!(
             format_leftovers(Lang::Php, &[("a.php".to_owned(), 1)], true),
@@ -7112,6 +7197,87 @@ let b = OldName
             server_root(&file, &tool, Lang::Python),
             (tool.clone(), true)
         );
+    }
+
+    #[test]
+    fn the_scan_says_what_it_did_not_search() {
+        let t = Temp::new();
+        for dir in [
+            "internal/cache",
+            "var",
+            "node_modules/x",
+            "env",
+            "php/var",
+            ".git",
+        ] {
+            std::fs::create_dir_all(t.0.join(dir)).unwrap();
+            std::fs::write(t.0.join(dir).join("a.go"), "// oldName\n").unwrap();
+        }
+        std::fs::write(t.0.join("env/pyvenv.cfg"), "").unwrap();
+        std::fs::write(t.0.join("php/composer.json"), "{}").unwrap();
+        std::fs::write(t.0.join("latin.go"), b"// oldName \xe9\n").unwrap();
+        std::fs::write(t.0.join("latin.png"), b"\xe9").unwrap();
+        let scan = scan_names(&t.0, Lang::Go, "oldName", None, None);
+        assert_eq!(
+            scan.leftovers,
+            [
+                (relative(&t.0, &t.0.join("internal/cache/a.go")), 1),
+                (relative(&t.0, &t.0.join("var/a.go")), 1)
+            ]
+        );
+        assert_eq!(
+            scan.unread,
+            [
+                "env/".to_owned(),
+                "latin.go (not UTF-8, too large or not readable)".to_owned(),
+                "node_modules/".to_owned(),
+                format!("{}/", relative(&t.0, &t.0.join("php/var"))),
+            ]
+        );
+        assert_eq!(scan_sources(&t.0, Lang::Go).len(), 3);
+        assert_eq!(format_unread(&[]), None);
+        let many: Vec<_> = (0..10).map(|n| n.to_string()).collect();
+        assert_eq!(
+            format_unread(&many).unwrap(),
+            "not searched: 0 · 1 · 2 · 3 · 4 · 5 · 6 · 7 · and 2 more"
+        );
+    }
+
+    #[test]
+    fn a_long_line_is_shown_around_the_use() {
+        assert_eq!(shortened("$a->old();", 4), "$a->old();");
+        let line = format!("{}->old();{}", "é".repeat(5000), "x".repeat(5000));
+        let shown = shortened(&line, 10_002);
+        assert_eq!(shown.chars().count(), 202);
+        assert!(shown.starts_with('…') && shown.ends_with('…') && shown.contains("->old()"));
+        assert!(!shortened(&line, 0).starts_with('…'));
+        assert!(!shortened(&line, line.len()).ends_with('…'));
+    }
+
+    #[test]
+    fn server_root_python_projects_of_their_own() {
+        let t = Temp::new();
+        std::fs::create_dir(t.0.join(".git")).unwrap();
+        let backend = t.0.join("backend");
+        std::fs::create_dir_all(backend.join("src/acme")).unwrap();
+        std::fs::create_dir_all(backend.join("tests")).unwrap();
+        let root = |file: &str| server_root(&backend.join(file), &t.0, Lang::Python);
+        assert_eq!(root("tests/test_core.py"), (t.0.clone(), true));
+        // `src/` beside requirements.txt alone is not installed from there.
+        std::fs::write(backend.join("requirements.txt"), "").unwrap();
+        assert_eq!(root("tests/test_core.py"), (t.0.clone(), true));
+        std::fs::write(backend.join("setup.py"), "").unwrap();
+        for file in ["src/acme/core.py", "tests/test_core.py"] {
+            assert_eq!(root(file), (backend.clone(), false));
+        }
+        std::fs::remove_file(backend.join("setup.py")).unwrap();
+        // An environment of its own.
+        std::fs::create_dir(backend.join(".venv")).unwrap();
+        assert_eq!(root("app.py"), (t.0.clone(), true));
+        std::fs::write(backend.join(".venv/pyvenv.cfg"), "").unwrap();
+        assert_eq!(root("app.py"), (backend.clone(), false));
+        std::fs::write(t.0.join("pyproject.toml"), "").unwrap();
+        assert_eq!(root("app.py"), (t.0.clone(), false));
     }
 
     #[test]

@@ -441,6 +441,8 @@ pub struct Left {
 /// The edits of a rename built from references.
 #[derive(Debug, Default)]
 pub struct Plan {
+    /// The files as they were read: the edits hold for these texts only.
+    pub texts: BTreeMap<PathBuf, String>,
     pub edits: BTreeMap<PathBuf, Vec<TextEdit>>,
     pub left: Vec<Left>,
 }
@@ -468,7 +470,6 @@ pub fn plan(
     let mut plan = Plan::default();
     let mut declaration = false;
     let mut seen = BTreeSet::new();
-    let mut texts: BTreeMap<PathBuf, String> = BTreeMap::new();
     for location in locations {
         let uri = location
             .str_at("uri")
@@ -496,11 +497,11 @@ pub fn plan(
         if !seen.insert(key) {
             continue;
         }
-        if !texts.contains_key(&path) {
+        if !plan.texts.contains_key(&path) {
             let text = read(&path).map_err(fail)?;
-            texts.insert(path.clone(), text);
+            plan.texts.insert(path.clone(), text);
         }
-        let text = &texts[&path];
+        let text = &plan.texts[&path];
         let (a, b) = crate::edit::range_bytes(text, range, encoding).map_err(fail)?;
         if path == declaring && encloses(range, selection) {
             declaration = true;
@@ -669,15 +670,69 @@ pub fn declaration_parents(clause: &str) -> Vec<(String, usize)> {
     out
 }
 
-/// The name of the class, interface, trait or enum that `line` declares, when
-/// the parent it names at byte `column` is one of them (`class D extends C`).
-pub fn child_declaration(line: &str, column: usize) -> Option<&str> {
+/// `text` with comments and the insides of strings as spaces, byte for byte as long.
+fn blanked(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        let end = if rest.starts_with(b"/*") {
+            rest.windows(2)
+                .skip(2)
+                .position(|w| w == b"*/")
+                .map_or(bytes.len(), |n| i + n + 4)
+        } else if rest.starts_with(b"//") || rest[0] == b'#' && !rest.starts_with(b"#[") {
+            let line = rest
+                .iter()
+                .position(|b| matches!(b, b'\n' | b'\r'))
+                .unwrap_or(rest.len());
+            // `?>` ends PHP, and the comment with it.
+            let php = rest[..line].windows(2).position(|w| w == b"?>");
+            i + php.unwrap_or(line)
+        } else if matches!(rest[0], b'\'' | b'"') {
+            let mut n = 1;
+            while n < rest.len() && rest[n] != rest[0] {
+                n += if rest[n] == b'\\' { 2 } else { 1 };
+            }
+            (i + n + 1).min(bytes.len())
+        } else {
+            i += 1;
+            continue;
+        };
+        for b in &mut out[i..end] {
+            if !matches!(b, b'\n' | b'\r') {
+                *b = b' ';
+            }
+        }
+        i = end;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
+/// The name of the class, interface, trait or enum whose declaration names a parent at byte
+/// `at` of `text` (`class D extends C`), over as many lines as it is written.
+pub fn child_declaration(text: &str, at: usize) -> Option<String> {
+    let code = blanked(text);
+    let start = code[..at].rfind([';', '{', '}']).map_or(0, |p| p + 1);
+    let end = code[at..]
+        .find([';', '{', '}'])
+        .map_or(code.len(), |p| at + p);
+    let (head, column) = (&code[start..end], at - start);
+    // The last keyword before the parent: an attribute or a tag may stand before it.
     let (at, keyword) = ["class", "interface", "trait", "enum"]
         .into_iter()
-        .filter_map(|k| find_word(line, k).map(|at| (at, k)))
-        .min_by_key(|(at, _)| *at)?;
-    let rest = &line[at + keyword.len()..];
-    let trimmed = rest.trim_start();
+        .filter_map(|k| {
+            let mut last = None;
+            let mut from = 0;
+            while let Some(p) = find_word(&head[from..column], k) {
+                last = Some(from + p);
+                from += p + k.len();
+            }
+            last.map(|p| (p, k))
+        })
+        .max_by_key(|(p, _)| *p)?;
+    let trimmed = head[at + keyword.len()..].trim_start();
     let name_len = trimmed
         .find(|c: char| !(ident_char(c) || c == '\\'))
         .unwrap_or(trimmed.len());
@@ -686,14 +741,13 @@ pub fn child_declaration(line: &str, column: usize) -> Option<&str> {
     if name_len == 0 || CLAUSE_KEYWORDS.contains(&name) {
         return None;
     }
-    let clause_at = line.len() - trimmed.len() + name_len;
-    let clause = &line[clause_at..];
-    declaration_parents(clause)
+    let clause_at = head.len() - trimmed.len() + name_len;
+    declaration_parents(&head[clause_at..])
         .iter()
         .any(|(parent, offset)| {
             column >= clause_at + *offset && column < clause_at + offset + parent.len()
         })
-        .then_some(name)
+        .then(|| name.to_owned())
 }
 
 /// The 1-based line where a class body's text declares `function name`, compared as
@@ -890,9 +944,12 @@ mod tests {
     fn children_naming_a_parent() {
         let line = "class FakeProfileController extends ProfileController";
         let at = line.len() - "ProfileController".len();
-        assert_eq!(child_declaration(line, at), Some("FakeProfileController"));
         assert_eq!(
-            child_declaration(line, at + 1),
+            child_declaration(line, at).as_deref(),
+            Some("FakeProfileController")
+        );
+        assert_eq!(
+            child_declaration(line, at + 1).as_deref(),
             Some("FakeProfileController")
         );
         // The declared name itself, and a `use` line, declare no child of the parent.
@@ -904,9 +961,34 @@ mod tests {
             ("interface I extends J, K {", "J", "I"),
             ("interface I extends J, K {", "K", "I"),
             ("enum E: string implements HasColor {", "HasColor", "E"),
+            (
+                "<?php\nfinal class D extends B implements\n    J,\n    K\n{",
+                "J",
+                "D",
+            ),
+            (
+                "<?php\nfinal class D extends B implements\n    J,\n    K\n{",
+                "K",
+                "D",
+            ),
+            (
+                "class D // a { ; class X\r\n  /* it's; */ extends\r\n  C\r\n{",
+                "C",
+                "D",
+            ),
+            (
+                "$a = '; {';\n#[A('class X {')]\nclass D\n extends C {",
+                "C",
+                "D",
+            ),
+            (
+                "class A { }\n/** The class of é. */\nclass D extends C {",
+                "C",
+                "D",
+            ),
         ] {
             assert_eq!(
-                child_declaration(line, at(line, parent)),
+                child_declaration(line, at(line, parent)).as_deref(),
                 Some(declared),
                 "{line}"
             );

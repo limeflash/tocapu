@@ -14,6 +14,7 @@ mod python;
 #[allow(dead_code)]
 mod swift;
 mod tools;
+mod xcode;
 
 use std::path::PathBuf;
 

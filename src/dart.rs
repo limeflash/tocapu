@@ -22,6 +22,21 @@ const OPTIONS: &str = "analysis_options.yaml";
 /// Includes followed from one file to the next.
 const INCLUDE_DEPTH: usize = 10;
 
+/// Why the Dart server is not run in `root`: a plugin the project names, and no word of the
+/// user's. Asked before the start and before every request (tools.rs).
+pub fn refusal(root: &Path, home: &Path) -> Option<String> {
+    if crate::lang::config_flag(home, "dart.use_project_plugins") == Some(true) {
+        return None;
+    }
+    let found = declared(root)?;
+    Some(format!(
+        "{} names {}, and the Dart analysis server would run it; nothing is started. For projects you trust, write `dart.use_project_plugins = true` in {}",
+        found.file.display(),
+        found.what,
+        home.join("config").display()
+    ))
+}
+
 /// A plugin declaration: the file that makes it, and what it names.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Declaration {
@@ -237,7 +252,25 @@ fn resolve_include(file: &Path, top: &Path, from: &Path, uri: &str) -> Option<Ta
                 }
                 None => join_uri(base, root_uri),
             };
-            return Some(Target::File(join_uri(&root, tail)));
+            // `package:name/x` lies below `packageUri` (pub writes `lib/`), a path relative
+            // to the package's root; without it, below the root itself.
+            let lib = match package.get("packageUri") {
+                None => "",
+                Some(Value::Str(lib))
+                    if scheme_of(lib).is_none()
+                        && !lib.starts_with('/')
+                        && !lib.contains(['\\', '%', '?', '#'])
+                        && !lib.split('/').any(|part| part == "..") =>
+                {
+                    lib
+                }
+                Some(_) => {
+                    return Some(Target::Unknown(
+                        "a `packageUri` in the package list is not a path tocapu reads".to_owned(),
+                    ));
+                }
+            };
+            return Some(Target::File(join_uri(&join_uri(&root, lib), tail)));
         }
         return None;
     }
@@ -896,6 +929,36 @@ formatter:
             declared_at(&t.0.join("proj2")).map(|d| d.file),
             Some(canon(&lints))
         );
+        // As pub writes it: the file is below `lib/`, and one beside it does not count.
+        let below = t.write("pub/lib/deep/options.yaml", "plugins:\n  x: ^1\n");
+        t.write("pub/deep/options.yaml", "linter:\n");
+        t.write(
+            "proj3/analysis_options.yaml",
+            "include: package:pub/deep/options.yaml\n",
+        );
+        let list = |uri: &str| {
+            t.write(
+                "proj3/.dart_tool/package_config.json",
+                &format!(
+                    "{{\"packages\": [{{\"name\": \"pub\", \"rootUri\": \"../../pub\", \"packageUri\": {uri}}}]}}"
+                ),
+            );
+            declared_at(&t.0.join("proj3"))
+        };
+        for uri in ["\"lib/\"", "\"lib\"", "\"./lib/\""] {
+            assert_eq!(list(uri).map(|d| d.file), Some(canon(&below)), "{uri}");
+        }
+        assert_eq!(list("\"\""), None);
+        for uri in [
+            "\"../pub/lib/\"",
+            "\"file:///x\"",
+            "\"/x\"",
+            "\"l%69b/\"",
+            "1",
+        ] {
+            let found = list(uri).unwrap_or_else(|| panic!("not refused: {uri}"));
+            assert!(found.what.contains("packageUri"), "{uri}: {}", found.what);
+        }
         let e = t.write("e/real.yaml", "plugins:\n  x: ^1\n");
         let spaced = t.write("e/x y.yaml", "plugins:\n  x: ^1\n");
         for (uri, target) in [
