@@ -104,6 +104,118 @@ fn a_toolchain_of_the_project_needs_the_users_word() {
     assert!(line.contains("project"), "{line}");
 }
 
+/// rust-analyzer reads a changed file only after it was told, and in its own time: every answer here
+/// is asked for right behind the change.
+#[test]
+fn rust_files_changed_by_others_are_seen_at_once() {
+    let (home, project, _cleanup) = place("rust");
+    let which = Command::new("rustup")
+        .args(["which", "rust-analyzer"])
+        .output();
+    let Some(server) = which.ok().filter(|out| out.status.success()) else {
+        println!("skipped: no server for rust");
+        return;
+    };
+    // Named in the config: on Windows the daemon has nothing of this program's environment.
+    let server = String::from_utf8(server.stdout).unwrap();
+    write(&home.join("config"), &format!("rust_analyzer = {server}"));
+    let manifest = |name: &str, rest: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{rest}")
+    };
+    let calls = |name: &str, from: &str, count: usize| {
+        format!(
+            "pub fn {name}() {{ {} }}\n",
+            format!("{from}::total(); ").repeat(count)
+        )
+    };
+    // A package of the workspace outside the project's folder.
+    let outside = project.parent().unwrap().join("outside");
+    let members = "[workspace]\nmembers = [\"../outside\"]\n";
+    write(&project.join("Cargo.toml"), &manifest("acme", members));
+    write(
+        &outside.join("Cargo.toml"),
+        &manifest(
+            "outside",
+            "workspace = \"../project\"\n[dependencies]\nacme = { path = \"../project\" }\n",
+        ),
+    );
+    write(&outside.join("src/lib.rs"), &calls("far", "acme", 1));
+    let lib = |modules: &str| format!("{modules}pub fn total() {{}}\n");
+    write(&project.join("src/lib.rs"), &lib("mod a;\n"));
+    write(&project.join("src/a.rs"), &calls("near", "crate", 1));
+    let mut front = Front::start(&project, &home);
+    let mut check = |what: &str, right: &str| {
+        front.call("references", r#"{"name":"total","path":"src/lib.rs"}"#);
+        let answer = front.answer();
+        assert!(answer.contains(right), "{what}: {right} not in {answer}");
+        answer
+    };
+    let answer = check("at first", "2 references to total");
+    assert!(answer.contains("outside"), "{answer}");
+    // Many times, because a stale answer is a matter of milliseconds.
+    for round in 0..20 {
+        let count = 1 + round % 3;
+        let text = calls("near", "crate", 1).trim_end().to_owned() + "\n";
+        let more: String = (1..count)
+            .map(|i| calls(&format!("n{i}"), "crate", 1))
+            .collect();
+        write(&project.join("src/a.rs"), &(text + &more));
+        check(
+            "a changed file",
+            &format!("{} references to total", count + 1),
+        );
+    }
+    // Among files that are written again with the same text, which say nothing about the others. Each
+    // time another module, because one with a reference stays open and is not read from the disk.
+    let rounds = 0..10;
+    let modules: String = rounds.clone().map(|i| format!("mod r{i};\n")).collect();
+    let same = || {
+        for i in 0..100 {
+            let text = format!("// {}\n", "x".repeat(96)).repeat(1000);
+            write(&project.join(format!("notes/f{i}.rs")), &text);
+        }
+    };
+    same();
+    for i in rounds.clone() {
+        write(&project.join(format!("src/r{i}.rs")), "\n");
+    }
+    write(&project.join("src/a.rs"), &calls("near", "crate", 1));
+    write(
+        &project.join("src/lib.rs"),
+        &lib(&format!("mod a;\n{modules}")),
+    );
+    check("empty modules", "2 references to total");
+    for i in rounds {
+        same();
+        let module = project.join(format!("src/r{i}.rs"));
+        write(&module, &calls("new", "crate", 1));
+        check(
+            "a file among many",
+            &format!("{} references to total", i + 3),
+        );
+    }
+    write(&project.join("src/a.rs"), &calls("near", "crate", 1));
+    write(&project.join("src/b.rs"), &calls("new", "crate", 1));
+    write(&project.join("src/lib.rs"), &lib("mod a;\nmod b;\n"));
+    check("a new module", "3 references to total");
+    write(
+        &outside.join("src/lib.rs"),
+        &(calls("far", "acme", 1) + &calls("farther", "acme", 1)),
+    );
+    check(
+        "a changed file outside the project",
+        "4 references to total",
+    );
+    write(&project.join("tools/x.rs"), "fn main() { acme::total() }\n");
+    let bin = format!("[[bin]]\nname = \"x\"\npath = \"tools/x.rs\"\n{members}");
+    write(&project.join("Cargo.toml"), &manifest("acme", &bin));
+    check("a changed manifest", "5 references to total");
+    std::fs::remove_file(project.join("src/b.rs")).unwrap();
+    write(&project.join("src/lib.rs"), &lib("mod a;\n"));
+    let answer = check("a deleted file", "4 references to total");
+    assert!(!answer.contains("src/b.rs"), "{answer}");
+}
+
 #[test]
 fn go_packages_that_appear_or_move_are_renamed_too() {
     let (home, project, _cleanup) = place("go");

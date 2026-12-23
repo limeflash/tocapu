@@ -2,7 +2,8 @@ use crate::{
     json::{self, Value},
     lang,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::Hasher;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -195,6 +196,9 @@ pub struct State {
     /// When the current index or analysis run began; a run that began before a text was
     /// sent did not see it.
     pub index_began: Option<Instant>,
+    /// What the server registered last (`registered_folders`), and their files at that time.
+    folders: Vec<PathBuf>,
+    folder_files: Stamps,
     /// Set when the server was told files changed; cleared when an index run ends.
     pub index_expected: Option<Instant>,
     /// When Intelephense last logged that it searches a folder for files to index: a run
@@ -413,7 +417,26 @@ pub struct Client {
     /// Bash: a file another program deleted; bash-language-server forgets no file it
     /// parsed, so the server has to start again before the next cross-file request.
     pub restart_pending: AtomicBool,
+    /// The files that rust-analyzer was told of and may not have read yet, each with its text then
+    /// (cargo can write `Cargo.lock` again at any time), and when the last of them was told or read.
+    unread: Mutex<(Instant, HashMap<PathBuf, ServerText>)>,
     relay: Arc<Mutex<Option<Relay>>>,
+}
+
+/// A hash of the text as rust-analyzer has it. `None`: there is no such file.
+type ServerText = Option<u64>;
+fn server_text(path: &Path) -> ServerText {
+    // It takes a file that is not UTF-8 as empty.
+    let text = String::from_utf8(std::fs::read(path).ok()?).unwrap_or_default();
+    Some(text_hash(&text))
+}
+/// Without the byte order mark and the carriage returns, of which the server takes out some.
+fn text_hash(text: &str) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    for part in text.trim_start_matches('\u{feff}').split('\r') {
+        hasher.write(part.as_bytes());
+    }
+    hasher.finish()
 }
 
 /// Modification time and length of each watched file.
@@ -443,16 +466,17 @@ fn index_searched(language: lang::Lang, state: &State) -> bool {
 }
 
 /// The servers told of files another program created, changed or deleted since the last call
-/// (`Client::outside_changes`): gopls and basedpyright keep the old text of a closed file until
-/// the client says it changed (basedpyright sees a change but not a new file); sourcekit-lsp,
-/// Intelephense and bash-language-server see no such file at all; the others watch the files
-/// themselves.
+/// (`Client::outside_changes`): gopls, basedpyright and rust-analyzer (as it is set here) keep
+/// the old text of a closed file until the client says it changed (basedpyright sees a change
+/// but not a new file); sourcekit-lsp, Intelephense and bash-language-server see no such file at
+/// all; the others watch the files themselves.
 fn watches(language: lang::Lang) -> bool {
     matches!(
         language,
         lang::Lang::Swift
             | lang::Lang::Go
             | lang::Lang::Python
+            | lang::Lang::Rust
             | lang::Lang::Php
             | lang::Lang::Bash
     )
@@ -461,6 +485,9 @@ fn watched_file(language: lang::Lang, name: &str) -> bool {
     let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
     match language {
         lang::Lang::Swift => ext == "swift",
+        lang::Lang::Rust => {
+            ext == "rs" || matches!(name, "Cargo.toml" | "Cargo.lock" | "rust-analyzer.toml")
+        }
         lang::Lang::Go => ext == "go" || matches!(name, "go.mod" | "go.sum" | "go.work"),
         lang::Lang::Python => {
             matches!(ext, "py" | "pyi") || matches!(name, "pyproject.toml" | "pyrightconfig.json")
@@ -471,11 +498,38 @@ fn watched_file(language: lang::Lang, name: &str) -> bool {
     }
 }
 // ponytail: walks the project on each call; keep a watcher thread if a project is large enough to notice.
-/// Only regular files: a link (to a folder with thousands of files, to a device that never
-/// ends, to a file outside the project) is neither recorded nor read (`outside_changes`).
-fn stamps(root: &Path, language: lang::Lang) -> Stamps {
-    fn walk(dir: &Path, language: lang::Lang, out: &mut Stamps) {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+/// Only regular files, but for Rust: a link (to a folder with thousands of files, to a device that
+/// never ends, to a file outside the project) is neither recorded nor read (`outside_changes`).
+fn stamps<'a>(roots: impl IntoIterator<Item = &'a PathBuf>, language: lang::Lang) -> Stamps {
+    /// `linked`: a symbolic link led here. Links from there are not followed, or folders that link to
+    /// each other would be walked without end.
+    fn walk(
+        dir: &Path,
+        language: lang::Lang,
+        root: bool,
+        linked: bool,
+        seen: &mut HashSet<PathBuf>,
+        out: &mut Stamps,
+    ) {
+        // One root can be inside another.
+        if !seen.insert(dir.to_path_buf()) {
+            return;
+        }
+        let entries: Vec<_> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        let rust = language == lang::Lang::Rust;
+        let holds = |name| rust && entries.iter().any(|e| e.file_name() == name);
+        // Cargo marks its target folder, under any name, but not one that was there before.
+        if !root && (holds("CACHEDIR.TAG") || holds("pyvenv.cfg")) {
+            // It can be a root too, which comes later.
+            seen.remove(dir);
+            return;
+        }
+        let package = holds("Cargo.toml");
+        for entry in &entries {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             let Ok(kind) = entry.file_type() else {
@@ -483,23 +537,61 @@ fn stamps(root: &Path, language: lang::Lang) -> Stamps {
             };
             if kind.is_dir() {
                 let skipped = name.starts_with('.')
-                    || matches!(&*name, "node_modules" | "venv" | "__pycache__")
-                    || language == lang::Lang::Go && name == "vendor";
+                    || matches!(&*name, "node_modules" | "__pycache__")
+                    // In Rust it can be a module.
+                    || name == "venv" && !rust
+                    || language == lang::Lang::Go && name == "vendor"
+                    || package && name == "target";
                 if !skipped {
-                    walk(&entry.path(), language, out);
+                    walk(&entry.path(), language, false, linked, seen, out);
                 }
-            } else if kind.is_file()
-                && watched_file(language, &name)
-                && let Ok(meta) = entry.metadata()
+            } else if kind.is_symlink() && rust && !watched_file(language, &name) {
+                // rust-analyzer follows them too. Not beside a manifest: Bazel and Nix put links to
+                // their whole output there. The folders that cargo knows by name are the project's.
+                let path = entry.path();
+                let real = |path: &Path| std::fs::canonicalize(path).ok();
+                if !linked
+                    && (!package || matches!(&*name, "src" | "tests" | "benches" | "examples"))
+                    && !name.starts_with('.')
+                    && path.is_dir()
+                    && let (Some(here), Some(target)) = (real(dir), real(&path))
+                    && !here.starts_with(&target)
+                {
+                    walk(&path, language, false, true, seen, out);
+                }
+            } else if watched_file(language, &name)
+                && let Ok(meta) = if rust {
+                    std::fs::metadata(entry.path())
+                } else {
+                    entry.metadata()
+                }
+                // Not a pipe or a device, which has no end.
+                && meta.is_file()
                 && let Ok(time) = meta.modified()
             {
                 out.insert(entry.path(), (time, meta.len()));
             }
         }
     }
-    let mut out = HashMap::new();
-    walk(root, language, &mut out);
+    let (mut seen, mut out) = (HashSet::new(), HashMap::new());
+    for root in roots {
+        walk(root, language, true, false, &mut seen, &mut out);
+    }
     out
+}
+/// The folders whose Rust files the server asks to be told about: also path dependencies outside the
+/// project and the output of build scripts.
+fn registered_folders(params: &Value) -> Vec<PathBuf> {
+    let list = |value: Option<&Value>| value.and_then(Value::as_array).unwrap_or(&[]).to_vec();
+    list(params.get("registrations"))
+        .iter()
+        .filter_map(|registration| registration.get("registerOptions"))
+        .flat_map(|options| list(options.get("watchers")))
+        .filter_map(|watcher| {
+            let folder = watcher.str_at("globPattern")?.strip_suffix("/**/*.rs")?;
+            Some(PathBuf::from(folder))
+        })
+        .collect()
 }
 /// The files that differ: 1 is created, 2 changed, 3 deleted (the types of
 /// `workspace/didChangeWatchedFiles`).
@@ -558,6 +650,8 @@ fn vue_project(text: &str) -> bool {
 /// A server that has taken nothing of a message for this long is stuck: it is replaced on the next call.
 /// Twice the longest call, because a busy server with one thread reads nothing while it works.
 const STUCK: Duration = Duration::from_secs(120);
+/// How long rust-analyzer may say that it has not read a file that it was told of.
+const UNREAD: Duration = Duration::from_secs(3);
 /// Bytes that may wait for a server that does not read.
 const QUEUE_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -707,7 +801,7 @@ fn initialization_options(
             let run_code = lang::config_flag(home, "rust.run_build_code") != Some(false);
             let enable = |on: bool| obj(vec![("enable", Value::Bool(on))]);
             obj(vec![
-                ("files", obj(vec![("watcher", s("server"))])),
+                ("files", obj(vec![("watcher", s("client"))])),
                 (
                     "workspace",
                     obj(vec![(
@@ -873,6 +967,16 @@ fn reader(
         if let Some(method) = msg.str_at("method") {
             if let Some(id) = msg.get("id") {
                 lock(&state).requests.insert(method.to_string());
+                if language == lang::Lang::Rust && method == "client/registerCapability" {
+                    let folders = registered_folders(msg.get("params").unwrap_or(&Value::Null));
+                    // Before the answer: the server reads these files next.
+                    let files = stamps(&folders, language);
+                    if !folders.is_empty() {
+                        let mut st = lock(&state);
+                        st.folders = folders;
+                        st.folder_files = files;
+                    }
+                }
                 let answer = match server_reply(method, msg.get("params"), &root, python.as_deref())
                 {
                     Ok(v) => obj(vec![
@@ -1107,7 +1211,7 @@ impl Client {
         }
         // Before the server reads them: a change from here on is reported to it.
         let before = if watches(language) {
-            stamps(root, language)
+            stamps([&root.to_path_buf()], language)
         } else {
             HashMap::new()
         };
@@ -1173,6 +1277,7 @@ impl Client {
             rename_provider: AtomicBool::new(false),
             implementation_provider: AtomicBool::new(false),
             save_support: AtomicBool::new(true),
+            unread: Mutex::new((Instant::now(), HashMap::new())),
             relay,
         });
         if language == lang::Lang::Dart {
@@ -1699,9 +1804,21 @@ impl Client {
             return;
         }
         let mut watched = lock(&self.watched);
-        let now = stamps(&watched.0, self.language);
+        let (folders, files) = {
+            let mut st = lock(&self.state);
+            (st.folders.clone(), std::mem::take(&mut st.folder_files))
+        };
+        for (path, stamp) in files {
+            watched.1.entry(path).or_insert(stamp);
+        }
+        let now = stamps(std::iter::once(&watched.0).chain(&folders), self.language);
         let changes = changed_paths(&watched.1, &now);
         if !changes.is_empty() {
+            let unread = if self.language == lang::Lang::Rust {
+                self.closed_files(&changes)
+            } else {
+                Vec::new()
+            };
             let new_or_gone = now.len() != watched.1.len()
                 || now.keys().any(|path| !watched.1.contains_key(path));
             // Before the message: its answer may come at once.
@@ -1748,6 +1865,17 @@ impl Client {
                     // The old stamps stay, so the next call reports the same changes.
                     return;
                 }
+                if !unread.is_empty() {
+                    let texts: Vec<_> = unread
+                        .into_iter()
+                        .map(|path| (server_text(&path), path))
+                        .collect();
+                    let mut unread = lock(&self.unread);
+                    unread.0 = Instant::now();
+                    unread
+                        .1
+                        .extend(texts.into_iter().map(|(text, path)| (path, text)));
+                }
                 if self.language == lang::Lang::Go {
                     if new_go_package(&watched.1, &now) {
                         self.reload_folder(&watched.0);
@@ -1761,6 +1889,71 @@ impl Client {
             }
         }
         watched.1 = now;
+    }
+    /// The changed files that the server reads from the disk: not one that is open.
+    fn closed_files(&self, changes: &[(PathBuf, u64)]) -> Vec<PathBuf> {
+        let mut docs = lock(&self.docs);
+        let mut closed = Vec::new();
+        for (path, _) in changes {
+            if docs.contains_key(path) {
+                if path.exists() {
+                    continue;
+                }
+                let doc = obj(vec![("uri", s(&uri(path)))]);
+                let _ = self.notify("textDocument/didClose", obj(vec![("textDocument", doc)]));
+                docs.remove(path);
+            }
+            closed.push(path.clone());
+        }
+        closed
+    }
+    /// Asks for the files that the server may not have read; `true`: none is left. Each is asked for,
+    /// because one whose text is the same as before says nothing about the others.
+    fn has_read_all(&self, deadline: Instant) -> bool {
+        let files = lock(&self.unread).1.clone();
+        let mut silent = false;
+        for (path, text) in files {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.has_read(&path, text, left) {
+                Some(true) => {
+                    let mut unread = lock(&self.unread);
+                    // Not if the server was told of it again meanwhile.
+                    if unread.1.get(&path) == Some(&text) {
+                        unread.1.remove(&path);
+                        unread.0 = Instant::now();
+                    }
+                }
+                Some(false) => {}
+                None => silent = true,
+            }
+            if left.is_zero() {
+                return false;
+            }
+        }
+        let mut unread = lock(&self.unread);
+        // A file that the server leaves out (`files.exclude`) is never read.
+        if !silent && unread.0.elapsed() >= UNREAD {
+            unread.1.clear();
+        }
+        unread.1.is_empty()
+    }
+    /// Whether the server has read this file since it was told of it. `None`: it gave no answer.
+    fn has_read(&self, path: &Path, text: ServerText, timeout: Duration) -> Option<bool> {
+        let answer = self.request(
+            "rust-analyzer/viewFileText",
+            obj(vec![("uri", s(&uri(path)))]),
+            timeout,
+        );
+        let known = match answer {
+            Ok(Value::Str(text)) => Some(text_hash(&text)),
+            // A server that does not know this request.
+            Err(Error::Rpc(-32601, _)) => return Some(true),
+            Err(Error::Rpc(-32801, _)) => return Some(false),
+            Err(Error::Rpc(..)) => None,
+            Ok(_) => return Some(false),
+            Err(_) => return None,
+        };
+        Some(known == text || known == server_text(path))
     }
     /// gopls 0.25 does not look for packages in a folder that it did not know. Taken out and put in
     /// again, the project is loaded anew inside gopls, and the next request waits for that (0.1 s; 1.4 s
@@ -1890,7 +2083,24 @@ impl Client {
                 && (st.quiescent && st.health != "error"
                     || fallback.is_some_and(|f| self.spawned.elapsed() > f))
             {
-                return Ok(());
+                drop(st);
+                if lock(&self.unread).1.is_empty() {
+                    return Ok(());
+                }
+                // Then the status is looked at again: by now it says so if the project is reloaded.
+                if !self.has_read_all(deadline) {
+                    if !self.alive() {
+                        return Err(Error::Stopped.to_string());
+                    }
+                    if deadline <= Instant::now() {
+                        return Err(Error::Timeout.to_string());
+                    }
+                    let waited = lock(&self.unread).0.elapsed();
+                    std::thread::sleep(
+                        (waited / 4).clamp(Duration::from_millis(2), Duration::from_millis(50)),
+                    );
+                }
+                continue;
             }
             if Instant::now() >= deadline {
                 return Err(loading_message(self.language, &st, self.spawned.elapsed()));
@@ -2343,15 +2553,15 @@ mod tests {
         std::fs::write(dir.join("sub/b.php"), "<?php").unwrap();
         std::fs::write(dir.join("sub/c.dart"), "").unwrap();
         std::fs::write(dir.join("sub/.hidden/d.php"), "<?php").unwrap();
-        let php = stamps(&dir, lang::Lang::Php);
+        let php = stamps([&dir], lang::Lang::Php);
         assert_eq!(php.len(), 2, "{php:?}");
         assert!(php.contains_key(&dir.join("sub/b.php")));
-        assert_eq!(stamps(&dir, lang::Lang::Bash).len(), 0);
+        assert_eq!(stamps([&dir], lang::Lang::Bash).len(), 0);
         // A change of content changes the stamp; a new file appears; a deleted one goes.
         std::fs::write(dir.join("sub/b.php"), "<?php echo 1;").unwrap();
         std::fs::write(dir.join("sub/e.php"), "<?php").unwrap();
         std::fs::remove_file(dir.join("a.php")).unwrap();
-        let after = stamps(&dir, lang::Lang::Php);
+        let after = stamps([&dir], lang::Lang::Php);
         assert_ne!(after[&dir.join("sub/b.php")], php[&dir.join("sub/b.php")]);
         assert!(after.contains_key(&dir.join("sub/e.php")));
         assert!(!after.contains_key(&dir.join("a.php")));
@@ -2360,7 +2570,7 @@ mod tests {
         {
             std::os::unix::fs::symlink(dir.join("sub/e.php"), dir.join("sub/link.php")).unwrap();
             std::os::unix::fs::symlink("/dev/zero", dir.join("sub/device.php")).unwrap();
-            let with_links = stamps(&dir, lang::Lang::Php);
+            let with_links = stamps([&dir], lang::Lang::Php);
             assert!(!with_links.contains_key(&dir.join("sub/link.php")));
             assert!(!with_links.contains_key(&dir.join("sub/device.php")));
             assert_eq!(with_links.len(), after.len());
@@ -2373,6 +2583,7 @@ mod tests {
             lang::Lang::Swift,
             lang::Lang::Go,
             lang::Lang::Python,
+            lang::Lang::Rust,
             lang::Lang::Php,
             lang::Lang::Bash,
         ] {
@@ -2382,7 +2593,6 @@ mod tests {
         // were seen without a notification, measured on 3.14); the other servers too.
         for language in [
             lang::Lang::Dart,
-            lang::Lang::Rust,
             lang::Lang::Kotlin,
             lang::Lang::TypeScript,
             lang::Lang::Vue,
@@ -2490,6 +2700,23 @@ mod tests {
         assert_eq!(st.diagnostic_pushes[file], 2);
     }
     #[test]
+    fn folders_that_rust_analyzer_registers() {
+        let params = json::parse(
+            r#"{"registrations":[{"id":"w","method":"workspace/didChangeWatchedFiles","registerOptions":{"watchers":[
+                {"globPattern":"/Users/me/acme/**/*.rs"},{"globPattern":"/Users/me/acme/**/*.md"},
+                {"globPattern":"C:\\work\\acme/**/*.rs"},{"globPattern":"/Users/me/acme/Cargo.toml"}]}},
+                {"id":"d","method":"textDocument/didSave"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            registered_folders(&params),
+            [
+                PathBuf::from("/Users/me/acme"),
+                PathBuf::from(r"C:\work\acme")
+            ]
+        );
+    }
+    #[test]
     fn configuration_reply() {
         let params = json::parse(
             r#"{"items":[{"section":"gopls"},{"section":"other"},{"section":"python"}]}"#,
@@ -2571,16 +2798,16 @@ mod tests {
             write(name, "1");
         }
         let go = lang::Lang::Go;
-        let before = stamps(&root, go);
+        let before = stamps([&root], go);
         assert_eq!(before.len(), 4);
-        assert!(changed_paths(&before, &stamps(&root, go)).is_empty());
+        assert!(changed_paths(&before, &stamps([&root], go)).is_empty());
         write("sub/changed.go", "longer");
         write("sub/new.go", "1");
         write("vendor/new.go", "1");
         write(".git/new.go", "1");
         write("b.py", "1");
         std::fs::remove_file(root.join("gone.go")).unwrap();
-        let mut found: Vec<_> = changed_files(&changed_paths(&before, &stamps(&root, go)))
+        let mut found: Vec<_> = changed_files(&changed_paths(&before, &stamps([&root], go)))
             .iter()
             .map(|change| {
                 let uri = change.str_at("uri").unwrap();
@@ -2591,9 +2818,79 @@ mod tests {
         found.sort();
         let expected = [("changed.go", 2), ("gone.go", 3), ("new.go", 1)];
         assert_eq!(found, expected.map(|(name, kind)| (name.to_string(), kind)));
-        assert_eq!(stamps(&root, lang::Lang::Python).len(), 2);
-        assert!(stamps(&root, lang::Lang::Rust).is_empty());
+        assert_eq!(stamps([&root], lang::Lang::Python).len(), 2);
+        assert!(stamps([&root], lang::Lang::Rust).is_empty());
+        // Of a target folder only what the server asks for, and `src/target` is no such folder.
+        for dir in ["target/out", "src/target", "marked/debug"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            write(&format!("{dir}/x.rs"), "1");
+        }
+        write("Cargo.toml", "1");
+        write("marked/CACHEDIR.TAG", "1");
+        let watched = |roots: &[PathBuf]| {
+            let mut found: Vec<_> = stamps(roots, lang::Lang::Rust).into_keys().collect();
+            found.sort();
+            found
+        };
+        std::fs::create_dir_all(root.join("src/venv")).unwrap();
+        write("src/venv/x.rs", "1");
+        let (manifest, module) = (root.join("Cargo.toml"), root.join("src/target/x.rs"));
+        let venv = root.join("src/venv/x.rs");
+        assert_eq!(
+            watched(std::slice::from_ref(&root)),
+            [manifest.clone(), module.clone(), venv.clone()]
+        );
+        #[cfg(unix)]
+        {
+            // Two links that lead into each other, and one to a folder above.
+            let link = |to: &str, from: &str| {
+                std::os::unix::fs::symlink(root.join(to), root.join(from)).unwrap()
+            };
+            for dir in ["other/deep", "third", "linking/src"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            write("other/deep/x.rs", "1");
+            write("linking/Cargo.toml", "1");
+            link("other", "linking/src/other");
+            link("third", "other/third");
+            link("other", "third/other");
+            link("", "other/up");
+            link("third", "linking/bazel-out");
+            link("other/deep", "linking/tests");
+            link("", "linking/src/up");
+            link("other", "linking/src/twice");
+            let found = watched(&[root.join("linking")]);
+            let names = [
+                "Cargo.toml",
+                "src/other/deep/x.rs",
+                "src/twice/deep/x.rs",
+                "tests/x.rs",
+            ];
+            assert_eq!(found, names.map(|name| root.join("linking").join(name)));
+            for dir in ["other", "third", "linking"] {
+                std::fs::remove_dir_all(root.join(dir)).unwrap();
+            }
+        }
+        let out = root.join("target/out");
+        assert_eq!(
+            watched(&[root.clone(), out.clone(), root.join("src")]),
+            [manifest.clone(), module, venv, out.join("x.rs")]
+        );
+        // A marker in a root itself hides nothing, also if the root is inside another one.
+        let marked = root.join("marked");
+        assert_eq!(
+            watched(&[root.clone(), marked.clone()]).len(),
+            watched(std::slice::from_ref(&root)).len() + 1
+        );
+        assert_eq!(watched(std::slice::from_ref(&marked)).len(), 1);
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn text_as_the_server_has_it() {
+        for same in ["a\nb", "a\r\nb", "a\r\r\nb", "\u{feff}a\nb"] {
+            assert_eq!(text_hash(same), text_hash("a\nb"), "{same:?}");
+        }
+        assert_ne!(text_hash("a\nb"), text_hash("a\nc"));
     }
     #[test]
     fn loading_text() {

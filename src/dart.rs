@@ -205,6 +205,12 @@ fn resolve_include(file: &Path, top: &Path, from: &Path, uri: &str) -> Option<Ta
         ));
     }
     if let Some(rest) = uri.strip_prefix("package:") {
+        // A URI is made normal before the package is read off it: `package:a/../b/x` is in `b`.
+        if rest.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return Some(Target::Unknown(
+                "a `package:` one with an empty, `.` or `..` part".to_owned(),
+            ));
+        }
         let (name, tail) = rest.split_once('/')?;
         let config = from.ancestors().find_map(|d| {
             d.join(".dart_tool/package_config.json")
@@ -219,7 +225,21 @@ fn resolve_include(file: &Path, top: &Path, from: &Path, uri: &str) -> Option<Ta
             Err(why) => return Some(Target::Unknown(why)),
         };
         let json = crate::json::parse(&text).ok()?;
-        for package in json.get("packages")?.as_array()? {
+        // `get` takes the first of two keys, Dart the last.
+        let twice = |value: &Value| {
+            let Value::Obj(members) = value else {
+                return false;
+            };
+            let mut seen = std::collections::BTreeSet::new();
+            !members.iter().all(|(key, _)| seen.insert(key))
+        };
+        let packages = json.get("packages")?.as_array()?;
+        if twice(&json) || packages.iter().any(twice) {
+            return Some(Target::Unknown(
+                "a package list that names a key twice".to_owned(),
+            ));
+        }
+        for package in packages {
             // An entry without what it needs is skipped: the search goes on.
             let Some(entry) = package.get("name").and_then(Value::as_str) else {
                 continue;
@@ -245,7 +265,12 @@ fn resolve_include(file: &Path, top: &Path, from: &Path, uri: &str) -> Option<Ta
                         )));
                     }
                 },
-                None if scheme_of(root_uri).is_some() || root_uri.contains('\\') => {
+                // Relative, `..` included, as pub writes it. Its escapes would be decoded.
+                None if scheme_of(root_uri).is_some()
+                    || root_uri.starts_with('/')
+                    || Path::new(root_uri).is_absolute()
+                    || root_uri.contains(['\\', '%', '?', '#']) =>
+                {
                     return Some(Target::Unknown(
                         "a package root in the package list is not a path tocapu reads".to_owned(),
                     ));
@@ -958,6 +983,44 @@ formatter:
         ] {
             let found = list(uri).unwrap_or_else(|| panic!("not refused: {uri}"));
             assert!(found.what.contains("packageUri"), "{uri}: {}", found.what);
+        }
+        // The package list and the server must mean the same folder.
+        for root in ["../../p%75b", "/pub", "../../pub?x", "../../pub#x", "x:pub"] {
+            t.write(
+                "proj3/.dart_tool/package_config.json",
+                &format!("{{\"packages\": [{{\"name\": \"pub\", \"rootUri\": \"{root}\"}}]}}"),
+            );
+            let found = declared_at(&t.0.join("proj3"));
+            let found = found.unwrap_or_else(|| panic!("not refused: {root}"));
+            assert!(
+                found.what.contains("package root"),
+                "{root}: {}",
+                found.what
+            );
+        }
+        for text in [
+            r#"{"packages": [{"name": "pub", "rootUri": "../../none", "rootUri": "../../pub"}]}"#,
+            r#"{"packages": [], "packages": [{"name": "pub", "rootUri": "../../pub"}]}"#,
+        ] {
+            t.write("proj3/.dart_tool/package_config.json", text);
+            let found = declared_at(&t.0.join("proj3")).expect(text);
+            assert!(found.what.contains("twice"), "{}", found.what);
+        }
+        for uri in [
+            "lints/../pub/x.yaml",
+            "none/../pub/x.yaml",
+            "pub/./x.yaml",
+            "pub//x.yaml",
+            "/pub/x.yaml",
+            "..",
+        ] {
+            t.write(
+                "proj4/analysis_options.yaml",
+                &format!("include: package:{uri}\n"),
+            );
+            let found = declared_at(&t.0.join("proj4"));
+            let found = found.unwrap_or_else(|| panic!("not refused: {uri}"));
+            assert!(found.what.contains("package:"), "{uri}: {}", found.what);
         }
         let e = t.write("e/real.yaml", "plugins:\n  x: ^1\n");
         let spaced = t.write("e/x y.yaml", "plugins:\n  x: ^1\n");
