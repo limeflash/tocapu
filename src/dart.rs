@@ -540,6 +540,10 @@ mod tests {
     fn slashes(path: &Path) -> String {
         path.display().to_string().replace('\\', "/")
     }
+    /// The path as a `file:` URI has it behind the host: with a slash first, on Windows too.
+    fn uri_path(path: &Path) -> String {
+        format!("/{}", slashes(path).trim_start_matches('/'))
+    }
     /// The path as the file system names it: resolved, and on Windows without `\\?\`,
     /// so that `\\?\D:\a` and `D:\a` written in a test are one path.
     fn canon(path: &Path) -> PathBuf {
@@ -831,8 +835,8 @@ formatter:
                 "file://localhost/{}",
                 slashes(&t.0.join("lints")).trim_start_matches('/')
             ),
-            format!("file://{}/%2e%2e/real", slashes(&t.0.join("lints"))),
-            format!("file://{}/..", slashes(&t.0.join("lints"))),
+            format!("file://{}/%2e%2e/real", uri_path(&t.0.join("lints"))),
+            format!("file://{}/..", uri_path(&t.0.join("lints"))),
         ] {
             std::fs::write(
                 &config,
@@ -895,13 +899,13 @@ formatter:
         let e = t.write("e/real.yaml", "plugins:\n  x: ^1\n");
         let spaced = t.write("e/x y.yaml", "plugins:\n  x: ^1\n");
         for (uri, target) in [
-            (format!("file://{}", slashes(&e)), e.clone()),
+            (format!("file://{}", uri_path(&e)), e.clone()),
             (
                 format!("file:/{}", slashes(&e).trim_start_matches('/')),
                 e.clone(),
             ),
             (
-                format!("file://{}/x%20y.yaml", slashes(e.parent().unwrap())),
+                format!("file://{}/x%20y.yaml", uri_path(e.parent().unwrap())),
                 spaced,
             ),
         ] {
@@ -921,16 +925,19 @@ formatter:
         // are not well formed or not UTF-8, a host, a query, another scheme, `..`
         // left to the file system, and an escape.
         for uri in [
-            format!("file://{}/x%zz", slashes(&t.0)),
-            format!("file://{}/x%FF", slashes(&t.0)),
+            format!("file://{}/x%zz", uri_path(&t.0)),
+            format!("file://{}/x%FF", uri_path(&t.0)),
             format!("file://localhost/{}", slashes(&e).trim_start_matches('/')),
-            format!("file://{}?x", slashes(&e)),
-            format!("file://{}/x/%2e%2e/real.yaml", slashes(e.parent().unwrap())),
+            format!("file://{}?x", uri_path(&e)),
+            format!(
+                "file://{}/x/%2e%2e/real.yaml",
+                uri_path(e.parent().unwrap())
+            ),
             format!(
                 "https://example.com/{}.yaml",
                 e.file_name().unwrap().to_string_lossy()
             ),
-            format!("file://{}/../e/real.yaml", slashes(&t.0)),
+            format!("file://{}/../e/real.yaml", uri_path(&t.0)),
             "C:\\x\\y.yaml\n".to_owned(),
         ] {
             std::fs::write(

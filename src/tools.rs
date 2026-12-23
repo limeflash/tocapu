@@ -56,7 +56,7 @@ fn windows_text(path: &str) -> String {
 /// The components of an absolute Windows path as text, compared without regard to case (the
 /// file system's rule): `D:\a\b` is `["d:", "a", "b"]`, the drive root `D:\` is `["d:"]`,
 /// and the share of a network path is one component, `\\server\share\a` is
-/// `["\\server\\share", "a"]`. `None` for a path that is not absolute and resolved (a
+/// `["\\server\\share", "a"]`; `\a`, without a drive, is `["\\", "a"]`. `None` for a path that is not absolute and resolved (a
 /// relative one, `D:` alone, a `.` or `..` in it), which is not compared.
 #[cfg(any(windows, test))]
 fn windows_parts(path: &str) -> Option<Vec<String>> {
@@ -75,6 +75,9 @@ fn windows_parts(path: &str) -> Option<Vec<String>> {
             format!(r"\\{server}\{share}"),
             names.next().unwrap_or("").to_owned(),
         )
+    } else if let Some(rest) = text.strip_prefix('\\') {
+        // Below the root of the current drive, whichever it is: a root of its own.
+        ("\\".to_owned(), rest.to_owned())
     } else {
         let (drive, rest) = text.split_once(':')?;
         if drive.len() != 1 || !drive.starts_with(|c: char| c.is_ascii_alphabetic()) {
@@ -7184,7 +7187,6 @@ let b = OldName
             "",
             r"D:",
             r"D:a",
-            r"\a",
             r"a",
             r"\\server",
             r"\\.\D:\a",
@@ -7194,6 +7196,7 @@ let b = OldName
         }
         assert_eq!(windows_parts(r"\\?\UNC\s\sh\A").unwrap(), [r"\\s\sh", "a"]);
         assert_eq!(windows_parts(r"D:\").unwrap(), ["d:"]);
+        assert_eq!(windows_parts("/p/A").unwrap(), [r"\", "p", "a"]);
         assert_eq!(windows_parts(r"D:/A/B/").unwrap(), ["d:", "a", "b"]);
         check_windows_paths(windows_contains);
     }
@@ -7223,6 +7226,9 @@ let b = OldName
             (r"\\?\UNC\server\share", r"\\SERVER\share\a"),
             (r"\\?\UNC\server\share\a", r"\\server\share\a"),
             (r"\\server\share\", r"\\?\UNC\server\share\a"),
+            // Without a drive, both alike.
+            ("/p", "/p/a/one.rs"),
+            (r"\p\a", "/P/a"),
         ] {
             assert!(contains(root, file), "{root} ~ {file}");
         }
@@ -7243,6 +7249,7 @@ let b = OldName
             (r"\\?\UNC\server\share\a", r"\\?\UNC\server\share\b"),
             (r"D:\", r"\a"),
             (r"\", r"D:\a"),
+            ("/p/a", "/p/ab"),
             (r"D:\", r"a\b"),
             (r"D:\a", r"D:b"),
             (r"D:", r"D:\a"),
