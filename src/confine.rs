@@ -359,7 +359,10 @@ mod tests {
             for dir in ["", "sub/", "sub/deep/"] {
                 let bad = t.write(&format!("acme/{dir}{name}"), "[]");
                 let error = swift.check_file(&file).unwrap_err();
-                assert!(error.contains(&bad.display().to_string()), "{error}");
+                // Windows takes both separators, and the names above are joined as they are.
+                let plain = |text: &str| text.replace('\\', "/");
+                let bad_name = plain(&bad.display().to_string());
+                assert!(plain(&error).contains(&bad_name), "{error}");
                 assert!(error.contains(&format!("`{key} = true`")), "{error}");
                 assert_eq!(swift.check_root().is_err(), dir.is_empty(), "{dir}{name}");
                 for other in ["swift.use_project_flags", "swift.use_build_server"] {
