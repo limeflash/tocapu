@@ -1299,28 +1299,44 @@ impl Client {
         }
         Err(Error::Timeout)
     }
+    /// While rust-analyzer reads the project's folders it answers `null` for every file (a file
+    /// without symbols gets `[]`), for minutes if they are large: such an answer is asked for again
+    /// until the server says that it is ready.
     pub fn symbols(&self, path: &Path, deadline: Instant) -> Result<Value, Error> {
-        for attempt in 0..=3 {
+        let ready = || self.language != lang::Lang::Rust || lock(&self.state).quiescent;
+        let mut refused = 0;
+        loop {
             let timeout = deadline.saturating_duration_since(Instant::now());
             if timeout.is_zero() {
                 return Err(Error::Timeout);
             }
+            let ready_before = ready();
             let res = self.request(
                 "textDocument/documentSymbol",
                 obj(vec![("textDocument", obj(vec![("uri", s(&uri(path)))]))]),
                 timeout,
             );
-            if matches!(res, Err(Error::Rpc(-32801, _))) && attempt < 3 {
-                let pause = Duration::from_millis(200);
-                if deadline.saturating_duration_since(Instant::now()) < pause {
-                    return Err(Error::Timeout);
-                }
-                std::thread::sleep(pause);
-            } else {
+            let loading = matches!(res, Ok(Value::Null)) && !(ready_before && ready());
+            if matches!(res, Err(Error::Rpc(-32801, _))) && refused < 3 {
+                refused += 1;
+            } else if !loading {
                 return res;
             }
+            let pause = Duration::from_millis(200);
+            if deadline.saturating_duration_since(Instant::now()) < pause {
+                return Err(if loading {
+                    let state = lock(&self.state);
+                    Error::Other(loading_message(
+                        self.language,
+                        &state,
+                        self.spawned.elapsed(),
+                    ))
+                } else {
+                    Error::Timeout
+                });
+            }
+            std::thread::sleep(pause);
         }
-        Err(Error::Timeout)
     }
     pub fn status_text(&self) -> String {
         let stalled = self.out.stalled().as_secs();
