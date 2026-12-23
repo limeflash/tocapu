@@ -368,6 +368,9 @@ fn file_uri_path(rest: &str) -> Result<PathBuf, String> {
         return Err("a file: URI with a query or a fragment".to_owned());
     }
     let path = percent_decode(&path)?;
+    if path.contains("//") {
+        return Err("a file: URI with an empty part".to_owned());
+    }
     if path.split('/').any(|part| part == "." || part == "..") {
         return Err("a file: URI with `.` or `..` in it".to_owned());
     }
@@ -1086,6 +1089,9 @@ formatter:
             format!("file://{}/x%zz", uri_path(&t.0)),
             format!("file://{}/x%FF", uri_path(&t.0)),
             format!("file://localhost/{}", slashes(&e).trim_start_matches('/')),
+            format!("file:///{}", uri_path(&e)),
+            format!("file://{}//real.yaml", uri_path(e.parent().unwrap())),
+            format!("file://{}%2F/real.yaml", uri_path(e.parent().unwrap())),
             format!("file://{}?x", uri_path(&e)),
             format!(
                 "file://{}/x/%2e%2e/real.yaml",
