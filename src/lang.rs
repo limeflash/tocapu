@@ -219,7 +219,7 @@ pub fn vue_package(home: &Path) -> Option<PathBuf> {
         .filter(|p| p.join("bin/vue-language-server.js").is_file())
 }
 #[cfg(target_os = "macos")]
-fn xcrun_find(name: &str) -> Option<PathBuf> {
+pub fn xcrun_find(name: &str) -> Option<PathBuf> {
     let output = Command::new(on_path("xcrun")?)
         .args(["--find", name])
         .output()

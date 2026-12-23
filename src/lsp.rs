@@ -227,6 +227,8 @@ type Pending = HashMap<u64, mpsc::Sender<Value>>;
 type Relay = Arc<dyn Fn(&str, &Value) -> Option<Value> + Send + Sync>;
 pub struct Client {
     language: lang::Lang,
+    /// What a Swift project must not have (DESIGN §6.4).
+    swift: Option<crate::confine::Swift>,
     child: Mutex<Child>,
     #[cfg(windows)]
     job: Mutex<Option<Job>>,
@@ -788,6 +790,16 @@ impl Client {
         if matches!(language, lang::Lang::TypeScript | lang::Lang::Vue) && !command.env.is_empty() {
             lang::write_node_guard(home).map_err(Error::Other)?;
         }
+        let swift = (language == lang::Lang::Swift).then(|| crate::confine::Swift::new(root, home));
+        if let Some(swift) = &swift {
+            swift.check_root().map_err(Error::Other)?;
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        let command = if language == lang::Lang::Cpp {
+            crate::confine::clangd(command, root, home).map_err(Error::Other)?
+        } else {
+            command
+        };
         let mut cmd = Command::new(&command.program);
         cmd.args(&command.args);
         cmd.envs(command.env.iter().map(|(k, v)| (k, v)));
@@ -844,6 +856,7 @@ impl Client {
         }
         let c = Arc::new(Self {
             language,
+            swift,
             child: Mutex::new(child),
             #[cfg(windows)]
             job: Mutex::new(job),
@@ -999,6 +1012,17 @@ impl Client {
         {
             *lock(&c.encoding) = enc.into();
         }
+        // It has read nothing of the project yet: the flags of a file are looked up when it is opened.
+        #[cfg(windows)]
+        if language == lang::Lang::Cpp
+            && !crate::confine::clangd_is_free(home)
+            && !lock(&c.job).as_ref().is_some_and(Job::start_no_more)
+        {
+            return Err(Error::Other(format!(
+                "clangd was not used: it could not be kept from starting programs of the project. For projects you trust, write `cpp.use_project_tools = true` in {}",
+                home.join("config").display()
+            )));
+        }
         c.notify("initialized", obj(vec![]))?;
         Ok(c)
     }
@@ -1116,6 +1140,9 @@ impl Client {
         Err(Error::Timeout)
     }
     pub fn open(&self, path: &Path, text: &str) -> Result<bool, Error> {
+        if let Some(swift) = &self.swift {
+            swift.check_file(path).map_err(Error::Other)?;
+        }
         let mut docs = lock(&self.docs);
         let uri = s(&uri(path));
         let used = self.doc_clock.fetch_add(1, Ordering::Relaxed);
@@ -1659,6 +1686,15 @@ struct ExtendedLimits {
     peak_job: usize,
 }
 #[cfg(windows)]
+#[repr(C)]
+struct Accounting {
+    times: [i64; 4],
+    page_faults: u32,
+    processes: u32,
+    active: u32,
+    terminated: u32,
+}
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateJobObjectW(
@@ -1672,6 +1708,13 @@ unsafe extern "system" {
         length: u32,
     ) -> i32;
     fn AssignProcessToJobObject(job: *mut std::ffi::c_void, process: *mut std::ffi::c_void) -> i32;
+    fn QueryInformationJobObject(
+        job: *mut std::ffi::c_void,
+        class: i32,
+        info: *mut std::ffi::c_void,
+        length: u32,
+        written: *mut u32,
+    ) -> i32;
     fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
 }
 #[cfg(windows)]
@@ -1699,6 +1742,33 @@ impl Job {
                 return None;
             }
             Some(Self(handle))
+        }
+    }
+    /// From here on the processes of the job can start no other: Windows refuses it at the limit,
+    /// which is what runs now (two with a shim such as Scoop's, which stays beside the server).
+    fn start_no_more(&self) -> bool {
+        unsafe {
+            let mut now: Accounting = std::mem::zeroed();
+            if QueryInformationJobObject(
+                self.0,
+                1,
+                (&mut now as *mut Accounting).cast(),
+                std::mem::size_of::<Accounting>() as u32,
+                std::ptr::null_mut(),
+            ) == 0
+                || now.active == 0
+            {
+                return false;
+            }
+            let mut limits: ExtendedLimits = std::mem::zeroed();
+            limits.basic.flags = 0x2000 | 0x8;
+            limits.basic.active = now.active;
+            SetInformationJobObject(
+                self.0,
+                9,
+                (&limits as *const ExtendedLimits).cast(),
+                std::mem::size_of::<ExtendedLimits>() as u32,
+            ) != 0
         }
     }
 }
@@ -2012,6 +2082,33 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10), "{what}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_job_can_be_closed_to_new_processes() {
+        let dir = std::env::temp_dir().join(format!("tocapu-job-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for closed in [false, true] {
+            let mark = dir.join(format!("ran-{closed}"));
+            let mut child = Command::new("cmd")
+                .args(["/d", "/q"])
+                .current_dir(&dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let job = Job::attach(&child, &dir).unwrap();
+            assert!(!closed || job.start_no_more());
+            let line = format!("cmd /d /c \"echo x> ran-{closed}\"\r\nexit\r\n");
+            let mut input = child.stdin.take().unwrap();
+            input.write_all(line.as_bytes()).unwrap();
+            drop(input);
+            child.wait().unwrap();
+            assert_eq!(mark.exists(), !closed);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn a_server_that_does_not_read_holds_up_no_sender() {

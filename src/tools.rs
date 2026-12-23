@@ -788,6 +788,16 @@ impl Tools {
                         ));
                         continue;
                     }
+                    // Refused until the user allows it (DESIGN §6.4): the other languages answer.
+                    Err(Error::Other(message))
+                        if message.contains("or projects you trust, write") =>
+                    {
+                        notices.push(format!(
+                            "{} files were not searched: {message}",
+                            files_word(language)
+                        ));
+                        continue;
+                    }
                     Err(e) => return Err(e.to_string()),
                 };
                 client.wait_loaded(deadline)?;

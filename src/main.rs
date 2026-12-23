@@ -1,4 +1,5 @@
 mod agents;
+mod confine;
 mod daemon;
 mod edit;
 #[allow(dead_code)]

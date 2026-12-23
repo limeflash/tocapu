@@ -99,6 +99,18 @@ Three things a project brings are not run unless the config says so, for all pro
 | `python.use_project = true` | the `python` of the project's `.venv`; without it tocapu reads the environment's files, and its libraries are found all the same |
 | `rust.use_project_toolchain = true` | a toolchain inside the project that `rust-toolchain.toml` names by `path`; without it Rust calls there are refused |
 
+Swift and C bring files that tell the language server how to compile, and these can name programs and
+libraries to run. They are kept from it unless the config says so, for all projects:
+
+| Line in the config | Allows |
+|---|---|
+| `swift.use_project_flags = true` | the compiler flags of a Swift project (`compile_commands.json`, `compile_flags.txt`, in a folder or its `build/`) and the settings in `.sourcekit-lsp/config.json`; without it Swift calls in a project that has them are refused (settings that run nothing, such as `backgroundIndexing`, are fine) |
+| `swift.use_build_server = true` | the build server a Swift project names (`buildServer.json`, `.bsp/*.json`); without it Swift calls there are refused |
+| `cpp.use_project_tools = true` | programs and libraries that the flags of a C or C++ project name; without it clangd reads the flags as always, but can start no program, and on macOS loads only libraries installed on the system. A script in place of clangd that starts other programs needs this line too |
+
+A Swift package is a program itself: `Package.swift` and the flags, macros and plugins it names are run, as
+Rust's build scripts are.
+
 None of this is a sandbox for a repository you do not trust.
 
 C and C++ need a `compile_commands.json`; without one clangd guesses and tocapu says so.
