@@ -851,6 +851,7 @@ impl Tools {
                     if Instant::now() >= deadline {
                         return Err(Error::Timeout.to_string());
                     }
+                    let mut loading = None;
                     let entry = canonical(&path)
                         .ok()
                         .filter(|p| contains(root, p) && contains(&file, p))
@@ -858,10 +859,20 @@ impl Tools {
                             let text = std::fs::read_to_string(&actual).ok()?;
                             self.open_symbols(&server, language, &actual, &text, deadline)
                                 .ok()?;
-                            let tree = client.symbols(&actual, deadline).ok()?;
+                            let tree = client
+                                .symbols(&actual, deadline)
+                                .map_err(|e| {
+                                    if let Error::Loading(message) = e {
+                                        loading = Some(message);
+                                    }
+                                })
+                                .ok()?;
                             tree.as_array()?;
                             Some((normalize_symbols(tree, language), text, encoding.clone()))
                         });
+                    if let Some(message) = loading {
+                        return Err(message);
+                    }
                     trees.insert(path, entry);
                 }
             }
@@ -1075,7 +1086,7 @@ impl Tools {
                 let (ref_root, _) = server_root(&absolute, root, language);
                 self.open_symbols(&ref_root, language, &absolute, &text, deadline)
                     .ok()
-                    .and_then(|c| c.symbols(&absolute, deadline).ok())
+                    .and_then(|c| c.symbols_now(&absolute, deadline).ok())
                     .map(|t| normalize_symbols(t, language))
                     .unwrap_or(Value::Null)
             } else {
@@ -1571,7 +1582,7 @@ impl Tools {
         let Some(symbol_client) = symbol_client else {
             return (fallback.0, fallback.1, fallback.2, after);
         };
-        let Ok(raw_tree) = symbol_client.symbols(&pending.file, pending.deadline) else {
+        let Ok(raw_tree) = symbol_client.symbols_now(&pending.file, pending.deadline) else {
             return (fallback.0, fallback.1, fallback.2, after);
         };
         if ensure_hierarchical(&raw_tree, &pending.raw).is_err() {

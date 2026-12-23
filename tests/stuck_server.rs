@@ -36,12 +36,15 @@ fn main() {
     let works = project(&dir, "works", "fn total() {}\n");
     let loading = project(&dir, "loading", "fn total() {}\n");
     let endless = project(&dir, "endless", "fn total() {}\n");
+    let reloads = project(&dir, "reloads", "fn total() {}\n");
 
     let mut first = Front::start(&stuck, &home);
     let mut second = Front::start(&works, &home);
     let mut third = Front::start(&silent, &home);
     let mut fourth = Front::start(&endless, &home);
     fourth.call("references", TOTAL);
+    let mut fifth = Front::start(&reloads, &home);
+    fifth.call("find_symbol", r#"{"name":"total"}"#);
     third.call("insert", INSERT);
     first.call("insert", INSERT);
     a_loading_server_is_waited_for(&loading, &home);
@@ -72,9 +75,11 @@ fn main() {
     let answer = third.answer();
     assert!(answer.contains("\"isError\":true"), "{answer}");
     // No answer within the deadline: that is said, and not that the symbol does not exist.
-    let answer = fourth.answer();
-    assert!(answer.contains("is still loading"), "{answer}");
-    assert!(answer.contains("call again"), "{answer}");
+    for front in [&fourth, &fifth] {
+        let answer = front.answer();
+        assert!(answer.contains("is still loading"), "{answer}");
+        assert!(answer.contains("call again"), "{answer}");
+    }
     // The silent server has a minute to start, of which some 15 s are left; `stop` does not wait for it.
     let start = Instant::now();
     let out = tocapu(&["stop", "--home", &home.display().to_string()]);
@@ -85,11 +90,11 @@ fn main() {
         start.elapsed()
     );
     // The servers are gone when `stop` returns: each held the lock of its project.
-    for project in [&stuck, &silent, &works, &loading, &endless] {
+    for project in [&stuck, &silent, &works, &loading, &endless, &reloads] {
         let mark = std::fs::File::open(project.join(MARK)).unwrap();
         assert!(mark.try_lock().is_ok(), "{} still runs", project.display());
     }
-    drop((first, second, third, fourth, cleanup));
+    drop((first, second, third, fourth, fifth, cleanup));
     println!("test a_stuck_server_holds_up_no_other_project ... ok");
 }
 
@@ -119,6 +124,9 @@ fn a_loading_server_is_waited_for(project: &Path, home: &Path) {
     assert!(answer.contains("no symbol matches absent"), "{answer}");
     let answer = ask("symbols", r#"{"path":"src/excluded.rs"}"#);
     assert!(answer.contains("src/excluded.rs"), "{answer}");
+    // The server loads again after this edit: the edit is done, and its answer does not wait.
+    let answer = ask("insert", INSERT);
+    assert!(answer.contains("inserted 1 lines"), "{answer}");
     println!("test a_loading_server_is_waited_for ... ok");
 }
 
@@ -137,6 +145,7 @@ fn status(home: &Path) -> String {
 /// Knows `initialize` and one function, `total`, on the last line of `src/lib.rs`. In the project
 /// `stuck` it reads nothing after `initialize`; in `silent` it does not answer that. In `loading` and
 /// `endless` it has `null` for an outline while it loads, as rust-analyzer does: five times, or always.
+/// `loading` loads again after an edit, and `reloads` after a search by name.
 fn fake_server() {
     let mark = std::fs::File::open(MARK).unwrap();
     mark.lock().unwrap();
@@ -148,6 +157,15 @@ fn fake_server() {
         _ => 0,
     };
     while let Some(message) = read_message(&mut input) {
+        if message.contains("\"method\":\"exit\"") {
+            return;
+        }
+        if message.contains("\"method\":\"textDocument/didSave\"") && root.ends_with("loading")
+            || message.contains("\"method\":\"workspace/symbol\"")
+        {
+            nulls = usize::MAX;
+            status_message(false);
+        }
         let Some(id) = message.split("\"id\":").nth(1).map(|rest| {
             rest.chars()
                 .take_while(char::is_ascii_digit)
@@ -166,6 +184,17 @@ fn fake_server() {
                 std::thread::sleep(Duration::from_secs(300));
                 return;
             }
+        } else if message.contains("\"method\":\"workspace/symbol\"") {
+            let mut uri = root.display().to_string().replace('\\', "/");
+            if !uri.starts_with('/') {
+                uri.insert(0, '/');
+            }
+            answer(
+                &id,
+                &format!(
+                    r#""result":[{{"name":"total","kind":12,"location":{{"uri":"file://{uri}/src/lib.rs"}}}}]"#
+                ),
+            );
         } else if message.contains("\"method\":\"textDocument/references\"") {
             answer(&id, r#""result":[]"#);
         } else if message.contains("\"method\":\"textDocument/documentSymbol\"") {
