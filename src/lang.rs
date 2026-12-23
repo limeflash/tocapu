@@ -959,10 +959,7 @@ mod tests {
         for extra in ["", "dart.use_project_plugins = false\n"] {
             std::fs::write(&config, extra).unwrap();
             let error = call(&plain).err().unwrap();
-            assert!(
-                error.contains("names the plugin `custom_lint` of the new plugin system"),
-                "{error}"
-            );
+            assert!(error.contains("names `plugins` on line 1"), "{error}");
             assert!(
                 error.contains("`dart.use_project_plugins = true`"),
                 "{error}"

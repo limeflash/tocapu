@@ -96,7 +96,7 @@ scripts and procedural macros (Rust), the build import (Kotlin, Swift). `rust.ru
 config turns off build scripts, macros and `cargo check`; `cargo` itself still runs, and a program that the
 project names in `.cargo/config.toml` (`rustc-wrapper`) with it.
 
-Three things a project brings are not run unless the config says so, for all projects:
+Five things a project brings are not run unless the config says so, for all projects:
 
 | Line in the config | Allows |
 |---|---|
