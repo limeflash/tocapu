@@ -3,6 +3,7 @@ use crate::{
     lang,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::Hasher;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -242,25 +243,26 @@ pub struct Client {
     index_required: bool,
     /// The project root and what its files looked like at the last call (see `watches`).
     watched: Mutex<(PathBuf, Stamps)>,
-    /// The last file that rust-analyzer was told of and may not have read yet.
-    unread: Mutex<Option<Unread>>,
+    /// The files that rust-analyzer was told of and may not have read yet, each with its text then
+    /// (cargo can write `Cargo.lock` again at any time), and when the last of them was told or read.
+    unread: Mutex<(Instant, HashMap<PathBuf, ServerText>)>,
     relay: Arc<Mutex<Option<Relay>>>,
 }
 
-#[derive(Clone, PartialEq)]
-struct Unread {
-    path: PathBuf,
-    told: Instant,
-    /// Its text when the server was told; cargo can write `Cargo.lock` again at any time.
-    text: Option<String>,
-}
-/// The text as rust-analyzer has it: a file that is not UTF-8 is empty. `None`: there is no such file.
-fn server_text(path: &Path) -> Option<String> {
+/// A hash of the text as rust-analyzer has it. `None`: there is no such file.
+type ServerText = Option<u64>;
+fn server_text(path: &Path) -> ServerText {
+    // It takes a file that is not UTF-8 as empty.
     let text = String::from_utf8(std::fs::read(path).ok()?).unwrap_or_default();
-    Some(plain_text(&text))
+    Some(text_hash(&text))
 }
-fn plain_text(text: &str) -> String {
-    text.trim_start_matches('\u{feff}').replace("\r\n", "\n")
+/// Without the byte order mark and the carriage returns, of which the server takes out some.
+fn text_hash(text: &str) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    for part in text.trim_start_matches('\u{feff}').split('\r') {
+        hasher.write(part.as_bytes());
+    }
+    hasher.finish()
 }
 
 /// Modification time and length of each watched file.
@@ -295,6 +297,7 @@ fn stamps<'a>(roots: impl IntoIterator<Item = &'a PathBuf>, language: lang::Lang
     fn walk(
         dir: &Path,
         language: lang::Lang,
+        root: bool,
         linked: bool,
         seen: &mut HashSet<PathBuf>,
         out: &mut Stamps,
@@ -311,7 +314,9 @@ fn stamps<'a>(roots: impl IntoIterator<Item = &'a PathBuf>, language: lang::Lang
         let rust = language == lang::Lang::Rust;
         let holds = |name| rust && entries.iter().any(|e| e.file_name() == name);
         // Cargo marks its target folder, under any name, but not one that was there before.
-        if holds("CACHEDIR.TAG") || holds("pyvenv.cfg") {
+        if !root && (holds("CACHEDIR.TAG") || holds("pyvenv.cfg")) {
+            // It can be a root too, which comes later.
+            seen.remove(dir);
             return;
         }
         let package = holds("Cargo.toml");
@@ -329,21 +334,21 @@ fn stamps<'a>(roots: impl IntoIterator<Item = &'a PathBuf>, language: lang::Lang
                     || language == lang::Lang::Go && name == "vendor"
                     || package && name == "target";
                 if !skipped {
-                    walk(&entry.path(), language, linked, seen, out);
+                    walk(&entry.path(), language, false, linked, seen, out);
                 }
             } else if kind.is_symlink() && rust && !watched_file(language, &name) {
                 // rust-analyzer follows them too. Not beside a manifest: Bazel and Nix put links to
-                // their whole output there.
+                // their whole output there. The folders that cargo knows by name are the project's.
                 let path = entry.path();
                 let real = |path: &Path| std::fs::canonicalize(path).ok();
                 if !linked
-                    && (!package || name == "src")
+                    && (!package || matches!(&*name, "src" | "tests" | "benches" | "examples"))
                     && !name.starts_with('.')
                     && path.is_dir()
                     && let (Some(here), Some(target)) = (real(dir), real(&path))
                     && !here.starts_with(&target)
                 {
-                    walk(&path, language, true, seen, out);
+                    walk(&path, language, false, true, seen, out);
                 }
             } else if watched_file(language, &name)
                 && let Ok(meta) = if rust {
@@ -361,7 +366,7 @@ fn stamps<'a>(roots: impl IntoIterator<Item = &'a PathBuf>, language: lang::Lang
     }
     let (mut seen, mut out) = (HashSet::new(), HashMap::new());
     for root in roots {
-        walk(root, language, false, &mut seen, &mut out);
+        walk(root, language, true, false, &mut seen, &mut out);
     }
     out
 }
@@ -853,7 +858,7 @@ impl Client {
             spawned,
             initialized: Mutex::new(Duration::ZERO),
             watched: Mutex::new((root.to_path_buf(), before)),
-            unread: Mutex::new(None),
+            unread: Mutex::new((Instant::now(), HashMap::new())),
             index_required: language == lang::Lang::Swift
                 || language == lang::Lang::Cpp
                     && [
@@ -1187,12 +1192,12 @@ impl Client {
             watched.1.entry(path).or_insert(stamp);
         }
         let now = stamps(std::iter::once(&watched.0).chain(&folders), self.language);
-        let mut changes = changed_files(&watched.1, &now);
+        let changes = changed_files(&watched.1, &now);
         if !changes.is_empty() {
             let unread = if self.language == lang::Lang::Rust {
-                self.last_unread(&mut changes)
+                self.closed_files(&changes)
             } else {
-                None
+                Vec::new()
             };
             let new_or_gone = now.len() != watched.1.len()
                 || now.keys().any(|path| !watched.1.contains_key(path));
@@ -1210,9 +1215,16 @@ impl Client {
                 // The old stamps stay, so the next call reports the same changes.
                 return;
             }
-            if let Some(path) = unread {
-                let (told, text) = (Instant::now(), server_text(&path));
-                *lock(&self.unread) = Some(Unread { path, told, text });
+            if !unread.is_empty() {
+                let texts: Vec<_> = unread
+                    .into_iter()
+                    .map(|path| (server_text(&path), path))
+                    .collect();
+                let mut unread = lock(&self.unread);
+                unread.0 = Instant::now();
+                unread
+                    .1
+                    .extend(texts.into_iter().map(|(text, path)| (path, text)));
             }
             if self.language == lang::Lang::Go {
                 if new_go_package(&watched.1, &now) {
@@ -1223,35 +1235,65 @@ impl Client {
         }
         watched.1 = now;
     }
-    /// Puts last the change by which `has_read` can tell that all of them were taken in: the server
-    /// reads the files in this order, but not one that is open.
-    fn last_unread(&self, changes: &mut Vec<Value>) -> Option<PathBuf> {
+    /// The changed files that the server reads from the disk: not one that is open.
+    fn closed_files(&self, changes: &[Value]) -> Vec<PathBuf> {
         let mut docs = lock(&self.docs);
-        let path_of = |change: &Value| decode_file_uri(change.str_at("uri")?);
-        for path in changes.iter().filter_map(path_of) {
-            if docs.contains_key(&path) && !path.exists() {
+        let mut closed = Vec::new();
+        for path in changes
+            .iter()
+            .filter_map(|change| decode_file_uri(change.str_at("uri")?))
+        {
+            if docs.contains_key(&path) {
+                if path.exists() {
+                    continue;
+                }
                 let doc = obj(vec![("uri", s(&uri(&path)))]);
                 let _ = self.notify("textDocument/didClose", obj(vec![("textDocument", doc)]));
                 docs.remove(&path);
             }
+            closed.push(path);
         }
-        let last = changes
-            .iter()
-            .position(|change| path_of(change).is_some_and(|path| !docs.contains_key(&path)))?;
-        let change = changes.remove(last);
-        let path = path_of(&change);
-        changes.push(change);
-        path
+        closed
+    }
+    /// Asks for the files that the server may not have read; `true`: none is left. Each is asked for,
+    /// because one whose text is the same as before says nothing about the others.
+    fn has_read_all(&self, deadline: Instant) -> bool {
+        let files = lock(&self.unread).1.clone();
+        let mut silent = false;
+        for (path, text) in files {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.has_read(&path, text, left) {
+                Some(true) => {
+                    let mut unread = lock(&self.unread);
+                    // Not if the server was told of it again meanwhile.
+                    if unread.1.get(&path) == Some(&text) {
+                        unread.1.remove(&path);
+                        unread.0 = Instant::now();
+                    }
+                }
+                Some(false) => {}
+                None => silent = true,
+            }
+            if left.is_zero() {
+                return false;
+            }
+        }
+        let mut unread = lock(&self.unread);
+        // A file that the server leaves out (`files.exclude`) is never read.
+        if !silent && unread.0.elapsed() >= UNREAD {
+            unread.1.clear();
+        }
+        unread.1.is_empty()
     }
     /// Whether the server has read this file since it was told of it. `None`: it gave no answer.
-    fn has_read(&self, file: &Unread, timeout: Duration) -> Option<bool> {
+    fn has_read(&self, path: &Path, text: ServerText, timeout: Duration) -> Option<bool> {
         let answer = self.request(
             "rust-analyzer/viewFileText",
-            obj(vec![("uri", s(&uri(&file.path)))]),
+            obj(vec![("uri", s(&uri(path)))]),
             timeout,
         );
         let known = match answer {
-            Ok(Value::Str(text)) => Some(plain_text(&text)),
+            Ok(Value::Str(text)) => Some(text_hash(&text)),
             // A server that does not know this request.
             Err(Error::Rpc(-32601, _)) => return Some(true),
             Err(Error::Rpc(-32801, _)) => return Some(false),
@@ -1259,7 +1301,7 @@ impl Client {
             Ok(_) => return Some(false),
             Err(_) => return None,
         };
-        Some(known == file.text || known == server_text(&file.path))
+        Some(known == text || known == server_text(path))
     }
     /// gopls 0.25 does not look for packages in a folder that it did not know. Taken out and put in
     /// again, the project is loaded anew inside gopls, and the next request waits for that (0.1 s; 1.4 s
@@ -1367,28 +1409,21 @@ impl Client {
                     || python && self.spawned.elapsed() > Duration::from_secs(5))
             {
                 drop(st);
-                let unread = lock(&self.unread).clone();
-                let Some(file) = unread else {
+                if lock(&self.unread).1.is_empty() {
                     return Ok(());
-                };
+                }
                 // Then the status is looked at again: by now it says so if the project is reloaded.
-                let left = deadline.saturating_duration_since(Instant::now());
-                let read = self.has_read(&file, left);
-                let waited = file.told.elapsed();
-                // A file that the server leaves out (`files.exclude`) is never read.
-                if read == Some(true) || read == Some(false) && waited >= UNREAD {
-                    let mut unread = lock(&self.unread);
-                    if *unread == Some(file) {
-                        *unread = None;
+                if !self.has_read_all(deadline) {
+                    if !self.alive() {
+                        return Err(Error::Stopped.to_string());
                     }
-                } else if !self.alive() {
-                    return Err(Error::Stopped.to_string());
-                } else if deadline <= Instant::now() {
-                    return Err(Error::Timeout.to_string());
-                } else {
-                    let pause =
-                        (waited / 4).clamp(Duration::from_millis(2), Duration::from_millis(50));
-                    std::thread::sleep(pause);
+                    if deadline <= Instant::now() {
+                        return Err(Error::Timeout.to_string());
+                    }
+                    let waited = lock(&self.unread).0.elapsed();
+                    std::thread::sleep(
+                        (waited / 4).clamp(Duration::from_millis(2), Duration::from_millis(50)),
+                    );
                 }
                 continue;
             }
@@ -1886,10 +1921,16 @@ mod tests {
             link("other", "third/other");
             link("", "other/up");
             link("third", "linking/bazel-out");
+            link("other/deep", "linking/tests");
             link("", "linking/src/up");
             link("other", "linking/src/twice");
             let found = watched(&[root.join("linking")]);
-            let names = ["Cargo.toml", "src/other/deep/x.rs", "src/twice/deep/x.rs"];
+            let names = [
+                "Cargo.toml",
+                "src/other/deep/x.rs",
+                "src/twice/deep/x.rs",
+                "tests/x.rs",
+            ];
             assert_eq!(found, names.map(|name| root.join("linking").join(name)));
             for dir in ["other", "third", "linking"] {
                 std::fs::remove_dir_all(root.join(dir)).unwrap();
@@ -1900,7 +1941,21 @@ mod tests {
             watched(&[root.clone(), out.clone(), root.join("src")]),
             [manifest.clone(), module, venv, out.join("x.rs")]
         );
+        // A marker in a root itself hides nothing, also if the root is inside another one.
+        let marked = root.join("marked");
+        assert_eq!(
+            watched(&[root.clone(), marked.clone()]).len(),
+            watched(std::slice::from_ref(&root)).len() + 1
+        );
+        assert_eq!(watched(std::slice::from_ref(&marked)).len(), 1);
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn text_as_the_server_has_it() {
+        for same in ["a\nb", "a\r\nb", "a\r\r\nb", "\u{feff}a\nb"] {
+            assert_eq!(text_hash(same), text_hash("a\nb"), "{same:?}");
+        }
+        assert_ne!(text_hash("a\nb"), text_hash("a\nc"));
     }
     #[test]
     fn loading_text() {

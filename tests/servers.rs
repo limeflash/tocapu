@@ -165,6 +165,35 @@ fn rust_files_changed_by_others_are_seen_at_once() {
             &format!("{} references to total", count + 1),
         );
     }
+    // Among files that are written again with the same text, which say nothing about the others. Each
+    // time another module, because one with a reference stays open and is not read from the disk.
+    let rounds = 0..10;
+    let modules: String = rounds.clone().map(|i| format!("mod r{i};\n")).collect();
+    let same = || {
+        for i in 0..100 {
+            let text = format!("// {}\n", "x".repeat(96)).repeat(1000);
+            write(&project.join(format!("notes/f{i}.rs")), &text);
+        }
+    };
+    same();
+    for i in rounds.clone() {
+        write(&project.join(format!("src/r{i}.rs")), "\n");
+    }
+    write(&project.join("src/a.rs"), &calls("near", "crate", 1));
+    write(
+        &project.join("src/lib.rs"),
+        &lib(&format!("mod a;\n{modules}")),
+    );
+    check("empty modules", "2 references to total");
+    for i in rounds {
+        same();
+        let module = project.join(format!("src/r{i}.rs"));
+        write(&module, &calls("new", "crate", 1));
+        check(
+            "a file among many",
+            &format!("{} references to total", i + 3),
+        );
+    }
     write(&project.join("src/a.rs"), &calls("near", "crate", 1));
     write(&project.join("src/b.rs"), &calls("new", "crate", 1));
     write(&project.join("src/lib.rs"), &lib("mod a;\nmod b;\n"));
