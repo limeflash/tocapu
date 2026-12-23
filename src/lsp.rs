@@ -290,11 +290,12 @@ fn watched_file(language: lang::Lang, name: &str) -> bool {
 }
 // ponytail: walks the project on each call; keep a watcher thread if a project is large enough to notice.
 fn stamps<'a>(roots: impl IntoIterator<Item = &'a PathBuf>, language: lang::Lang) -> Stamps {
-    /// `links` are the targets of the symbolic links on the way to `dir`.
+    /// `linked`: a symbolic link led here. Links from there are not followed, or folders that link to
+    /// each other would be walked without end.
     fn walk(
         dir: &Path,
         language: lang::Lang,
-        links: &mut Vec<PathBuf>,
+        linked: bool,
         seen: &mut HashSet<PathBuf>,
         out: &mut Stamps,
     ) {
@@ -328,25 +329,30 @@ fn stamps<'a>(roots: impl IntoIterator<Item = &'a PathBuf>, language: lang::Lang
                     || language == lang::Lang::Go && name == "vendor"
                     || package && name == "target";
                 if !skipped {
-                    walk(&entry.path(), language, links, seen, out);
+                    walk(&entry.path(), language, linked, seen, out);
                 }
             } else if kind.is_symlink() && rust && !watched_file(language, &name) {
                 // rust-analyzer follows them too. Not beside a manifest: Bazel and Nix put links to
                 // their whole output there.
                 let path = entry.path();
-                if (!package || name == "src")
+                let real = |path: &Path| std::fs::canonicalize(path).ok();
+                if !linked
+                    && (!package || name == "src")
                     && !name.starts_with('.')
                     && path.is_dir()
-                    && let Ok(target) = std::fs::canonicalize(&path)
-                    && !path.starts_with(&target)
-                    && !links.iter().any(|link| link.starts_with(&target))
+                    && let (Some(here), Some(target)) = (real(dir), real(&path))
+                    && !here.starts_with(&target)
                 {
-                    links.push(target);
-                    walk(&path, language, links, seen, out);
-                    links.pop();
+                    walk(&path, language, true, seen, out);
                 }
             } else if watched_file(language, &name)
-                && let Ok(meta) = std::fs::metadata(entry.path())
+                && let Ok(meta) = if rust {
+                    std::fs::metadata(entry.path())
+                } else {
+                    entry.metadata()
+                }
+                // Not a pipe or a device, which has no end.
+                && (!rust || meta.is_file())
                 && let Ok(time) = meta.modified()
             {
                 out.insert(entry.path(), (time, meta.len()));
@@ -355,7 +361,7 @@ fn stamps<'a>(roots: impl IntoIterator<Item = &'a PathBuf>, language: lang::Lang
     }
     let (mut seen, mut out) = (HashSet::new(), HashMap::new());
     for root in roots {
-        walk(root, language, &mut Vec::new(), &mut seen, &mut out);
+        walk(root, language, false, &mut seen, &mut out);
     }
     out
 }
@@ -1880,8 +1886,10 @@ mod tests {
             link("other", "third/other");
             link("", "other/up");
             link("third", "linking/bazel-out");
+            link("", "linking/src/up");
+            link("other", "linking/src/twice");
             let found = watched(&[root.join("linking")]);
-            let names = ["Cargo.toml", "src/other/deep/x.rs"];
+            let names = ["Cargo.toml", "src/other/deep/x.rs", "src/twice/deep/x.rs"];
             assert_eq!(found, names.map(|name| root.join("linking").join(name)));
             for dir in ["other", "third", "linking"] {
                 std::fs::remove_dir_all(root.join(dir)).unwrap();
