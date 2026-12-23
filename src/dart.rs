@@ -475,7 +475,10 @@ fn check(text: &str) -> Result<Vec<String>, String> {
             continue;
         }
         // Within `{…}` a value can go on at the start of a line, too.
-        if after_include && !starts_a_key(code) && !["---", "..."].contains(&content) {
+        if after_include
+            && !starts_a_key(code)
+            && !["---", "..."].contains(&code.trim_end_matches(BLANK))
+        {
             return unclear("an include that goes on over several lines");
         }
         (after_include, list, indent) = (false, false, None);
@@ -657,6 +660,12 @@ mod tests {
             "{\ninclude: a.yaml\n, x: 1}\n",
             "--- {\ninclude:\n[evil.yaml]}\n",
             "include: a.yaml\n'evil.yaml'\n",
+            "include:\n  ...\n",
+            "include:\n  ---\n  evil.yaml\n",
+            "include: a.yaml\n  ...\n",
+            "include: a.yaml\n  ---\n  evil.yaml\n",
+            "include: a.yaml\n\t---\n",
+            "include:\n  - a.yaml\n    ---\n    evil.yaml\n",
             "include:\n  -\n    evil.yaml\n",
             "include:\n  - a.yaml: x\n",
             "include:\n  - {path: evil.yaml}\n",
