@@ -49,6 +49,7 @@ pub enum Error {
     Timeout,
     Stopped,
     Rpc(i64, String),
+    Loading(String),
     Other(String),
 }
 impl std::fmt::Display for Error {
@@ -60,7 +61,7 @@ impl std::fmt::Display for Error {
                 "the language server stopped; it is being restarted; call again"
             ),
             Self::Rpc(c, m) => write!(f, "language server error {c}: {m}"),
-            Self::Other(m) => f.write_str(m),
+            Self::Loading(m) | Self::Other(m) => f.write_str(m),
         }
     }
 }
@@ -1299,7 +1300,37 @@ impl Client {
         }
         Err(Error::Timeout)
     }
+    /// Until rust-analyzer has read the project's folders and watches them it answers `null` for
+    /// every file (a file without symbols gets `[]`): that is asked for again until it is ready.
     pub fn symbols(&self, path: &Path, deadline: Instant) -> Result<Value, Error> {
+        let ready = || self.language != lang::Lang::Rust || lock(&self.state).quiescent;
+        let mut loading = false;
+        loop {
+            let ready_before = ready();
+            let res = self.symbols_now(path, deadline);
+            loading = match &res {
+                Ok(Value::Null) => !(ready_before && ready()),
+                Err(Error::Timeout) => loading,
+                _ => false,
+            };
+            if !loading {
+                return res;
+            }
+            let pause = Duration::from_millis(200);
+            if deadline.saturating_duration_since(Instant::now()) < pause {
+                let state = lock(&self.state);
+                let elapsed = self.spawned.elapsed();
+                return Err(Error::Loading(loading_message(
+                    self.language,
+                    &state,
+                    elapsed,
+                )));
+            }
+            std::thread::sleep(pause);
+        }
+    }
+    /// For an outline that the answer can do without: `null` while the server loads.
+    pub fn symbols_now(&self, path: &Path, deadline: Instant) -> Result<Value, Error> {
         for attempt in 0..=3 {
             let timeout = deadline.saturating_duration_since(Instant::now());
             if timeout.is_zero() {
