@@ -340,11 +340,13 @@ pub fn locate(
             let own = use_project.then(|| root.join("node_modules"));
             // `package` can be a link into a store; its neighbours are beside the link or in the store.
             let beside = package.parent().map(Path::to_path_buf);
+            // Joined part by part: the server splits this path at the system's separator only, and one it
+            // cannot read it drops for the project's own copy, which the guard then refuses.
             tsserver = beside
                 .into_iter()
                 .chain([package.join(".."), package.join("node_modules")])
                 .chain(own)
-                .map(|modules| modules.join("typescript/lib/tsserver.js"))
+                .map(|modules| modules.join("typescript").join("lib").join("tsserver.js"))
                 .find(|p| p.is_file());
             if tsserver.is_none() && !use_project {
                 return Err(format!(
@@ -865,7 +867,11 @@ mod tests {
         let lib = dir.join("global/typescript/lib");
         std::fs::create_dir_all(&lib).unwrap();
         std::fs::write(lib.join("tsserver.js"), "").unwrap();
-        assert!(write("").unwrap().tsserver.is_some());
+        // As text: paths compare equal whatever their separators, but the server splits this one.
+        let found = write("").unwrap().tsserver.unwrap();
+        let tail: PathBuf = ["typescript", "lib", "tsserver.js"].iter().collect();
+        let (found, tail) = (found.to_str().unwrap(), tail.to_str().unwrap());
+        assert!(found.ends_with(tail), "{found}");
         assert!(guarded(""));
         std::fs::remove_dir_all(dir).unwrap();
     }
