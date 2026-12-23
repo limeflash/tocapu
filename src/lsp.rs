@@ -2152,68 +2152,6 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
-    /// What a job of a server with a hidden console holds, moment by moment.
-    #[cfg(windows)]
-    #[test]
-    fn processes_beside_a_server() {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn QueryInformationJobObject(
-                job: *mut std::ffi::c_void,
-                class: i32,
-                info: *mut std::ffi::c_void,
-                length: u32,
-                written: *mut u32,
-            ) -> i32;
-        }
-        #[repr(C)]
-        struct Ids {
-            assigned: u32,
-            listed: u32,
-            ids: [usize; 16],
-        }
-        let clangd = Path::new(r"C:\Program Files\LLVM\bin\clangd.exe");
-        for program in [clangd, Path::new("cmd")] {
-            if program == clangd && !clangd.is_file() {
-                continue;
-            }
-            for wait in [0, 5, 30, 200, 1000] {
-                let mut command = Command::new(program);
-                command
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                lang::no_window(&mut command);
-                let mut child = command.spawn().unwrap();
-                let job = Job::attach(&child, &std::env::temp_dir(), None).unwrap();
-                std::thread::sleep(Duration::from_millis(wait));
-                let mut ids: Ids = unsafe { std::mem::zeroed() };
-                let size = std::mem::size_of::<Ids>() as u32;
-                unsafe {
-                    QueryInformationJobObject(
-                        job.0,
-                        3,
-                        (&mut ids as *mut Ids).cast(),
-                        size,
-                        std::ptr::null_mut(),
-                    )
-                };
-                let names: Vec<String> = ids.ids[..ids.listed as usize]
-                    .iter()
-                    .map(|id| {
-                        let out = Command::new("tasklist")
-                            .args(["/nh", "/fo", "csv", "/fi", &format!("PID eq {id}")])
-                            .output()
-                            .unwrap();
-                        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-                    })
-                    .collect();
-                println!("{} after {wait} ms: {names:?}", program.display());
-                drop(job);
-                let _ = child.wait();
-            }
-        }
-    }
     #[test]
     fn a_server_that_does_not_read_holds_up_no_sender() {
         let (open, gate) = mpsc::channel();

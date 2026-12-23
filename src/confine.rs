@@ -300,10 +300,13 @@ fn loads_libraries(program: &Path, home: &Path) -> std::io::Result<bool> {
     };
     let out = ask();
     let _ = std::fs::remove_dir_all(&dir);
-    cas_verdict(&String::from_utf8_lossy(&out?.stderr))
-        .ok_or_else(|| std::io::Error::other("it gave no clear answer"))
+    let out = out?;
+    cas_verdict(&String::from_utf8_lossy(&out.stderr))
+        .ok_or_else(|| std::io::Error::other(format!("no clear answer, {}", out.status)))
 }
-/// It tried to load the library, or does not know the flag; anything else tells nothing.
+/// It tried to load the library, or does not know the flag. Anything else is no answer, silence least
+/// of all: Apple's clangd 2100.1 (Xcode 26.6) loads the library and crashes before it says a word, and
+/// that of Xcode 16 finds no error here but loads one when `-fcas-include-tree` stands beside the flag.
 #[cfg(any(windows, test))]
 fn cas_verdict(answer: &str) -> Option<bool> {
     if answer.contains("CAS cannot be initialized") {
@@ -394,21 +397,25 @@ mod tests {
                 Some(false),
             ),
             ("I[] Compile command: clang -Xclang -fcas-plugin-path", None),
+            ("I[] All checks completed, 0 errors", None),
             ("Unknown command line argument '--check=empty.c'", None),
             ("", None),
         ] {
             assert_eq!(cas_verdict(answer), verdict, "{answer}");
         }
     }
-    /// Apple's clangd has the flag; the check itself is for Windows.
+    /// Every clangd of Apple knows the flag, so none may pass, whether it reports the library, crashes
+    /// or says nothing. The check itself is for Windows.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_clangd_that_loads_libraries_is_known() {
+    fn a_clangd_that_loads_libraries_does_not_pass() {
         let t = Temp::new("cas");
         let clangd = Path::new("/usr/bin/clangd");
         let works = std::process::Command::new(clangd).arg("--version").output();
         if works.is_ok_and(|out| out.status.success()) {
-            assert!(loads_libraries(clangd, &t.0).unwrap());
+            let answer = loads_libraries(clangd, &t.0);
+            println!("{answer:?}");
+            assert!(!matches!(answer, Ok(false)));
         }
         assert!(loads_libraries(Path::new("/usr/bin/true"), &t.0).is_err());
         assert!(loads_libraries(&t.0.join("missing"), &t.0).is_err());
